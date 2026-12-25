@@ -1,0 +1,3373 @@
+//! Lego Builder — application desktop native (Rust + egui).
+//! Design flat inspiré de la palette du guide des couleurs BrickLink.
+//! Grille 2D cliquable avec rotation libre du plateau (cadrage automatique),
+//! vue 3D isométrique, pièces par catégorie + popup, tailles saisies librement
+//! avec aperçu visuel, pentes.
+
+mod gl3d;
+mod lego_builder;
+
+use eframe::egui::{self, Color32, Pos2, Stroke};
+use lego_builder::*;
+use std::sync::{Arc, Mutex};
+
+// Proportions réelles LEGO (diagramme de cotes : pas P = 8,0 mm, tenon ⌀ 4,8 mm,
+// hauteur de tenon 1,8 mm, brique H = 9,6 mm = 1,2 × P, plaque = H/3)
+const STUD_RADIUS_STUDS: f32 = 0.3; // rayon du tenon : (4,8/2) mm / 8 mm = 0,3 stud
+const STUD_HEIGHT_LAYERS: f32 = 0.1875; // hauteur tenon : 1,8 mm / 9,6 mm (1 couche = 1 brique)
+const STUD_SEGMENTS: usize = 12;
+/// Projection iso cohérente (axes orthonormés → proportions réelles LEGO
+/// préservées) à élévation 45° : ISO_B = facteur écran de (rx+ry),
+/// ISO_D = facteur écran de z, VIEW_Z = direction de vue (1, 1, VIEW_Z)
+/// avec VIEW_Z = 2·ISO_B/ISO_D (≈ 1,18).
+const ISO_B: f32 = 0.306;
+const ISO_D: f32 = 0.52;
+const VIEW_Z: f32 = 2.0 * ISO_B / ISO_D;
+/// Dénivellation max d'une rampe de pente par stud de longueur, en couches
+/// (tan 32° / 1,2) : plafonne l'angle des rampes pour qu'elles restent
+/// visibles sous la caméra (élévation 45°) à tous les angles de plateau.
+const SLOPE_MAX_DROP: f32 = 0.521;
+
+// ----- Palette BrickLink (guide des couleurs) -----
+const BL_RED: &str = "#D82424"; // Red
+const BL_BLUE: &str = "#196BCF"; // Blue
+const BL_YELLOW: &str = "#FFDA19"; // Yellow
+const BL_GREEN: &str = "#009D48"; // Green
+const BL_WHITE: &str = "#F3F4EF"; // White
+const BL_BLACK: &str = "#2E2E2E"; // Black
+const BL_LBG: &str = "#B9B9B9"; // Light Bluish Gray
+const BL_DBG: &str = "#7D7C78"; // Dark Bluish Gray
+const BL_ORANGE: &str = "#FF8D34"; // Orange
+
+fn hex_to_color32(hex: &str) -> Color32 {
+    let h = hex.trim_start_matches('#');
+    let r = u8::from_str_radix(&h[0..2], 16).unwrap_or(153);
+    let g = u8::from_str_radix(&h[2..4], 16).unwrap_or(153);
+    let b = u8::from_str_radix(&h[4..6], 16).unwrap_or(153);
+    Color32::from_rgb(r, g, b)
+}
+
+fn bl(hex: &str) -> Color32 {
+    hex_to_color32(hex)
+}
+
+fn shade(color: Color32, amt: i32) -> Color32 {
+    let f = |v: u8| -> u8 { (v as i32 + amt).clamp(0, 255) as u8 };
+    Color32::from_rgb(f(color.r()), f(color.g()), f(color.b()))
+}
+
+fn rotate_pt(p: Pos2, center: Pos2, ang: f32) -> Pos2 {
+    let (s, c) = ang.sin_cos();
+    let dx = p.x - center.x;
+    let dy = p.y - center.y;
+    egui::pos2(center.x + dx * c - dy * s, center.y + dx * s + dy * c)
+}
+
+fn piece_corners(x0: f32, y0: f32, w: i32, h: i32, cell: f32, center: Pos2, ang: f32) -> Vec<Pos2> {
+    let wf = w as f32 * cell;
+    let hf = h as f32 * cell;
+    [
+        egui::pos2(x0, y0),
+        egui::pos2(x0 + wf, y0),
+        egui::pos2(x0 + wf, y0 + hf),
+        egui::pos2(x0, y0 + hf),
+    ]
+    .iter()
+    .map(|c| rotate_pt(*c, center, ang))
+    .collect()
+}
+
+fn category_indices(kind: Kind) -> Vec<usize> {
+    PIECES
+        .iter()
+        .enumerate()
+        // catégories fusionnées : Briques & Plaques, Ronds & Plaques rondes
+        .filter(|(_, (_, d))| {
+            d.kind == kind
+                || (kind == Kind::Brick && d.kind == Kind::Plate)
+                || (kind == Kind::Round && d.kind == Kind::RoundPlate)
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
+fn category_label(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Brick => "Briques & Plaques",
+        Kind::Plate => "Plaques",
+        Kind::Round => "Ronds & Plaques rondes",
+        Kind::RoundPlate => "Plaques rondes",
+        Kind::Slope => "Sloped Brick",
+        Kind::Headlight => "Spéciales",
+        Kind::Technic => "Technic Bar",
+    }
+}
+
+/// Mappe des coordonnées locales de pente (descendant vers +y, origine au coin
+/// haut-gauche de l'emprise) vers les coordonnées du plateau.
+/// rot=90 tourne la pente : elle descend alors vers +x.
+fn slope_map(x: i32, y: i32, prot: i32, wl: i32, lx: f32, ly: f32) -> (f32, f32) {
+    if prot == 90 {
+        (x as f32 + ly, y as f32 + wl as f32 - lx)
+    } else {
+        (x as f32 + lx, y as f32 + ly)
+    }
+}
+
+/// Lèvre avant d'une pente : 1,6 mm / 9,6 mm (1 couche = 1 brique) = 1/6,
+/// sauf si la dénivellation est plafonnée (SLOPE_MAX_DROP) pour les rampes
+/// courtes. Sans plafond : rampe de 2 studs (16 mm) et dénivellation de 8 mm
+/// → angle 26,565° (pente 2x3) ; 1 stud de rampe → 45° (plafonné à 32°).
+pub const SLOPE_LIP: f32 = 1.0 / 6.0;
+
+/// Faces 3D d'une pente : (normale, polygone) en coordonnées plateau.
+/// Géométrie locale (d'après le plan « Sloped Bricks ») : dos vertical en y=0,
+/// dessus plat de profondeur 1 stud (avec tenons) à z1, rampe descendante
+/// jusqu'en y=hl au niveau z0 + lèvre (1/6 de la hauteur), puis face avant
+/// verticale (la lèvre). Les côtés sont des pentagones (profil exact).
+fn slope_faces_3d(
+    p: &Placement,
+    wl: i32,
+    hl: i32,
+    z0: f32,
+    z1: f32,
+    iso: &impl Fn(f32, f32, f32) -> Pos2,
+) -> Vec<((f32, f32, f32), Vec<Pos2>)> {
+    let t = 1.0_f32.min(hl as f32);
+    let bh = z1 - z0;
+    let run = (hl as f32 - t).max(0.0);
+    // dénivellation plafonnée (angle max 32°) pour que la rampe reste
+    // visible sous la caméra à tous les angles de plateau
+    let drop = (bh * (1.0 - SLOPE_LIP)).min(run * SLOPE_MAX_DROP);
+    let z_lip = z1 - drop;
+    let wlf = wl as f32;
+    let hlf = hl as f32;
+    let pt = |lx: f32, ly: f32, z: f32| {
+        let (bx, by) = slope_map(p.x, p.y, p.rot, wl, lx, ly);
+        iso(bx, by, z)
+    };
+    vec![
+        // dos vertical (normale -y)
+        (
+            (0.0, -1.0, 0.0),
+            vec![pt(0.0, 0.0, z0), pt(wlf, 0.0, z0), pt(wlf, 0.0, z1), pt(0.0, 0.0, z1)],
+        ),
+        // dessus plat (normale +z)
+        (
+            (0.0, 0.0, 1.0),
+            vec![pt(0.0, 0.0, z1), pt(wlf, 0.0, z1), pt(wlf, t, z1), pt(0.0, t, z1)],
+        ),
+        // rampe (normale (0, drop, run) : vers le haut et l'avant)
+        (
+            (0.0, drop, run),
+            vec![pt(0.0, t, z1), pt(wlf, t, z1), pt(wlf, hlf, z_lip), pt(0.0, hlf, z_lip)],
+        ),
+        // face avant verticale = lèvre (normale +y)
+        (
+            (0.0, 1.0, 0.0),
+            vec![pt(0.0, hlf, z_lip), pt(wlf, hlf, z_lip), pt(wlf, hlf, z0), pt(0.0, hlf, z0)],
+        ),
+        // côté gauche (normale -x) : pentagone de profil
+        (
+            (-1.0, 0.0, 0.0),
+            vec![
+                pt(0.0, 0.0, z0),
+                pt(0.0, 0.0, z1),
+                pt(0.0, t, z1),
+                pt(0.0, hlf, z_lip),
+                pt(0.0, hlf, z0),
+            ],
+        ),
+        // côté droit (normale +x) : pentagone de profil
+        (
+            (1.0, 0.0, 0.0),
+            vec![
+                pt(wlf, 0.0, z0),
+                pt(wlf, 0.0, z1),
+                pt(wlf, t, z1),
+                pt(wlf, hlf, z_lip),
+                pt(wlf, hlf, z0),
+            ],
+        ),
+    ]
+}
+
+/// Texture pointillée de la rampe (surface texturée du plan « Sloped Bricks ») :
+/// une grille de petits points sombres projetés sur le plan de la rampe,
+/// uniquement si la rampe est visible et assez grande à l'écran.
+fn draw_slope_texture_3d(
+    painter: &egui::Painter,
+    p: &Placement,
+    wl: i32,
+    hl: i32,
+    z0: f32,
+    z1: f32,
+    color: Color32,
+    iso: &impl Fn(f32, f32, f32) -> Pos2,
+    c: f32,
+    s: f32,
+    cell: f32,
+) {
+    let t = 1.0_f32.min(hl as f32);
+    let run = hl as f32 - t;
+    if run <= 0.01 {
+        return;
+    }
+    let bh = z1 - z0;
+    let drop = (bh * (1.0 - SLOPE_LIP)).min(run * SLOPE_MAX_DROP);
+    let z_lip = z1 - drop;
+    // rampe visible ? normale (0, drop, run) tournée du même angle que le plateau
+    let rnx = -drop * s;
+    let rny = drop * c;
+    if rnx + rny + VIEW_Z * run <= 0.0 {
+        return;
+    }
+    let pt = |lx: f32, ly: f32, z: f32| {
+        let (bx, by) = slope_map(p.x, p.y, p.rot, wl, lx, ly);
+        iso(bx, by, z)
+    };
+    // ne texturer que si la rampe est assez grande à l'écran
+    let a = pt(0.0, t, z1);
+    let b = pt(0.0, hl as f32, z_lip);
+    if (b - a).length() < 24.0 {
+        return;
+    }
+    let nu = (wl as f32 * 4.0).round().max(1.0) as i32; // 1 point / 0,25 stud
+    let nv = (run * 4.0).round().max(1.0) as i32;
+    let dot_r = (0.035 * cell).clamp(0.7_f32, 2.0_f32);
+    let dot_col = shade(color, -30);
+    for i in 0..nu {
+        for j in 0..nv {
+            let lx = (i as f32 + 0.5) / nu as f32 * wl as f32;
+            let u = (j as f32 + 0.5) / nv as f32;
+            let ly = t + u * run;
+            let z = z1 - u * drop;
+            painter.circle_filled(pt(lx, ly, z), dot_r, dot_col);
+        }
+    }
+}
+
+/// Dessine une brique phare 3D : brique avec un trou cylindrique traversant
+/// les faces avant/arrière (axe local y), centré à mi-hauteur.
+/// Diamètre du trou = 0,4 × largeur (8 LDU / 20 LDU d'après le plan LDU).
+/// Le trou est rendu comme une ellipse sombre avec un effet de profondeur
+/// (ellipse plus petite et plus foncée décalée vers l'intérieur).
+fn draw_headlight_3d(
+    painter: &egui::Painter,
+    p: &Placement,
+    wl: i32,
+    hl: i32,
+    z0: f32,
+    z1: f32,
+    color: Color32,
+    iso: &impl Fn(f32, f32, f32) -> Pos2,
+    c: f32,
+    s: f32,
+) {
+    let wlf = wl as f32;
+    let hlf = hl as f32;
+    let pt = |lx: f32, ly: f32, z: f32| {
+        let (bx, by) = slope_map(p.x, p.y, p.rot, wl, lx, ly);
+        iso(bx, by, z)
+    };
+    let stroke = Stroke::new(1.0_f32, bl(BL_BLACK));
+    let zc = (z0 + z1) / 2.0;
+    let r = 0.2 * wlf.min(hlf);
+    const N: usize = 20;
+    let tau = std::f32::consts::TAU;
+    let circle = |rad: f32, ly: f32| -> Vec<Pos2> {
+        (0..N)
+            .map(|i| {
+                let t = i as f32 / N as f32 * tau;
+                pt(wlf / 2.0 + rad * t.cos(), ly, zc + rad * t.sin())
+            })
+            .collect()
+    };
+
+    // faces simples : dessus et côtés ±x (pas de trou)
+    let simple_faces: [((f32, f32, f32), [Pos2; 4]); 3] = [
+        (
+            (0.0, 0.0, 1.0),
+            [pt(0.0, 0.0, z1), pt(wlf, 0.0, z1), pt(wlf, hlf, z1), pt(0.0, hlf, z1)],
+        ), // dessus
+        (
+            (1.0, 0.0, 0.0),
+            [pt(wlf, 0.0, z1), pt(wlf, hlf, z1), pt(wlf, hlf, z0), pt(wlf, 0.0, z0)],
+        ), // +x
+        (
+            (-1.0, 0.0, 0.0),
+            [pt(0.0, 0.0, z1), pt(0.0, hlf, z1), pt(0.0, hlf, z0), pt(0.0, 0.0, z0)],
+        ), // -x
+    ];
+    for ((nx, ny, nz), poly) in simple_faces {
+        let rnx = nx * c - ny * s;
+        let rny = nx * s + ny * c;
+        if rnx + rny + VIEW_Z * nz <= 0.0 {
+            continue;
+        }
+        let shade_amt = if nx == 0.0 && ny == 0.0 {
+            0
+        } else if rnx.abs() >= rny.abs() {
+            -12
+        } else {
+            -25
+        };
+        painter.add(egui::Shape::convex_polygon(
+            poly.to_vec(),
+            shade(color, shade_amt),
+            stroke,
+        ));
+    }
+
+    // faces ±y avec le trou traversant
+    for (ny, lyf, dir) in [(1.0_f32, hlf, -1.0_f32), (-1.0_f32, 0.0_f32, 1.0_f32)] {
+        let rnx = -ny * s;
+        let rny = ny * c;
+        if rnx + rny <= 0.0 {
+            continue; // face dos à la caméra
+        }
+        let shade_amt = if rnx.abs() >= rny.abs() { -12 } else { -25 };
+        let face = [
+            pt(0.0, lyf, z1),
+            pt(wlf, lyf, z1),
+            pt(wlf, lyf, z0),
+            pt(0.0, lyf, z0),
+        ];
+        painter.add(egui::Shape::convex_polygon(
+            face.to_vec(),
+            shade(color, shade_amt),
+            stroke,
+        ));
+        // trou : void sombre, puis ellipse plus petite décalée vers
+        // l'intérieur (profondeur factice), puis liseré
+        painter.add(egui::Shape::convex_polygon(
+            circle(r, lyf),
+            Color32::from_rgb(30, 30, 30),
+            Stroke::NONE,
+        ));
+        painter.add(egui::Shape::convex_polygon(
+            circle(r * 0.6, lyf + dir * 0.35 * hlf),
+            Color32::from_rgb(12, 12, 12),
+            Stroke::NONE,
+        ));
+        painter.add(egui::Shape::convex_polygon(
+            circle(r, lyf),
+            Color32::TRANSPARENT,
+            Stroke::new(1.5_f32, shade(color, -40)),
+        ));
+    }
+}
+
+/// Dessine une Technic Bar 3D : brique de largeur 1 (axe local x) et de
+/// longueur N (axe local y), avec des **trous cylindriques traversants réels**
+/// sur les grandes faces (±x local, ⌀ 0,6 stud comme les goupilles Technic),
+/// positionnés **entre les tenons** (longueur − 1 trous : 1x2 → 1, 1x3 → 2,
+/// 1x4 → 3…) et des tenons creux sur le dessus. Les trous sont de vrais
+/// passages : on voit les parois internes du cylindre et ce qui se trouve
+/// derrière la pièce à travers l'ouverture.
+fn draw_technic_3d(
+    painter: &egui::Painter,
+    p: &Placement,
+    wl: i32,
+    hl: i32,
+    z0: f32,
+    z1: f32,
+    color: Color32,
+    iso: &impl Fn(f32, f32, f32) -> Pos2,
+    c: f32,
+    s: f32,
+) {
+    let wlf = wl as f32;
+    let hlf = hl as f32;
+    let pt = |lx: f32, ly: f32, z: f32| {
+        let (bx, by) = slope_map(p.x, p.y, p.rot, wl, lx, ly);
+        iso(bx, by, z)
+    };
+    let stroke = Stroke::new(1.0_f32, bl(BL_BLACK));
+    let zc = (z0 + z1) / 2.0;
+    let r = 0.3 * wlf.min(hlf); // trou Technic : ⌀ 4,8 mm = 0,6 stud
+    let holes = piece_def(&p.piece_type)
+        .map(|d| hole_positions(&d))
+        .unwrap_or_default();
+    let tau = std::f32::consts::TAU;
+
+    // visibilité d'une normale locale : rotation pièce (rot) puis plateau
+    let vis = |nx: f32, ny: f32, nz: f32| -> (bool, f32, f32) {
+        let (bx, by) = if p.rot == 90 { (ny, -nx) } else { (nx, ny) };
+        let rnx = bx * c - by * s;
+        let rny = bx * s + by * c;
+        (rnx + rny + VIEW_Z * nz > 0.0, rnx, rny)
+    };
+    let shade_v = |rnx: f32, rny: f32| -> i32 {
+        if rnx.abs() >= rny.abs() {
+            -12
+        } else {
+            -25
+        }
+    };
+
+    // grandes faces ±x avec les trous traversants
+    for (nx, xf) in [(-1.0_f32, 0.0_f32), (1.0_f32, wlf)] {
+        let (v, rnx, rny) = vis(nx, 0.0, 0.0);
+        if !v {
+            continue; // face dos à la caméra
+        }
+        let face_col = shade(color, shade_v(rnx, rny));
+
+        // 0) intérieur sombre du trou (ombre portée) : sans cela, le fond du
+        // plateau se voit à travers l'ouverture et le trou ressemble à une
+        // tache grise. Les parois visibles sont dessinées par-dessus.
+        for &hy in &holes {
+            let circle: Vec<Pos2> = (0..20)
+                .map(|i| {
+                    let t = i as f32 / 20.0 * tau;
+                    pt(xf, hy + r * t.cos(), zc + r * t.sin())
+                })
+                .collect();
+            painter.add(egui::Shape::convex_polygon(
+                circle,
+                shade(color, -170),
+                Stroke::NONE,
+            ));
+        }
+
+        // 1) parois internes des trous (visibles à travers l'ouverture) :
+        // cylindre d'axe local x, normale entrante (0, -cos t, -sin t)
+        const NW: usize = 24;
+        for &hy in &holes {
+            for i in 0..NW {
+                let t0 = i as f32 / NW as f32 * tau;
+                let t1 = (i + 1) as f32 / NW as f32 * tau;
+                let tm = (t0 + t1) / 2.0;
+                if !vis(0.0, -tm.cos(), -tm.sin()).0 {
+                    continue;
+                }
+                let wall_col = shade(color, -110); // ombre portée dans le trou
+                // paroi raccourcie (0,3 stud depuis la face visible) pour ne
+                // pas déborder en rayures sur le dessus de la brique
+                let wd = 0.3_f32;
+                let (xa, xb) = if nx > 0.0 { (wlf - wd, wlf) } else { (0.0, wd) };
+                let quad = vec![
+                    pt(xa, hy + r * t0.cos(), zc + r * t0.sin()),
+                    pt(xa, hy + r * t1.cos(), zc + r * t1.sin()),
+                    pt(xb, hy + r * t1.cos(), zc + r * t1.sin()),
+                    pt(xb, hy + r * t0.cos(), zc + r * t0.sin()),
+                ];
+                painter.add(egui::Shape::convex_polygon(
+                    quad,
+                    wall_col,
+                    Stroke::new(0.5_f32, wall_col),
+                ));
+            }
+        }
+
+        // 2) face trouée : bandes pleines entre les trous + contour des
+        // trous (bandes haut/bas + tranches latérales autour du cercle)
+        let mut rects: Vec<(f32, f32, f32, f32)> = vec![]; // (ly0, ly1, za, zb)
+        for i in 0..=holes.len() {
+            let lo = if i == 0 { 0.0 } else { holes[i - 1] + r };
+            let hi = if i == holes.len() { hlf } else { holes[i] - r };
+            if hi > lo {
+                rects.push((lo, hi, z0, z1)); // bande pleine entre deux trous
+            }
+        }
+        for &hy in &holes {
+            rects.push((hy - r, hy + r, z0, zc - r)); // sous le trou
+            rects.push((hy - r, hy + r, zc + r, z1)); // au-dessus du trou
+            const NS: usize = 24;
+            for j in 0..NS {
+                let za = zc - r + 2.0 * r * j as f32 / NS as f32;
+                let zb = za + 2.0 * r / NS as f32;
+                let dz = (za + zb) / 2.0 - zc;
+                let dx = (r * r - dz * dz).max(0.0).sqrt();
+                rects.push((hy - r, hy - dx, za, zb)); // à gauche du cercle
+                rects.push((hy + dx, hy + r, za, zb)); // à droite du cercle
+            }
+        }
+        for (ly0, ly1, za, zb) in rects {
+            if ly1 - ly0 < 0.001 || zb - za < 0.001 {
+                continue;
+            }
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    pt(xf, ly0, za),
+                    pt(xf, ly1, za),
+                    pt(xf, ly1, zb),
+                    pt(xf, ly0, zb),
+                ],
+                face_col,
+                Stroke::NONE,
+            ));
+        }
+        // liseré des ouvertures
+        for &hy in &holes {
+            let circle: Vec<Pos2> = (0..20)
+                .map(|i| {
+                    let t = i as f32 / 20.0 * tau;
+                    pt(xf, hy + r * t.cos(), zc + r * t.sin())
+                })
+                .collect();
+            painter.add(egui::Shape::convex_polygon(
+                circle,
+                Color32::TRANSPARENT,
+                Stroke::new(1.2_f32, shade(color, -40)),
+            ));
+        }
+    }
+
+    // dessus
+    if vis(0.0, 0.0, 1.0).0 {
+        painter.add(egui::Shape::convex_polygon(
+            vec![
+                pt(0.0, 0.0, z1),
+                pt(wlf, 0.0, z1),
+                pt(wlf, hlf, z1),
+                pt(0.0, hlf, z1),
+            ],
+            color,
+            stroke,
+        ));
+    }
+    // extrémités ±y (faces courtes, sans trou)
+    for (ny, lyf) in [(-1.0_f32, 0.0_f32), (1.0_f32, hlf)] {
+        let (v, rnx, rny) = vis(0.0, ny, 0.0);
+        if !v {
+            continue;
+        }
+        painter.add(egui::Shape::convex_polygon(
+            vec![
+                pt(0.0, lyf, z1),
+                pt(wlf, lyf, z1),
+                pt(wlf, lyf, z0),
+                pt(0.0, lyf, z0),
+            ],
+            shade(color, shade_v(rnx, rny)),
+            stroke,
+        ));
+    }
+
+    // tenons creux sur le dessus
+    for sx in 0..wl {
+        for sy in 0..hl {
+            let (bx, by) =
+                slope_map(p.x, p.y, p.rot, wl, sx as f32 + 0.5, sy as f32 + 0.5);
+            draw_stud_3d(painter, iso, bx, by, z1, color, c, s, true);
+        }
+    }
+}
+
+/// Dessine un tenon 3D : mini-cylindre posé sur `z_top`, avec le logo « DUBO »
+/// dessiné dessus quand il est assez grand à l'écran.
+/// Proportions réelles : rayon 0,3 stud (⌀ 4,8 mm / pas 8 mm), hauteur 1,8 mm.
+fn draw_stud_3d(
+    painter: &egui::Painter,
+    iso: &impl Fn(f32, f32, f32) -> Pos2,
+    cx: f32,
+    cy: f32,
+    z_top: f32,
+    color: Color32,
+    c: f32,
+    s: f32,
+    hollow: bool,
+) {
+    let r = STUD_RADIUS_STUDS;
+    let z_stud = z_top + STUD_HEIGHT_LAYERS;
+    // côté du tenon : segments visibles uniquement
+    for i in 0..STUD_SEGMENTS {
+        let t0 = i as f32 / STUD_SEGMENTS as f32 * std::f32::consts::TAU;
+        let t1 = (i + 1) as f32 / STUD_SEGMENTS as f32 * std::f32::consts::TAU;
+        let tm = (t0 + t1) / 2.0;
+        let nx = tm.cos();
+        let ny = tm.sin();
+        let rnx = nx * c - ny * s;
+        let rny = nx * s + ny * c;
+        if rnx + rny <= 0.0 {
+            continue;
+        }
+        let dot = (rnx + rny) / 1.4142;
+        let shade_amt = (-25.0 + 15.0 * dot).round() as i32;
+        let seg_color = shade(color, shade_amt);
+        let quad = vec![
+            iso(cx + r * t0.cos(), cy + r * t0.sin(), z_stud),
+            iso(cx + r * t1.cos(), cy + r * t1.sin(), z_stud),
+            iso(cx + r * t1.cos(), cy + r * t1.sin(), z_top),
+            iso(cx + r * t0.cos(), cy + r * t0.sin(), z_top),
+        ];
+        painter.add(egui::Shape::convex_polygon(
+            quad,
+            seg_color,
+            Stroke::new(0.5_f32, seg_color),
+        ));
+    }
+    // dessus du tenon
+    let top: Vec<Pos2> = (0..STUD_SEGMENTS)
+        .map(|i| {
+            let t = i as f32 / STUD_SEGMENTS as f32 * std::f32::consts::TAU;
+            iso(cx + r * t.cos(), cy + r * t.sin(), z_stud)
+        })
+        .collect();
+    painter.add(egui::Shape::convex_polygon(
+        top,
+        shade(color, 12),
+        Stroke::new(1.0_f32, bl(BL_BLACK)),
+    ));
+    // logo « DUBO » si le tenon est assez grand à l'écran (pas sur un tenon creux)
+    if hollow {
+        // tenon creux : effet tube — fond sombre au fond du trou, paroi
+        // interne visible (segments dont la normale entrante fait face à la
+        // caméra) ombrée, puis liseré du bord.
+        let rh = r * 0.5;
+        let depth = 0.15_f32; // profondeur visuelle du trou (unités z)
+        let z_bot = z_stud - depth;
+        let tau = std::f32::consts::TAU;
+        // 1) fond sombre du trou
+        let bottom: Vec<Pos2> = (0..STUD_SEGMENTS)
+            .map(|i| {
+                let t = i as f32 / STUD_SEGMENTS as f32 * tau;
+                iso(cx + rh * t.cos(), cy + rh * t.sin(), z_bot)
+            })
+            .collect();
+        painter.add(egui::Shape::convex_polygon(
+            bottom,
+            Color32::from_rgb(18, 18, 18),
+            Stroke::NONE,
+        ));
+        // 2) paroi interne visible à travers l'ouverture
+        for i in 0..STUD_SEGMENTS {
+            let t0 = i as f32 / STUD_SEGMENTS as f32 * tau;
+            let t1 = (i + 1) as f32 / STUD_SEGMENTS as f32 * tau;
+            let tm = (t0 + t1) / 2.0;
+            // normale entrante du segment, tournée comme le plateau
+            let nx = -tm.cos();
+            let ny = -tm.sin();
+            let rnx = nx * c - ny * s;
+            let rny = nx * s + ny * c;
+            if rnx + rny <= 0.0 {
+                continue; // segment dos à la caméra
+            }
+            let dot = (rnx + rny) / 1.4142;
+            // paroi assombrie (ombre portée dans le trou) avec légère
+            // variation selon l'orientation
+            let wall_col = shade(color, -120 + (40.0 * dot) as i32);
+            let quad = vec![
+                iso(cx + rh * t0.cos(), cy + rh * t0.sin(), z_stud),
+                iso(cx + rh * t1.cos(), cy + rh * t1.sin(), z_stud),
+                iso(cx + rh * t1.cos(), cy + rh * t1.sin(), z_bot),
+                iso(cx + rh * t0.cos(), cy + rh * t0.sin(), z_bot),
+            ];
+            painter.add(egui::Shape::convex_polygon(
+                quad,
+                wall_col,
+                Stroke::new(0.5_f32, wall_col),
+            ));
+        }
+        // 3) liseré du bord du trou
+        let hole_top: Vec<Pos2> = (0..STUD_SEGMENTS)
+            .map(|i| {
+                let t = i as f32 / STUD_SEGMENTS as f32 * tau;
+                iso(cx + rh * t.cos(), cy + rh * t.sin(), z_stud)
+            })
+            .collect();
+        painter.add(egui::Shape::convex_polygon(
+            hole_top,
+            Color32::TRANSPARENT,
+            Stroke::new(1.0_f32, shade(color, -40)),
+        ));
+        return;
+    }
+    let center_px = iso(cx, cy, z_stud);
+    let edge_px = iso(cx + r, cy, z_stud);
+    let radius_px = (edge_px - center_px).length();
+    if radius_px > 6.0 {
+        let lum =
+            0.299 * color.r() as f32 + 0.587 * color.g() as f32 + 0.114 * color.b() as f32;
+        let text_color = if lum > 150.0 { bl(BL_BLACK) } else { bl(BL_WHITE) };
+        let font_size = (radius_px * 0.5).clamp(3.0_f32, 8.0_f32);
+        painter.text(
+            center_px,
+            egui::Align2::CENTER_CENTER,
+            "DUBO",
+            egui::FontId::proportional(font_size),
+            text_color,
+        );
+    }
+}
+
+/// Dessine un aperçu 2D (vue de dessus) d'une pièce dans un rect donné.
+fn draw_piece_preview(
+    ui: &mut egui::Ui,
+    rect: egui::Rect,
+    w: i32,
+    h: i32,
+    kind: Kind,
+    color: Color32,
+    rot: i32,
+    smooth: bool,
+) {
+    let (dw, dh) = if rot == 90 && w != h { (h, w) } else { (w, h) };
+    let max_w = (rect.width() - 16.0).max(10.0);
+    let max_h = (rect.height() - 16.0).max(10.0);
+    let scale = (max_w / dw as f32).min(max_h / dh as f32).min(22.0_f32);
+    let pr = egui::Rect::from_center_size(
+        rect.center(),
+        egui::vec2(dw as f32 * scale, dh as f32 * scale),
+    );
+    let stroke = Stroke::new(1.5_f32, bl(BL_BLACK));
+    let zero = egui::CornerRadius::ZERO;
+    if kind == Kind::Slope {
+        // aperçu en coin : côté haut à gauche, rampe vers la droite
+        let (ta, tb, tc) = (
+            egui::pos2(pr.min.x, pr.max.y),
+            egui::pos2(pr.min.x, pr.min.y),
+            egui::pos2(pr.max.x, pr.max.y),
+        );
+        let tri = vec![ta, tb, tc];
+        ui.painter().add(egui::Shape::convex_polygon(tri, color, stroke));
+        // texture pointillée (surface texturée de la rampe)
+        let dot_col = shade(color, -30);
+        for i in 0..4 {
+            for j in 0..4 {
+                let u = (i as f32 + 0.5) / 4.0 * 0.85;
+                let v = (j as f32 + 0.5) / 4.0 * 0.85;
+                if u + v > 0.9 {
+                    continue;
+                }
+                let dp = ta + (tb - ta) * u + (tc - ta) * v;
+                ui.painter().circle_filled(dp, 1.0, dot_col);
+            }
+        }
+        let sc = egui::pos2(pr.min.x + scale * 0.5, pr.min.y + scale * 0.5);
+        ui.painter().circle_stroke(
+            sc,
+            (scale * 0.3).max(2.0),
+            Stroke::new(1.0_f32, Color32::from_black_alpha(80)),
+        );
+    } else if kind == Kind::Round || kind == Kind::RoundPlate {
+        // aperçu ellipse (cylindre vu de dessus)
+        let ra = (pr.width() / 2.0 - 2.0).max(2.0);
+        let rb = (pr.height() / 2.0 - 2.0).max(2.0);
+        let ccx = pr.center().x;
+        let ccy = pr.center().y;
+        let ellipse: Vec<Pos2> = (0..32)
+            .map(|i| {
+                let t = i as f32 / 32.0 * std::f32::consts::TAU;
+                egui::pos2(ccx + ra * t.cos(), ccy + rb * t.sin())
+            })
+            .collect();
+        ui.painter().add(egui::Shape::convex_polygon(ellipse, color, stroke));
+        if !smooth {
+            for sx in 0..dw {
+                for sy in 0..dh {
+                    let lx = sx as f32 + 0.5;
+                    let ly = sy as f32 + 0.5;
+                    let ex = (lx - dw as f32 / 2.0) / (dw as f32 / 2.0);
+                    let ey = (ly - dh as f32 / 2.0) / (dh as f32 / 2.0);
+                    if ex * ex + ey * ey <= 0.64 {
+                        let c = egui::pos2(pr.min.x + lx * scale, pr.min.y + ly * scale);
+                        ui.painter().circle_stroke(
+                            c,
+                            (scale * 0.3).max(2.0),
+                            Stroke::new(1.0_f32, Color32::from_black_alpha(80)),
+                        );
+                    }
+                }
+            }
+        }
+    } else if kind == Kind::Headlight {
+        // aperçu brique phare : carré + trou central sombre
+        ui.painter().rect_filled(pr, zero, color);
+        ui.painter().rect_stroke(pr, zero, stroke, egui::StrokeKind::Middle);
+        let hr = (0.2 * dw.min(dh) as f32 * scale).max(2.0);
+        let ccx = pr.center().x;
+        let ccy = pr.center().y;
+        let hole: Vec<Pos2> = (0..20)
+            .map(|i| {
+                let t = i as f32 / 20.0 * std::f32::consts::TAU;
+                egui::pos2(ccx + hr * t.cos(), ccy + hr * t.sin())
+            })
+            .collect();
+        ui.painter().add(egui::Shape::convex_polygon(
+            hole,
+            Color32::from_rgb(30, 30, 30),
+            Stroke::new(1.0_f32, shade(color, -40)),
+        ));
+    } else if kind == Kind::Technic {
+        // aperçu brique Technic : rectangle + tenons creux (anneau + trou sombre)
+        ui.painter().rect_filled(pr, zero, color);
+        ui.painter().rect_stroke(pr, zero, stroke, egui::StrokeKind::Middle);
+        for sx in 0..dw {
+            for sy in 0..dh {
+                let cc = egui::pos2(
+                    pr.min.x + (sx as f32 + 0.5) * scale,
+                    pr.min.y + (sy as f32 + 0.5) * scale,
+                );
+                let sr = (scale * 0.3).max(2.0);
+                ui.painter().circle_stroke(
+                    cc,
+                    sr,
+                    Stroke::new(1.0_f32, Color32::from_black_alpha(80)),
+                );
+                ui.painter()
+                    .circle_filled(cc, sr * 0.5, Color32::from_rgb(30, 30, 30));
+            }
+        }
+    } else {
+        ui.painter().rect_filled(pr, zero, color);
+        ui.painter().rect_stroke(pr, zero, stroke, egui::StrokeKind::Middle);
+        if !smooth {
+            for sx in 0..dw {
+                for sy in 0..dh {
+                    let c = egui::pos2(
+                        pr.min.x + (sx as f32 + 0.5) * scale,
+                        pr.min.y + (sy as f32 + 0.5) * scale,
+                    );
+                    ui.painter().circle_stroke(
+                        c,
+                        (scale * 0.3).max(2.0),
+                        Stroke::new(1.0_f32, Color32::from_black_alpha(80)),
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Thème flat design basé sur la palette BrickLink : aplats de couleur,
+/// coins droits, pas d'ombres.
+fn apply_flat_theme(ctx: &egui::Context) {
+    let black = bl(BL_BLACK);
+    let white = bl(BL_WHITE);
+    let blue = bl(BL_BLUE);
+    let red = bl(BL_RED);
+    let yellow = bl(BL_YELLOW);
+    let dbg = bl(BL_DBG);
+    let zero = egui::CornerRadius::ZERO;
+
+    let mut visuals = egui::Visuals::dark();
+    visuals.panel_fill = black;
+    visuals.window_fill = black;
+    visuals.extreme_bg_color = Color32::from_rgb(0x21, 0x21, 0x21);
+    visuals.faint_bg_color = Color32::from_rgb(0x3A, 0x3A, 0x3A);
+    visuals.window_corner_radius = zero;
+    visuals.menu_corner_radius = zero;
+    visuals.override_text_color = Some(white);
+    visuals.hyperlink_color = yellow;
+    visuals.selection.bg_fill = blue.linear_multiply(0.6);
+    visuals.selection.stroke = Stroke::new(1.0_f32, white);
+
+    visuals.widgets.noninteractive.bg_fill = black;
+    visuals.widgets.noninteractive.weak_bg_fill = black;
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, dbg);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, white);
+    visuals.widgets.noninteractive.corner_radius = zero;
+
+    visuals.widgets.inactive.bg_fill = Color32::from_rgb(0x3D, 0x3D, 0x3D);
+    visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(0x3D, 0x3D, 0x3D);
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, dbg);
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, white);
+    visuals.widgets.inactive.corner_radius = zero;
+
+    visuals.widgets.hovered.bg_fill = blue;
+    visuals.widgets.hovered.weak_bg_fill = blue;
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, blue);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, white);
+    visuals.widgets.hovered.corner_radius = zero;
+
+    visuals.widgets.active.bg_fill = red;
+    visuals.widgets.active.weak_bg_fill = red;
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, red);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, white);
+    visuals.widgets.active.corner_radius = zero;
+
+    visuals.widgets.open.bg_fill = blue;
+    visuals.widgets.open.weak_bg_fill = blue;
+    visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, blue);
+    visuals.widgets.open.fg_stroke = Stroke::new(1.0_f32, white);
+    visuals.widgets.open.corner_radius = zero;
+
+    ctx.set_visuals(visuals);
+
+    let mut style = (*ctx.style()).clone();
+    style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+    style.spacing.button_padding = egui::vec2(10.0, 5.0);
+    style.spacing.window_margin = egui::Margin::same(10);
+    ctx.set_style(style);
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum Tool {
+    Add,
+    Remove,
+    Recolor,
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum MainTab {
+    Builder,
+    Creation,
+    Stock,
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum ListView {
+    Pieces,
+    Used,
+}
+
+#[derive(Clone)]
+struct StockEntry {
+    piece_type: String,
+    color: String,
+    qty: i32,
+}
+
+/// Critère de tri de la page stock.
+#[derive(Clone, Copy, PartialEq)]
+enum StockSort {
+    Name,
+    Category,
+    Color,
+    Qty,
+    Dispo,
+}
+
+impl StockSort {
+    fn label(self) -> &'static str {
+        match self {
+            StockSort::Name => "Nom (A-Z)",
+            StockSort::Category => "Catégorie",
+            StockSort::Color => "Couleur",
+            StockSort::Qty => "Quantité",
+            StockSort::Dispo => "Disponibles",
+        }
+    }
+}
+
+struct LegoApp {
+    model: Vec<Placement>,
+    tool: Tool,
+    category: Kind,
+    piece_idx: usize,
+    custom_w: i32,
+    custom_h: i32,
+    custom_active: bool,
+    plate_mode: bool,
+    /// Variante lisse (sans tenons) de la pièce courante (plaques uniquement).
+    lisse: bool,
+    /// Variante « 2 trous » (un trou sous chaque tenon) — Technic Bar uniquement.
+    trous2: bool,
+    color_idx: usize,
+    rot: i32,
+    layer: i32,
+    view_3d: bool,
+    board_angle: f32,
+    zoom_3d: f32,
+    size_popup_open: bool,
+    main_tab: MainTab,
+    list_tab: ListView,
+    show_left: bool,
+    show_right: bool,
+    stock: Vec<StockEntry>,
+    stock_qty: i32,
+    /// Recherche texte de la page stock (nom de pièce ou couleur).
+    stock_search: String,
+    /// Tri courant de la page stock.
+    stock_sort: StockSort,
+    /// Page courante de la pagination du stock (0-based).
+    stock_page: usize,
+    /// Index de l'entrée de stock sélectionnée dans le menu Design.
+    design_sel: Option<usize>,
+    status: String,
+    status_error: bool,
+    /// Prototype de rendu 3D GPU (OpenGL via callback egui_glow).
+    gl_gpu: bool,
+    gl_shared: Arc<Mutex<gl3d::Shared>>,
+    gl_cb: Arc<dyn std::any::Any + Send + Sync>,
+    gl_cache_key: u64,
+    gl_cache_verts: Arc<Vec<f32>>,
+}
+
+impl LegoApp {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        apply_flat_theme(&cc.egui_ctx);
+        // charge le stock persisté dans la base de données SQLite
+        let stock: Vec<StockEntry> = load_stock_db(&default_db_path())
+            .into_iter()
+            .map(|(piece_type, color, qty)| StockEntry {
+                piece_type,
+                color,
+                qty,
+            })
+            .collect();
+        let gl_shared = Arc::new(Mutex::new(gl3d::Shared::default()));
+        let gl_cb = gl3d::make_callback(gl_shared.clone());
+        Self {
+            model: vec![],
+            tool: Tool::Add,
+            category: Kind::Brick,
+            piece_idx: 6, // Brique 2x4
+            custom_w: 2,
+            custom_h: 4,
+            custom_active: false,
+            plate_mode: false,
+            lisse: false,
+            trous2: false,
+            color_idx: 0, // Rouge
+            rot: 0,
+            layer: 0,
+            view_3d: false,
+            board_angle: 0.0,
+            zoom_3d: 1.0,
+            size_popup_open: false,
+            main_tab: MainTab::Builder,
+            list_tab: ListView::Pieces,
+            show_left: true,
+            show_right: true,
+            stock,
+            stock_qty: 1,
+            stock_search: String::new(),
+            stock_sort: StockSort::Name,
+            stock_page: 0,
+            design_sel: None,
+            status: String::new(),
+            status_error: false,
+            gl_gpu: false,
+            gl_shared,
+            gl_cb,
+            gl_cache_key: 0,
+            gl_cache_verts: Arc::new(Vec::new()),
+        }
+    }
+
+    /// Kind de la catégorie courante : dans la catégorie fusionnée
+    /// Briques & Plaques, le mode brique/plaque décide du kind.
+    fn current_kind(&self) -> Kind {
+        match self.category {
+            Kind::Brick => {
+                if self.plate_mode {
+                    Kind::Plate
+                } else {
+                    Kind::Brick
+                }
+            }
+            Kind::Round => {
+                if self.plate_mode {
+                    Kind::RoundPlate
+                } else {
+                    Kind::Round
+                }
+            }
+            k => k,
+        }
+    }
+
+    /// Préfixe de la catégorie courante : dans la catégorie fusionnée
+    /// Briques & Plaques, le mode brique/plaque décide du préfixe (et donc
+    /// de la hauteur figée : 1 ou 1/3).
+    fn current_prefix(&self) -> &'static str {
+        kind_prefix(self.current_kind())
+    }
+
+    /// Nom de la pièce sélectionnée. Dans le menu Design : uniquement une
+    /// pièce du stock (entrée sélectionnée dans le panneau gauche). Dans les
+    /// onglets Création/Stock : preset ou taille saisie librement (avec les
+    /// règles de catégorie appliquées, ex. largeur Technic = 1).
+    fn selected_piece(&self) -> String {
+        if self.main_tab == MainTab::Builder {
+            if let Some(i) = self.design_sel {
+                if let Some(e) = self.stock.get(i) {
+                    return e.piece_type.clone();
+                }
+            }
+            return String::new();
+        }
+        if self.custom_active {
+            let (w, h) =
+                apply_category_rules(self.current_kind(), self.custom_w, self.custom_h);
+            // variante lisse : « Plaque lisse 3x5 », « Plaque ronde lisse 2x2 »…
+            let ck = self.current_kind();
+            let lisse_inf = if self.lisse && matches!(ck, Kind::Plate | Kind::RoundPlate) {
+                " lisse"
+            } else {
+                ""
+            };
+            // variante « 2 trous » : « Technic Bar 1x6 (2 trous) »…
+            let trous_inf = if self.trous2 && ck == Kind::Technic {
+                if h == 1 {
+                    " (1 trou)"
+                } else {
+                    " (2 trous)"
+                }
+            } else {
+                ""
+            };
+            format!("{}{} {}x{}{}", self.current_prefix(), lisse_inf, w, h, trous_inf)
+        } else {
+            PIECES[self.piece_idx].0.to_string()
+        }
+    }
+
+    /// Couleur sélectionnée : dans le menu Design, celle de l'entrée de stock
+    /// choisie ; sinon la pastille de couleur active.
+    fn selected_color(&self) -> &str {
+        if self.main_tab == MainTab::Builder {
+            if let Some(i) = self.design_sel {
+                if let Some(e) = self.stock.get(i) {
+                    return &e.color;
+                }
+            }
+            return "Rouge";
+        }
+        LEGO_COLORS[self.color_idx].0
+    }
+
+    fn set_status(&mut self, msg: String, error: bool) {
+        self.status = msg;
+        self.status_error = error;
+    }
+
+    fn max_layer(&self) -> i32 {
+        self.model.iter().map(|p| p.layer).max().unwrap_or(-1) + 1
+    }
+
+    /// Ajoute des pièces au stock (fusionne si la référence existe déjà)
+    /// et persiste le stock dans la base de données.
+    fn add_to_stock(&mut self, piece_type: String, color: String, qty: i32) {
+        let msg = format!("Stock : {} {} ×{}", piece_type, color, qty);
+        if let Some(e) = self
+            .stock
+            .iter_mut()
+            .find(|e| e.piece_type == piece_type && e.color == color)
+        {
+            e.qty += qty;
+        } else {
+            self.stock.push(StockEntry {
+                piece_type,
+                color,
+                qty,
+            });
+        }
+        self.set_status(msg, false);
+        self.persist_stock();
+    }
+
+    /// Sauvegarde le stock dans la base de données SQLite.
+    fn persist_stock(&mut self) {
+        let tuples = self.stock_tuples();
+        if let Err(e) = save_stock_db(&default_db_path(), &tuples) {
+            self.set_status(format!("Sauvegarde DB impossible : {e}"), true);
+        }
+    }
+
+    fn stock_tuples(&self) -> Vec<(String, String, i32)> {
+        self.stock
+            .iter()
+            .map(|e| (e.piece_type.clone(), e.color.clone(), e.qty))
+            .collect()
+    }
+
+    fn click_cell(&mut self, x: i32, y: i32) {
+        match self.tool {
+            Tool::Add => {
+                let piece = self.selected_piece();
+                if piece.is_empty() {
+                    self.set_status(
+                        "Choisissez d'abord une pièce du stock (panneau gauche).".to_string(),
+                        true,
+                    );
+                    return;
+                }
+                let color = self.selected_color().to_string();
+                // menu Design : uniquement les pièces du stock, dans la
+                // limite des quantités disponibles
+                let dispo = available_parts(&self.stock_tuples(), &self.model)
+                    .iter()
+                    .find(|(t, c, _, _, _)| *t == piece && *c == color)
+                    .map(|e| e.4)
+                    .unwrap_or(0);
+                if dispo <= 0 {
+                    self.set_status(
+                        format!("Stock épuisé ou absent : {} {}.", piece, color),
+                        true,
+                    );
+                    return;
+                }
+                // empilement automatique : si la case est occupée sur la couche
+                // active, la pièce se pose sur la première couche libre au-dessus
+                match stack_target_layer(
+                    &self.model,
+                    &piece,
+                    self.rot,
+                    x,
+                    y,
+                    self.layer,
+                    GRID_W,
+                    GRID_H,
+                ) {
+                    Some(target) => {
+                        add_piece(&mut self.model, &piece, &color, x, y, target, self.rot, false);
+                        let stacked = target != self.layer;
+                        self.layer = target; // la vue suit la nouvelle couche
+                        self.set_status(
+                            format!(
+                                "{} {} posée en ({}, {}) — couche {}{}",
+                                piece,
+                                color,
+                                x,
+                                y,
+                                target,
+                                if stacked { " (empilée automatiquement)" } else { "" }
+                            ),
+                            false,
+                        );
+                    }
+                    None => {
+                        let (w, h, _) = piece_dims(&piece, self.rot);
+                        self.set_status(
+                            format!(
+                                "Impossible : hors grille (empreinte {}x{} en ({}, {})).",
+                                w, h, x, y
+                            ),
+                            true,
+                        );
+                    }
+                }
+            }
+            Tool::Remove => {
+                if let Some(p) = remove_at(&mut self.model, x, y, self.layer) {
+                    self.set_status(
+                        format!("{} {} retirée de ({}, {})", p.piece_type, p.color, x, y),
+                        false,
+                    );
+                }
+            }
+            Tool::Recolor => {
+                let color = self.selected_color().to_string();
+                // couche active d'abord, puis les couches du dessous (fantômes)
+                let mut target: Option<usize> = None;
+                for l in (0..=self.layer).rev() {
+                    if let Some(idx) = self
+                        .model
+                        .iter()
+                        .position(|p| p.layer == l && contains(p, x, y))
+                    {
+                        target = Some(idx);
+                        break;
+                    }
+                }
+                match target {
+                    Some(idx) => {
+                        let old = self.model[idx].color.clone();
+                        self.model[idx].color = color.clone();
+                        let name = self.model[idx].piece_type.clone();
+                        self.set_status(format!("{} recolorée : {} ➡ {}", name, old, color), false);
+                    }
+                    None => self.set_status(
+                        format!("Aucune pièce en ({}, {}) à recolorer.", x, y),
+                        true,
+                    ),
+                }
+            }
+        }
+    }
+
+    fn export_json(&mut self) {
+        let meta = serde_json::json!({"name": "mon-modele", "grid": [GRID_W, GRID_H]});
+        let text = to_json(&self.model, meta);
+        if let Some(path) = rfd::FileDialog::new()
+            .set_file_name("modele_lego.json")
+            .add_filter("JSON", &["json"])
+            .save_file()
+        {
+            match std::fs::write(&path, text) {
+                Ok(_) => self.set_status(format!("Modèle exporté vers {}", path.display()), false),
+                Err(e) => self.set_status(format!("Erreur d'écriture : {}", e), true),
+            }
+        }
+    }
+
+    fn export_csv(&mut self) {
+        let mut csv = String::from("Pièce,Couleur,Quantité\n");
+        for (t, c, q) in parts_list(&self.model) {
+            csv.push_str(&format!("{},{},{}\n", t, c, q));
+        }
+        if let Some(path) = rfd::FileDialog::new()
+            .set_file_name("liste_pieces.csv")
+            .add_filter("CSV", &["csv"])
+            .save_file()
+        {
+            match std::fs::write(&path, csv) {
+                Ok(_) => self.set_status(format!("Liste de pièces exportée vers {}", path.display()), false),
+                Err(e) => self.set_status(format!("Erreur d'écriture : {}", e), true),
+            }
+        }
+    }
+
+    fn import_json(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("JSON", &["json"])
+            .pick_file()
+        {
+            match std::fs::read_to_string(&path) {
+                Ok(text) => match from_json(&text) {
+                    Ok(model) => {
+                        let n = model.len();
+                        self.model = model;
+                        self.layer = 0;
+                        self.set_status(format!("{} pièces importées.", n), false);
+                    }
+                    Err(e) => self.set_status(format!("Fichier invalide : {}", e), true),
+                },
+                Err(e) => self.set_status(format!("Erreur de lecture : {}", e), true),
+            }
+        }
+    }
+
+    // ----- Vue 2D : plateau pivotable, cadrage automatique -----
+    fn show_2d(&mut self, ui: &mut egui::Ui) {
+        let avail = ui.available_size();
+        let (response, painter) = ui.allocate_painter(avail, egui::Sense::click());
+        let rect = response.rect;
+        let center = rect.center();
+        let ang = self.board_angle.to_radians();
+        let (s, c) = ang.sin_cos();
+        let zero = egui::CornerRadius::ZERO;
+
+        // fond de l'écran : sombre, distinct du plateau clair
+        painter.rect_filled(rect, zero, bl(BL_BLACK));
+
+        // cadrage automatique : le plateau tourné tient dans la zone visible
+        let bbox_studs = GRID_W as f32 * (s.abs() + c.abs());
+        let margin = 40.0_f32;
+        let cell = ((rect.width().min(rect.height()) - margin) / bbox_studs).clamp(6.0_f32, 40.0_f32);
+        let board = GRID_W as f32 * cell;
+        let origin = center - egui::vec2(board / 2.0, board / 2.0);
+        let stud_r = cell * STUD_RADIUS_STUDS; // rayon tenon : 0,3 stud (⌀ 4,8 mm / pas 8 mm)
+
+        // plateau (plaque de base claire) — polygone tourné
+        let board_corners = [
+            origin,
+            origin + egui::vec2(board, 0.0),
+            origin + egui::vec2(board, board),
+            origin + egui::vec2(0.0, board),
+        ];
+        let board_poly: Vec<Pos2> = board_corners
+            .iter()
+            .map(|p| rotate_pt(*p, center, ang))
+            .collect();
+        painter.add(egui::Shape::convex_polygon(
+            board_poly,
+            bl(BL_LBG),
+            Stroke::new(2.0_f32, bl(BL_DBG)),
+        ));
+
+        // grille tournée
+        let grid_stroke = Stroke::new(1.0_f32, bl(BL_WHITE).linear_multiply(0.75));
+        for i in 0..=GRID_W {
+            let t = i as f32 * cell;
+            painter.line_segment(
+                [
+                    rotate_pt(origin + egui::vec2(t, 0.0), center, ang),
+                    rotate_pt(origin + egui::vec2(t, board), center, ang),
+                ],
+                grid_stroke,
+            );
+            painter.line_segment(
+                [
+                    rotate_pt(origin + egui::vec2(0.0, t), center, ang),
+                    rotate_pt(origin + egui::vec2(board, t), center, ang),
+                ],
+                grid_stroke,
+            );
+        }
+
+        // pièces : couches inférieures en transparence, couche active opaque
+        let mut draw_list: Vec<(&Placement, bool)> = self
+            .model
+            .iter()
+            .filter(|p| p.layer <= self.layer)
+            .map(|p| (p, p.layer == self.layer))
+            .collect();
+        draw_list.sort_by_key(|(p, _)| p.layer);
+        for (p, is_active) in draw_list {
+            let (w, h, kind) = piece_dims(&p.piece_type, p.rot);
+            let smooth = piece_smooth(&p.piece_type);
+            let base = hex_to_color32(color_hex(&p.color));
+            let (color, piece_stroke) = if is_active {
+                (base, Stroke::new(2.0_f32, bl(BL_BLACK)))
+            } else {
+                // couche du dessous en transparence
+                (base.linear_multiply(0.25), Stroke::new(1.0_f32, bl(BL_DBG)))
+            };
+            let x0 = origin.x + p.x as f32 * cell;
+            let y0 = origin.y + p.y as f32 * cell;
+            if kind == Kind::Slope {
+                let d = piece_def(&p.piece_type).expect("pièce inconnue");
+                let (wl, hl) = (d.w, d.h);
+                let t = 1.0_f32.min(hl as f32);
+                // emprise complète
+                painter.add(egui::Shape::convex_polygon(
+                    piece_corners(x0, y0, w, h, cell, center, ang),
+                    color,
+                    piece_stroke,
+                ));
+                // zone de rampe (plus sombre) : y local ∈ [t, hl]
+                let ramp: Vec<Pos2> = [
+                    (0.0, t),
+                    (wl as f32, t),
+                    (wl as f32, hl as f32),
+                    (0.0, hl as f32),
+                ]
+                .iter()
+                .map(|(lx, ly)| {
+                    let (bx, by) = slope_map(p.x, p.y, p.rot, wl, *lx, *ly);
+                    rotate_pt(origin + egui::vec2(bx * cell, by * cell), center, ang)
+                })
+                .collect();
+                let ramp_color = shade(base, -20);
+                let ramp_color = if is_active {
+                    ramp_color
+                } else {
+                    ramp_color.linear_multiply(0.25)
+                };
+                let ramp_stroke = if is_active {
+                    Stroke::new(1.0_f32, bl(BL_BLACK))
+                } else {
+                    Stroke::new(1.0_f32, bl(BL_BLACK).linear_multiply(0.25))
+                };
+                painter.add(egui::Shape::convex_polygon(ramp, ramp_color, ramp_stroke));
+                // texture pointillée sur la zone de rampe (couche active uniquement)
+                if is_active && cell >= 10.0 {
+                    let dot_col = shade(base, -35);
+                    let nu = ((wl as f32) * 2.0).round().max(1.0) as i32;
+                    let nv = ((hl as f32 - t) * 2.0).round().max(1.0) as i32;
+                    for i in 0..nu {
+                        for j in 0..nv {
+                            let lx = (i as f32 + 0.5) / nu as f32 * wl as f32;
+                            let ly = t + (j as f32 + 0.5) / nv as f32 * (hl as f32 - t);
+                            let (bx, by) = slope_map(p.x, p.y, p.rot, wl, lx, ly);
+                            let cc =
+                                rotate_pt(origin + egui::vec2(bx * cell, by * cell), center, ang);
+                            painter.circle_filled(cc, 1.0, dot_col);
+                        }
+                    }
+                }
+                // tenons sur le dessus plat (seulement sur la couche active)
+                if is_active {
+                    for sx in 0..wl {
+                        let (bx, by) = slope_map(p.x, p.y, p.rot, wl, sx as f32 + 0.5, 0.5);
+                        let cc = rotate_pt(origin + egui::vec2(bx * cell, by * cell), center, ang);
+                        painter.circle(
+                            cc,
+                            stud_r,
+                            shade(color, 10),
+                            Stroke::new(1.0_f32, Color32::from_black_alpha(80)),
+                        );
+                    }
+                }
+            } else if kind == Kind::Round || kind == Kind::RoundPlate {
+                // cylindre vu de dessus : ellipse inscrite dans l'emprise
+                let ccx = x0 + w as f32 * cell / 2.0;
+                let ccy = y0 + h as f32 * cell / 2.0;
+                let ra = (w as f32 * cell / 2.0 - 2.0).max(2.0);
+                let rb = (h as f32 * cell / 2.0 - 2.0).max(2.0);
+                let ellipse: Vec<Pos2> = (0..32)
+                    .map(|i| {
+                        let t = i as f32 / 32.0 * std::f32::consts::TAU;
+                        rotate_pt(egui::pos2(ccx + ra * t.cos(), ccy + rb * t.sin()), center, ang)
+                    })
+                    .collect();
+                painter.add(egui::Shape::convex_polygon(ellipse, color, piece_stroke));
+                if is_active && !smooth {
+                    let mut any_stud = false;
+                    for sx in 0..w {
+                        for sy in 0..h {
+                            let lx = sx as f32 + 0.5;
+                            let ly = sy as f32 + 0.5;
+                            let ex = (lx - w as f32 / 2.0) / (w as f32 / 2.0);
+                            let ey = (ly - h as f32 / 2.0) / (h as f32 / 2.0);
+                            if ex * ex + ey * ey <= 0.36 {
+                                let cc = rotate_pt(
+                                    egui::pos2(x0 + lx * cell, y0 + ly * cell),
+                                    center,
+                                    ang,
+                                );
+                                painter.circle(
+                                    cc,
+                                    stud_r,
+                                    shade(color, 10),
+                                    Stroke::new(1.0_f32, Color32::from_black_alpha(80)),
+                                );
+                                any_stud = true;
+                            }
+                        }
+                    }
+                    if !any_stud {
+                        // petit rond : un tenon central
+                        let cc = rotate_pt(
+                            egui::pos2(
+                                x0 + w as f32 * cell / 2.0,
+                                y0 + h as f32 * cell / 2.0,
+                            ),
+                            center,
+                            ang,
+                        );
+                        painter.circle(
+                            cc,
+                            stud_r,
+                            shade(color, 10),
+                            Stroke::new(1.0_f32, Color32::from_black_alpha(80)),
+                        );
+                    }
+                }
+            } else if kind == Kind::Headlight {
+                // brique phare : empreinte + trou circulaire central (pas de tenon)
+                painter.add(egui::Shape::convex_polygon(
+                    piece_corners(x0, y0, w, h, cell, center, ang),
+                    color,
+                    piece_stroke,
+                ));
+                let ccx = x0 + w as f32 * cell / 2.0;
+                let ccy = y0 + h as f32 * cell / 2.0;
+                let hr = (0.2 * w.min(h) as f32 * cell).max(2.0);
+                let (hole_col, rim_col) = if is_active {
+                    (Color32::from_rgb(30, 30, 30), shade(base, -40))
+                } else {
+                    (
+                        Color32::from_rgb(30, 30, 30).linear_multiply(0.25),
+                        shade(base, -40).linear_multiply(0.25),
+                    )
+                };
+                let hole: Vec<Pos2> = (0..20)
+                    .map(|i| {
+                        let t = i as f32 / 20.0 * std::f32::consts::TAU;
+                        rotate_pt(
+                            egui::pos2(ccx + hr * t.cos(), ccy + hr * t.sin()),
+                            center,
+                            ang,
+                        )
+                    })
+                    .collect();
+                painter.add(egui::Shape::convex_polygon(
+                    hole,
+                    hole_col,
+                    Stroke::new(1.5_f32, rim_col),
+                ));
+            } else if kind == Kind::Technic {
+                // brique Technic : empreinte + tenons creux (disque + trou sombre)
+                painter.add(egui::Shape::convex_polygon(
+                    piece_corners(x0, y0, w, h, cell, center, ang),
+                    color,
+                    piece_stroke,
+                ));
+                if is_active {
+                    for sx in 0..w {
+                        for sy in 0..h {
+                            let cc = rotate_pt(
+                                egui::pos2(
+                                    x0 + (sx as f32 + 0.5) * cell,
+                                    y0 + (sy as f32 + 0.5) * cell,
+                                ),
+                                center,
+                                ang,
+                            );
+                            painter.circle(
+                                cc,
+                                stud_r,
+                                shade(color, 10),
+                                Stroke::new(1.0_f32, Color32::from_black_alpha(80)),
+                            );
+                            painter.circle_filled(
+                                cc,
+                                stud_r * 0.5,
+                                Color32::from_rgb(30, 30, 30),
+                            );
+                        }
+                    }
+                }
+            } else {
+                painter.add(egui::Shape::convex_polygon(
+                    piece_corners(x0, y0, w, h, cell, center, ang),
+                    color,
+                    piece_stroke,
+                ));
+                if is_active && !smooth {
+                    for sx in 0..w {
+                        for sy in 0..h {
+                            let cc = rotate_pt(
+                                egui::pos2(
+                                    x0 + (sx as f32 + 0.5) * cell,
+                                    y0 + (sy as f32 + 0.5) * cell,
+                                ),
+                                center,
+                                ang,
+                            );
+                            painter.circle(
+                                cc,
+                                stud_r,
+                                shade(color, 10),
+                                Stroke::new(1.0_f32, Color32::from_black_alpha(80)),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // transformation inverse : écran -> cellule de la grille
+        let to_grid = |pos: Pos2| -> Option<(i32, i32)> {
+            let un = rotate_pt(pos, center, -ang);
+            let gx = ((un.x - origin.x) / cell).floor() as i32;
+            let gy = ((un.y - origin.y) / cell).floor() as i32;
+            (gx >= 0 && gy >= 0 && gx < GRID_W && gy < GRID_H).then_some((gx, gy))
+        };
+
+        // aperçu au survol
+        if let Some(pos) = response.hover_pos() {
+            if let Some((gx, gy)) = to_grid(pos) {
+                match self.tool {
+                    Tool::Add => {
+                        let piece = self.selected_piece();
+                        if !piece.is_empty() {
+                            let (w, h, _) = piece_dims(&piece, self.rot);
+                            let color_name = self.selected_color().to_string();
+                            let dispo = available_parts(&self.stock_tuples(), &self.model)
+                                .iter()
+                                .find(|(t, c, _, _, _)| *t == piece && *c == color_name)
+                                .map(|e| e.4)
+                                .unwrap_or(0);
+                            let ok = dispo > 0
+                                && fits(
+                                    &self.model,
+                                    &piece,
+                                    self.rot,
+                                    gx,
+                                    gy,
+                                    self.layer,
+                                    GRID_W,
+                                    GRID_H,
+                                );
+                            let color = if ok {
+                                hex_to_color32(color_hex(&color_name))
+                            } else {
+                                bl(BL_RED)
+                            };
+                            let x0 = origin.x + gx as f32 * cell;
+                            let y0 = origin.y + gy as f32 * cell;
+                            painter.add(egui::Shape::convex_polygon(
+                                piece_corners(x0, y0, w, h, cell, center, ang),
+                                color.linear_multiply(0.4),
+                                Stroke::new(2.0_f32, color),
+                            ));
+                        }
+                    }
+                    Tool::Remove => {
+                        if let Some(p) = self
+                            .model
+                            .iter()
+                            .find(|p| p.layer == self.layer && contains(p, gx, gy))
+                        {
+                            let (w, h, _) = piece_dims(&p.piece_type, p.rot);
+                            let x0 = origin.x + p.x as f32 * cell;
+                            let y0 = origin.y + p.y as f32 * cell;
+                            painter.add(egui::Shape::convex_polygon(
+                                piece_corners(x0, y0, w, h, cell, center, ang),
+                                Color32::TRANSPARENT,
+                                Stroke::new(3.0_f32, bl(BL_RED)),
+                            ));
+                        }
+                    }
+                    Tool::Recolor => {
+                        let preview_color = hex_to_color32(color_hex(self.selected_color()));
+                        let mut found: Option<&Placement> = None;
+                        for l in (0..=self.layer).rev() {
+                            if let Some(p) = self
+                                .model
+                                .iter()
+                                .find(|p| p.layer == l && contains(p, gx, gy))
+                            {
+                                found = Some(p);
+                                break;
+                            }
+                        }
+                        if let Some(p) = found {
+                            let (w, h, _) = piece_dims(&p.piece_type, p.rot);
+                            let x0 = origin.x + p.x as f32 * cell;
+                            let y0 = origin.y + p.y as f32 * cell;
+                            painter.add(egui::Shape::convex_polygon(
+                                piece_corners(x0, y0, w, h, cell, center, ang),
+                                Color32::TRANSPARENT,
+                                Stroke::new(3.0_f32, preview_color),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        // clic : pose ou retrait instantané
+        if response.clicked() {
+            if let Some(pos) = response.interact_pointer_pos() {
+                if let Some((gx, gy)) = to_grid(pos) {
+                    self.click_cell(gx, gy);
+                }
+            }
+        }
+    }
+
+    // ----- Vue 3D isométrique avec rotation et cadrage automatique -----
+    fn show_3d(&mut self, ui: &mut egui::Ui) {
+        let avail = ui.available_size();
+        let (response, painter) = ui.allocate_painter(avail, egui::Sense::hover());
+        let rect = ui.min_rect();
+        let zero = egui::CornerRadius::ZERO;
+
+        // zoom à la molette quand la souris survole la vue 3D ; double-clic = reset
+        if response.hovered() {
+            let delta = ui.input(|i| i.smooth_scroll_delta.y);
+            if delta != 0.0 {
+                self.zoom_3d = (self.zoom_3d * (1.0 + delta * 0.0015)).clamp(0.3_f32, 4.0_f32);
+            }
+        }
+        if response.double_clicked() {
+            self.zoom_3d = 1.0;
+        }
+
+        // fond de l'écran : sombre, distinct du plateau
+        painter.rect_filled(rect, zero, bl(BL_BLACK));
+
+        let ang = self.board_angle.to_radians();
+        let (s, c) = ang.sin_cos();
+        let ccx = GRID_W as f32 / 2.0;
+        let ccy = GRID_H as f32 / 2.0;
+        let rot = |px: f32, py: f32| -> (f32, f32) {
+            let dx = px - ccx;
+            let dy = py - ccy;
+            (ccx + dx * c - dy * s, ccy + dx * s + dy * c)
+        };
+
+        // hauteur max du modèle (pour cadrer la vue)
+        let zmax = self
+            .model
+            .iter()
+            .map(|p| p.layer as f32 + piece_height(piece_dims(&p.piece_type, p.rot).2))
+            .fold(2.0_f32, f32::max);
+
+        // emprise projetée en espace unitaire (cell = 1) sur les 4 coins du plateau
+        let mut min_ux = f32::INFINITY;
+        let mut max_ux = f32::NEG_INFINITY;
+        let mut min_uy = f32::INFINITY;
+        let mut max_uy = f32::NEG_INFINITY;
+        for (px, py) in [
+            (0.0, 0.0),
+            (GRID_W as f32, 0.0),
+            (GRID_W as f32, GRID_H as f32),
+            (0.0, GRID_H as f32),
+        ] {
+            let (rx, ry) = rot(px, py);
+            let ux = (rx - ry) * 0.866 / 2.0;
+            let uy = (rx + ry) * ISO_B;
+            min_ux = min_ux.min(ux);
+            max_ux = max_ux.max(ux);
+            min_uy = min_uy.min(uy);
+            max_uy = max_uy.max(uy);
+        }
+        // Y descend avec z : la boîte va de min_uy - zmax*0.6 à max_uy
+        let bbox_w = (max_ux - min_ux).max(0.001);
+        let bbox_h = (max_uy - min_uy + zmax * ISO_D).max(0.001);
+        let margin = 40.0_f32;
+        // cadrage automatique × zoom molette (zoom centré sur la vue)
+        let fit = ((rect.width() - margin) / bbox_w).min((rect.height() - margin) / bbox_h);
+        let cell = (fit * self.zoom_3d).clamp(2.0_f32, 200.0_f32);
+
+        // origine pour centrer la boîte projetée dans le rect
+        let unit_cx = (min_ux + max_ux) / 2.0;
+        let unit_cy = (min_uy + max_uy - zmax * ISO_D) / 2.0;
+        let origin = rect.center() - egui::vec2(unit_cx * cell, unit_cy * cell);
+
+        if self.gl_gpu {
+            // ----- Prototype 3D GPU : la scène est dessinée par OpenGL -----
+            // dans un callback de peinture egui (z-buffer, éclairage GPU).
+            let key = model_hash(&self.model);
+            if key != self.gl_cache_key {
+                self.gl_cache_verts = Arc::new(gl3d::build_mesh(&self.model));
+                self.gl_cache_key = key;
+            }
+            let cam = gl3d::compute_camera(
+                rect.width(),
+                rect.height(),
+                self.board_angle,
+                self.zoom_3d,
+                zmax,
+            );
+            {
+                let mut sh = self.gl_shared.lock().unwrap();
+                sh.scene = Some(gl3d::Scene {
+                    vertices: self.gl_cache_verts.clone(),
+                    mvp: cam.mvp,
+                    nmat: cam.nmat,
+                });
+            }
+            painter.add(egui::Shape::Callback(egui::PaintCallback {
+                rect,
+                callback: self.gl_cb.clone(),
+            }));
+            return;
+        }
+
+        let iso = |px: f32, py: f32, pz: f32| -> Pos2 {
+            let (rx, ry) = rot(px, py);
+            origin
+                + egui::vec2(
+                    (rx - ry) * 0.866 * cell / 2.0,
+                    (rx + ry) * ISO_B * cell - pz * ISO_D * cell,
+                )
+        };
+
+        // plateau au sol (z=0), couleur claire distincte du fond
+        let ground: Vec<Pos2> = [
+            (0.0, 0.0),
+            (GRID_W as f32, 0.0),
+            (GRID_W as f32, GRID_H as f32),
+            (0.0, GRID_H as f32),
+        ]
+        .iter()
+        .map(|(px, py)| iso(*px, *py, 0.0))
+        .collect();
+        painter.add(egui::Shape::convex_polygon(
+            ground,
+            bl(BL_LBG),
+            Stroke::new(2.0_f32, bl(BL_DBG)),
+        ));
+
+        // tri « peintre » : profondeur le long de l'axe de vue (1, 1, VIEW_Z),
+        // du plus lointain au plus proche
+        let mut sorted: Vec<(&Placement, f32)> = self
+            .model
+            .iter()
+            .map(|p| {
+                let (w, h, kind) = piece_dims(&p.piece_type, p.rot);
+                let bh = piece_height(kind);
+                let (rx, ry) = rot(p.x as f32 + w as f32 / 2.0, p.y as f32 + h as f32 / 2.0);
+                let zc = p.layer as f32 + bh / 2.0;
+                (p, rx + ry + VIEW_Z * zc)
+            })
+            .collect();
+        sorted.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+
+        for (p, _) in sorted {
+            draw_piece_3d(&painter, p, &iso, c, s, cell);
+        }
+    }
+    // ----- Page stock (interface à part, onglet « 📦 Stock ») -----
+    // ----- Onglet Création : aperçus 2D + 3D de la brique en cours -----
+    fn show_creation_page(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(10.0);
+        ui.heading("▣ Création de brique");
+        ui.label(
+            "Choisissez la catégorie, les tailles et la couleur dans le panneau gauche, \
+             puis ajoutez la brique au stock pour l'utiliser dans le menu Design.",
+        );
+        ui.add_space(10.0);
+        let piece_name = self.selected_piece();
+        let color = self.selected_color().to_string();
+        let (pw, ph, pkind) = piece_dims(&piece_name, self.rot);
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(egui::RichText::new("Vue 2D (dessus)").strong());
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(300.0, 300.0), egui::Sense::hover());
+                ui.painter().rect_filled(
+                    rect,
+                    egui::CornerRadius::ZERO,
+                    Color32::from_rgb(0x21, 0x21, 0x21),
+                );
+                draw_piece_preview(
+                    ui,
+                    rect,
+                    pw,
+                    ph,
+                    pkind,
+                    hex_to_color32(color_hex(&color)),
+                    self.rot,
+                    piece_smooth(&piece_name),
+                );
+            });
+            ui.add_space(24.0);
+            ui.vertical(|ui| {
+                ui.label(egui::RichText::new("Vue 3D").strong());
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(430.0, 300.0), egui::Sense::hover());
+                show_brick_3d_preview(ui, rect, &piece_name, &color, self.rot);
+            });
+        });
+        ui.add_space(10.0);
+        ui.label(format!(
+            "{} — empreinte {}×{} studs, hauteur {} brique",
+            piece_name,
+            pw,
+            ph,
+            if piece_height(pkind) < 1.0 { "1/3" } else { "1" }
+        ));
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label("Quantité");
+            ui.add(egui::DragValue::new(&mut self.stock_qty).range(1..=999));
+            if ui
+                .add_sized(
+                    [280.0, 36.0],
+                    egui::Button::new("➕ Ajouter au stock").fill(bl(BL_GREEN)),
+                )
+                .clicked()
+            {
+                self.add_to_stock(piece_name.clone(), color.clone(), self.stock_qty);
+            }
+        });
+        ui.add_space(8.0);
+        if !self.status.is_empty() {
+            let color = if self.status_error { bl(BL_RED) } else { bl(BL_GREEN) };
+            ui.colored_label(color, &self.status);
+        }
+    }
+
+    fn show_stock_page(&mut self, ui: &mut egui::Ui) {
+        ui.heading("📦 Gestion du stock");
+        ui.label(
+            "Configurez la pièce dans le panneau de gauche (catégorie, taille, couleur), puis ajoutez-la au stock.",
+        );
+        ui.add_space(8.0);
+
+        // formulaire d'ajout
+        egui::Frame::NONE
+            .fill(Color32::from_rgb(0x3D, 0x3D, 0x3D))
+            .stroke(Stroke::new(1.0_f32, bl(BL_DBG)))
+            .inner_margin(egui::Margin::same(8))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new("Ajouter :").strong());
+                    ui.label(format!("{} — {}", self.selected_piece(), self.selected_color()));
+                    ui.label("Quantité");
+                    ui.add(egui::DragValue::new(&mut self.stock_qty).range(1..=999));
+                    if ui
+                        .add(egui::Button::new("➕ Ajouter au stock").fill(bl(BL_GREEN)))
+                        .clicked()
+                    {
+                        let piece = self.selected_piece();
+                        let color = self.selected_color().to_string();
+                        let qty = self.stock_qty;
+                        self.add_to_stock(piece, color, qty);
+                    }
+                });
+            });
+        ui.add_space(10.0);
+
+        if self.stock.is_empty() {
+            ui.label("Le stock est vide. Ajoutez des pièces avec le formulaire ci-dessus.");
+            return;
+        }
+
+        let rows = available_parts(&self.stock_tuples(), &self.model);
+        let total_stock: i32 = self.stock.iter().map(|e| e.qty).sum();
+        let total_dispo: i32 = rows.iter().map(|r| r.4).sum();
+        ui.label(format!(
+            "{} référence(s) — {} pièce(s) en stock, {} disponible(s)",
+            self.stock.len(),
+            total_stock,
+            total_dispo
+        ));
+        ui.add_space(4.0);
+
+        // ----- recherche + tri -----
+        let mut reset_page = false;
+        ui.horizontal(|ui| {
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut self.stock_search)
+                    .hint_text("Rechercher (pièce, couleur)…")
+                    .desired_width(220.0),
+            );
+            if resp.changed() {
+                reset_page = true;
+            }
+            ui.add_space(6.0);
+            ui.label("Trier :");
+            let sort_before = self.stock_sort;
+            egui::ComboBox::from_id_salt("stock_sort")
+                .selected_text(self.stock_sort.label())
+                .show_ui(ui, |ui| {
+                    for s in [
+                        StockSort::Name,
+                        StockSort::Category,
+                        StockSort::Color,
+                        StockSort::Qty,
+                        StockSort::Dispo,
+                    ] {
+                        ui.selectable_value(&mut self.stock_sort, s, s.label());
+                    }
+                });
+            if self.stock_sort != sort_before {
+                reset_page = true;
+            }
+        });
+
+        // indices des références filtrées par la recherche, puis triés
+        let search = self.stock_search.trim().to_lowercase();
+        let mut idxs: Vec<usize> = (0..self.stock.len())
+            .filter(|&i| {
+                search.is_empty()
+                    || self.stock[i].piece_type.to_lowercase().contains(&search)
+                    || self.stock[i].color.to_lowercase().contains(&search)
+            })
+            .collect();
+        match self.stock_sort {
+            StockSort::Name => idxs.sort_by(|&a, &b| {
+                self.stock[a].piece_type.cmp(&self.stock[b].piece_type)
+            }),
+            StockSort::Category => idxs.sort_by(|&a, &b| {
+                let ka = piece_def(&self.stock[a].piece_type)
+                    .map(|d| d.kind as u8)
+                    .unwrap_or(255);
+                let kb = piece_def(&self.stock[b].piece_type)
+                    .map(|d| d.kind as u8)
+                    .unwrap_or(255);
+                (ka, &self.stock[a].piece_type).cmp(&(kb, &self.stock[b].piece_type))
+            }),
+            StockSort::Color => idxs.sort_by(|&a, &b| {
+                (&self.stock[a].color, &self.stock[a].piece_type)
+                    .cmp(&(&self.stock[b].color, &self.stock[b].piece_type))
+            }),
+            StockSort::Qty => idxs.sort_by(|&a, &b| self.stock[b].qty.cmp(&self.stock[a].qty)),
+            StockSort::Dispo => idxs.sort_by(|&a, &b| rows[b].4.cmp(&rows[a].4)),
+        }
+
+        // pagination : une page = tout ce qui tient à l'écran (colonnes × lignes)
+        let card_w = 176.0_f32;
+        let card_h = 218.0_f32;
+        let cols = ((ui.available_width() + 8.0) / (card_w + 8.0))
+            .floor()
+            .max(1.0) as usize;
+        let avail_h = (ui.available_height() - 64.0).max(120.0); // 2 lignes de contrôles
+        let rows_pp = ((avail_h + 8.0) / (card_h + 8.0)).floor().max(1.0) as usize;
+        let page_size = (cols * rows_pp).max(1);
+        let n_pages = idxs.len().max(1).div_ceil(page_size);
+        let mut page = if reset_page {
+            0
+        } else {
+            self.stock_page.min(n_pages - 1)
+        };
+
+        // navigation de pages + info de filtrage
+        ui.horizontal(|ui| {
+            if !search.is_empty() {
+                ui.label(format!(
+                    "{} référence(s) trouvée(s) sur {}",
+                    idxs.len(),
+                    self.stock.len()
+                ));
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add_enabled(page + 1 < n_pages, egui::Button::new("▶").small())
+                    .clicked()
+                {
+                    page += 1;
+                }
+                ui.label(format!("Page {} / {}", page + 1, n_pages));
+                if ui
+                    .add_enabled(page > 0, egui::Button::new("◀").small())
+                    .clicked()
+                {
+                    page -= 1;
+                }
+            });
+        });
+        ui.add_space(4.0);
+
+        let mut qty_change: Option<(usize, i32)> = None;
+        let mut to_remove: Option<usize> = None;
+        if idxs.is_empty() {
+            ui.label("Aucune pièce ne correspond à la recherche.");
+        } else {
+            let start = page * page_size;
+            let end = (start + page_size).min(idxs.len());
+            let page_idxs = &idxs[start..end];
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                egui::Grid::new("stock_cards_grid")
+                .num_columns(cols)
+                .spacing(egui::vec2(8.0, 8.0))
+                .show(ui, |ui| {
+                    for (pos, &idx) in page_idxs.iter().enumerate() {
+                        let e = &self.stock[idx];
+                        let (_, _, _, used, dispo) = &rows[idx];
+                        let (used, dispo) = (*used, *dispo);
+                        let (card_rect, _) =
+                            ui.allocate_exact_size(egui::vec2(card_w, card_h), egui::Sense::hover());
+                        // fond de la carte dessiné par le parent (non clippé)
+                        ui.painter().rect_filled(
+                            card_rect,
+                            egui::CornerRadius::same(6),
+                            Color32::from_rgb(0x35, 0x35, 0x35),
+                        );
+                        ui.painter().rect_stroke(
+                            card_rect,
+                            egui::CornerRadius::same(6),
+                            Stroke::new(1.0_f32, bl(BL_DBG)),
+                            egui::StrokeKind::Inside,
+                        );
+                        let inner = card_rect.shrink(6.0);
+                        let mut cu = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(inner)
+                                .layout(egui::Layout::top_down(egui::Align::LEFT)),
+                        );
+                        // vignette : vue de face vectorielle de la pièce
+                        let (dr, _) = cu.allocate_exact_size(
+                            egui::vec2(inner.width(), 92.0),
+                            egui::Sense::hover(),
+                        );
+                        cu.painter().rect_filled(dr, egui::CornerRadius::same(4), bl(BL_BLACK));
+                        draw_piece_front(&cu.painter(), dr, &e.piece_type, &e.color);
+                        cu.add_space(3.0);
+                        cu.label(egui::RichText::new(&e.piece_type).size(12.0).strong());
+                        cu.horizontal(|ui| {
+                            let (sr, _) = ui.allocate_exact_size(
+                                egui::vec2(10.0, 10.0),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter().rect_filled(
+                                sr,
+                                egui::CornerRadius::same(2),
+                                bl(color_hex(&e.color)),
+                            );
+                            ui.label(egui::RichText::new(&e.color).size(11.0));
+                        });
+                        cu.horizontal(|ui| {
+                            if ui.small_button("➖").clicked() {
+                                qty_change = Some((idx, -1));
+                            }
+                            ui.label(egui::RichText::new(e.qty.to_string()).strong());
+                            if ui.small_button("➕").clicked() {
+                                qty_change = Some((idx, 1));
+                            }
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.small_button("🗑").clicked() {
+                                        to_remove = Some(idx);
+                                    }
+                                },
+                            );
+                        });
+                        let txt = format!("dispo {} · util. {}", dispo, used);
+                        if dispo == 0 && used > 0 {
+                            cu.colored_label(bl(BL_RED), txt);
+                        } else {
+                            cu.label(egui::RichText::new(txt).size(11.0));
+                        }
+                        if (pos + 1) % cols == 0 {
+                            ui.end_row();
+                        }
+                    }
+                });
+            });
+        }
+        self.stock_page = page;
+        if let Some((idx, d)) = qty_change {
+            self.stock[idx].qty = (self.stock[idx].qty + d).max(0);
+            self.persist_stock();
+        }
+        if let Some(idx) = to_remove {
+            self.stock.remove(idx);
+            self.persist_stock();
+        }
+        if !self.status.is_empty() {
+            let color = if self.status_error { bl(BL_RED) } else { bl(BL_GREEN) };
+            ui.colored_label(color, &self.status);
+        }
+    }
+}
+
+/// Points d'une ellipse (polygone convexe) pour les vues de face.
+fn ellipse_pts(c: Pos2, rx: f32, ry: f32, n: usize) -> Vec<Pos2> {
+    (0..n)
+        .map(|i| {
+            let a = i as f32 / n as f32 * std::f32::consts::TAU;
+            egui::pos2(c.x + rx * a.cos(), c.y + ry * a.sin())
+        })
+        .collect()
+}
+
+/// Vue de face vectorielle d'une pièce (vignette du stock, équivalent SVG :
+/// dessin vectoriel net à toutes les tailles, sans fichier image).
+/// Proportions réelles : pas P = 8 mm, brique 9,6 mm (1,2 P), plaque 3,2 mm
+/// (0,4 P), tenon ⌀ 4,8 mm (0,6 P), trou Technic ⌀ 4,8 mm.
+/// Pièces rectangulaires vues par leur grande face (longueur horizontale,
+/// rangée de tenons avant, trous Technic entre les tenons), rondes en
+/// cylindre (ellipse du dessus + tenon central), pentes de profil.
+fn draw_piece_front(painter: &egui::Painter, rect: egui::Rect, piece_type: &str, color_name: &str) {
+    const STUD_D: f32 = 0.6; // diamètre tenon (en pas)
+    const STUD_H: f32 = 0.22; // hauteur du tenon vue de face
+    const BRICK_H: f32 = 1.2;
+    const PLATE_H: f32 = 0.4;
+    const HOLE_D: f32 = 0.6;
+    const MAX_S: f32 = 34.0; // échelle max (px par pas) : taille cohérente entre cartes
+    let col = bl(color_hex(color_name));
+    let edge = shade(col, -70);
+    let zero = egui::CornerRadius::ZERO;
+    let Some(def) = piece_def(piece_type) else {
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "?",
+            egui::FontId::proportional(22.0),
+            bl(BL_RED),
+        );
+        return;
+    };
+    let body_h = if matches!(def.kind, Kind::Plate | Kind::RoundPlate) {
+        PLATE_H
+    } else {
+        BRICK_H
+    };
+    let l = def.w.max(def.h) as f32; // longueur de la face visible (en pas)
+    let round = matches!(def.kind, Kind::Round | Kind::RoundPlate | Kind::Headlight);
+    let studs = !def.smooth;
+    // hauteur totale dessinée : corps + tenons (ou ellipse du cylindre)
+    let extra = if round {
+        0.18 + if studs { STUD_H } else { 0.0 }
+    } else if studs {
+        STUD_H
+    } else {
+        0.0
+    };
+    let total_h = body_h + extra;
+    let s = ((rect.width() - 16.0) / l)
+        .min((rect.height() - 16.0) / total_h)
+        .min(MAX_S)
+        .max(4.0);
+    let x0 = rect.center().x - l * s / 2.0;
+    let y_bottom = rect.center().y + total_h * s / 2.0;
+    let y_top = y_bottom - body_h * s;
+    let edge_stroke = Stroke::new(1.0_f32, edge);
+
+    if def.kind == Kind::Slope {
+        // profil de pente : face haute à gauche, rampe 26,565° vers la droite
+        let high = BRICK_H;
+        let low = PLATE_H;
+        let run = 2.0 * (high - low); // tan 26,565° = 1/2
+        let flat = (l - run).max(0.5);
+        let pts = vec![
+            egui::pos2(x0, y_bottom),
+            egui::pos2(x0 + l * s, y_bottom),
+            egui::pos2(x0 + l * s, y_bottom - low * s),
+            egui::pos2(x0 + flat * s, y_bottom - high * s),
+            egui::pos2(x0, y_bottom - high * s),
+        ];
+        painter.add(egui::Shape::convex_polygon(pts, col, edge_stroke));
+        if studs {
+            let n = (flat.round() as usize).max(1);
+            for i in 0..n {
+                let cx = x0 + ((i as f32 + 0.5) / n as f32) * flat * s;
+                let r = egui::Rect::from_min_size(
+                    egui::pos2(cx - STUD_D * s / 2.0, y_bottom - (high + STUD_H) * s),
+                    egui::vec2(STUD_D * s, STUD_H * s + 1.0),
+                );
+                painter.rect_filled(r, zero, shade(col, 35));
+                painter.rect_stroke(r, zero, edge_stroke, egui::StrokeKind::Middle);
+            }
+        }
+        return;
+    }
+
+    if round {
+        // cylindre vu de face : corps + ellipse du dessus + tenon central
+        let body =
+            egui::Rect::from_min_max(egui::pos2(x0, y_top), egui::pos2(x0 + l * s, y_bottom));
+        painter.rect_filled(body, zero, col);
+        painter.rect_stroke(body, zero, edge_stroke, egui::StrokeKind::Middle);
+        let ry = 0.18 * s;
+        let ec = egui::pos2(x0 + l * s / 2.0, y_top);
+        painter.add(egui::Shape::convex_polygon(
+            ellipse_pts(ec, l * s / 2.0, ry, 28),
+            shade(col, 25),
+            edge_stroke,
+        ));
+        if studs {
+            let r = egui::Rect::from_min_size(
+                egui::pos2(ec.x - STUD_D * s / 2.0, y_top - ry - STUD_H * s),
+                egui::vec2(STUD_D * s, STUD_H * s + ry + 1.0),
+            );
+            painter.rect_filled(r, zero, shade(col, 35));
+            painter.rect_stroke(r, zero, edge_stroke, egui::StrokeKind::Middle);
+        }
+        return;
+    }
+
+    // pièce rectangulaire (brique, plaque, technic) : grande face + tenons
+    let body = egui::Rect::from_min_max(egui::pos2(x0, y_top), egui::pos2(x0 + l * s, y_bottom));
+    painter.rect_filled(body, zero, col);
+    painter.rect_stroke(body, zero, edge_stroke, egui::StrokeKind::Middle);
+    // trous traversants Technic sur la face (entre les tenons)
+    for p in hole_positions(&def) {
+        let c = egui::pos2(x0 + p * s, y_top + body_h * s / 2.0);
+        let r = HOLE_D * s / 2.0;
+        painter.circle_filled(c, r, shade(col, -170));
+        painter.circle_filled(egui::pos2(c.x, c.y + r * 0.18), r * 0.72, shade(col, -110));
+    }
+    // rangée avant de tenons
+    if studs {
+        let n = l.round() as usize;
+        for i in 0..n {
+            let cx = x0 + (i as f32 + 0.5) * s;
+            let r = egui::Rect::from_min_size(
+                egui::pos2(cx - STUD_D * s / 2.0, y_top - STUD_H * s),
+                egui::vec2(STUD_D * s, STUD_H * s + 1.0),
+            );
+            painter.rect_filled(r, zero, shade(col, 35));
+            painter.rect_stroke(r, zero, edge_stroke, egui::StrokeKind::Middle);
+        }
+    }
+}
+
+impl eframe::App for LegoApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // l'outil recolorer n'existe qu'en vue 2D
+        if self.view_3d && self.tool == Tool::Recolor {
+            self.tool = Tool::Add;
+        }
+        // ----- Barre du haut : titre, vue, rotation, onglets, panneaux repliables -----
+        // variables locales pour le groupe aligné à droite (évite les doubles
+        // emprunts mutables de self dans les fermetures imbriquées)
+        let show_left_now = self.show_left;
+        let n_layers = self.max_layer();
+        let show_right_now = self.show_right;
+        let mut tab = self.main_tab;
+        let mut toggle_left = false;
+        let mut toggle_right = false;
+        let left_label = if show_left_now {
+            "🛠 Outils ◀"
+        } else {
+            "🛠 Outils ▶"
+        };
+        let right_label = if show_right_now {
+            "📦 Inventaire ▶"
+        } else {
+            "◀ 📦 Inventaire"
+        };
+        egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("▣ LEGO BUILDER").strong().size(18.0));
+                ui.separator();
+                ui.selectable_value(&mut self.view_3d, false, "📐 2D");
+                ui.selectable_value(&mut self.view_3d, true, "❄ 3D");
+                if self.view_3d {
+                    ui.separator();
+                    ui.checkbox(&mut self.gl_gpu, "⚡ 3D GPU (prototype)")
+                        .on_hover_text(
+                            "Rendu OpenGL dans un callback egui : z-buffer, éclairage par fragment. \
+                             Prototype : pièces Technic/phares simplifiées en boîtes.",
+                        );
+                }
+                ui.separator();
+                // champ de rotation dans un encadré coloré, distinct des boutons
+                egui::Frame::NONE
+                    .fill(bl(BL_BLUE).linear_multiply(0.30))
+                    .stroke(Stroke::new(1.0_f32, bl(BL_BLUE)))
+                    .inner_margin(egui::Margin::same(6))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("🔄 Rotation").strong());
+                            ui.scope(|ui| {
+                                // rail du curseur dans une couleur distincte des boutons
+                                ui.style_mut().visuals.widgets.inactive.bg_fill = bl(BL_DBG);
+                                ui.style_mut().visuals.widgets.hovered.bg_fill = bl(BL_YELLOW);
+                                ui.style_mut().visuals.widgets.active.bg_fill = bl(BL_YELLOW);
+                                ui.add_sized(
+                                    [120.0, 22.0],
+                                    egui::Slider::new(&mut self.board_angle, 0.0..=360.0)
+                                        .suffix("°"),
+                                );
+                            });
+                            for a in [90.0_f32, 180.0, 270.0] {
+                                if ui.button(format!("↻ {}°", a as i32)).clicked() {
+                                    self.board_angle = a;
+                                }
+                            }
+                            if ui
+                                .button("↺")
+                                .on_hover_text("Réinitialiser la rotation (0°)")
+                                .clicked()
+                            {
+                                self.board_angle = 0.0;
+                            }
+                        });
+                    });
+                if !self.view_3d {
+                    ui.separator();
+                    // gestion des couches dans un encadré vert, comme la rotation (bleu)
+                    egui::Frame::NONE
+                    .fill(bl(BL_GREEN).linear_multiply(0.30))
+                    .stroke(Stroke::new(1.0_f32, bl(BL_GREEN)))
+                    .inner_margin(egui::Margin::same(6))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("📚 Couche").strong());
+                            ui.scope(|ui| {
+                                ui.style_mut().visuals.widgets.inactive.bg_fill = bl(BL_DBG);
+                                ui.style_mut().visuals.widgets.hovered.bg_fill = bl(BL_YELLOW);
+                                ui.style_mut().visuals.widgets.active.bg_fill = bl(BL_YELLOW);
+                                ui.add_sized(
+                                    [90.0, 22.0],
+                                    egui::Slider::new(&mut self.layer, 0..=n_layers),
+                                );
+                            });
+                            ui.label(format!("/ {}", n_layers));
+                            if ui
+                                .button("➕")
+                                .on_hover_text("Nouvelle couche au-dessus")
+                                .clicked()
+                            {
+                                self.layer = n_layers.max(self.layer + 1);
+                            }
+                        });
+                    });
+                }
+                // groupe aligné à droite : onglets principaux + repli des panneaux
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.selectable_value(&mut tab, MainTab::Stock, "📦 Stock");
+                    ui.selectable_value(&mut tab, MainTab::Creation, "▣ Création");
+                    ui.selectable_value(&mut tab, MainTab::Builder, "🎨 Design");
+                    ui.separator();
+                    if ui
+                        .add(egui::Button::new(right_label).selected(show_right_now))
+                        .on_hover_text("Replier / déplier le panneau inventaire (bouton « Replier » aussi sur le panneau ; glisser le bord pour redimensionner)")
+                        .clicked()
+                    {
+                        toggle_right = true;
+                    }
+                    if ui
+                        .add(egui::Button::new(left_label).selected(show_left_now))
+                        .on_hover_text("Replier / déplier le panneau outils (bouton « Replier » aussi sur le panneau ; glisser le bord pour redimensionner)")
+                        .clicked()
+                    {
+                        toggle_left = true;
+                    }
+                });
+            });
+        });
+        if toggle_left {
+            self.show_left = !self.show_left;
+        }
+        if toggle_right {
+            self.show_right = !self.show_right;
+        }
+        self.main_tab = tab;
+
+        // ----- Panneau latéral gauche : outils (redimensionnable et repliable) -----
+        let mut collapse_left = false;
+        if self.show_left {
+            egui::SidePanel::left("tools")
+                .default_width(250.0)
+                .resizable(true)
+                .show(ctx, |ui| {
+                    // en-tête : titre + bouton « Replier » directement sur le menu
+                    ui.horizontal(|ui| {
+                        let title = match self.main_tab {
+                            MainTab::Builder => "🛠 OUTILS & STOCK",
+                            MainTab::Creation | MainTab::Stock => "▣ CRÉATION",
+                        };
+                        ui.label(egui::RichText::new(title).strong().small());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .small_button("◀ Replier")
+                                .on_hover_text(
+                                    "Replier ce panneau (rouvrir via le bouton 🛠 Outils de la barre d'outils)",
+                                )
+                                .clicked()
+                            {
+                                collapse_left = true;
+                            }
+                        });
+                    });
+                    ui.separator();
+                    match self.main_tab {
+                        MainTab::Builder => {
+                            // ----- Menu Design : outils + pièces du stock -----
+                            ui.add_space(4.0);
+                            ui.label(egui::RichText::new("OUTIL").strong().small());
+                            let idle = Color32::from_rgb(0x3D, 0x3D, 0x3D);
+                            ui.horizontal_wrapped(|ui| {
+                                let add_fill = if self.tool == Tool::Add { bl(BL_BLUE) } else { idle };
+                                if ui
+                                    .add_sized([105.0, 34.0], egui::Button::new("➕ Ajouter").fill(add_fill))
+                                    .clicked()
+                                {
+                                    self.tool = Tool::Add;
+                                }
+                                let rem_fill = if self.tool == Tool::Remove { bl(BL_RED) } else { idle };
+                                if ui
+                                    .add_sized([105.0, 34.0], egui::Button::new("➖ Retirer").fill(rem_fill))
+                                    .clicked()
+                                {
+                                    self.tool = Tool::Remove;
+                                }
+                                if !self.view_3d {
+                                    let rec_fill = if self.tool == Tool::Recolor { bl(BL_ORANGE) } else { idle };
+                                    if ui
+                                        .add_sized([105.0, 34.0], egui::Button::new("🎨 Recolorer").fill(rec_fill))
+                                        .clicked()
+                                    {
+                                        self.tool = Tool::Recolor;
+                                    }
+                                }
+                            });
+                            ui.add_space(6.0);
+                            ui.label("Couleur (outil Recolorer)");
+                            egui::Grid::new("color_grid")
+                                .spacing(egui::vec2(4.0, 4.0))
+                                .show(ui, |ui| {
+                                    for (i, (name, hex)) in LEGO_COLORS.iter().enumerate() {
+                                        if i > 0 && i % 7 == 0 {
+                                            ui.end_row();
+                                        }
+                                        let (rect, resp) = ui.allocate_exact_size(
+                                            egui::vec2(28.0, 28.0),
+                                            egui::Sense::click(),
+                                        );
+                                        let resp = resp.on_hover_text(*name);
+                                        ui.painter().rect_filled(
+                                            rect,
+                                            egui::CornerRadius::ZERO,
+                                            hex_to_color32(hex),
+                                        );
+                                        let stroke = if i == self.color_idx {
+                                            Stroke::new(3.0_f32, bl(BL_YELLOW))
+                                        } else {
+                                            Stroke::new(1.0_f32, bl(BL_BLACK))
+                                        };
+                                        ui.painter().rect_stroke(
+                                            rect,
+                                            egui::CornerRadius::ZERO,
+                                            stroke,
+                                            egui::StrokeKind::Middle,
+                                        );
+                                        if resp.clicked() {
+                                            self.color_idx = i;
+                                        }
+                                    }
+                                });
+
+                            ui.add_space(10.0);
+                            ui.label(egui::RichText::new("PIÈCES DU STOCK").strong().small());
+                            // valider la sélection courante
+                            if let Some(i) = self.design_sel {
+                                if i >= self.stock.len() {
+                                    self.design_sel = None;
+                                }
+                            }
+                            let avail = available_parts(&self.stock_tuples(), &self.model);
+                            // sélection automatique de la première pièce disponible
+                            if self.design_sel.is_none() {
+                                if let Some((i, _)) =
+                                    avail.iter().enumerate().find(|(_, e)| e.4 > 0)
+                                {
+                                    self.design_sel = Some(i);
+                                }
+                            }
+                            let mut clicked: Option<usize> = None;
+                            egui::ScrollArea::vertical()
+                                .max_height(230.0)
+                                .show(ui, |ui| {
+                                    for (i, (t, c, _q, _u, dispo)) in avail.iter().enumerate() {
+                                        let selected = self.design_sel == Some(i);
+                                        let label = format!("{} — {}  (dispo {})", t, c, dispo);
+                                        let resp = ui.add_enabled(
+                                            *dispo > 0,
+                                            egui::Button::new(label).selected(selected),
+                                        );
+                                        if resp.clicked() {
+                                            clicked = Some(i);
+                                        }
+                                    }
+                                });
+                            if let Some(i) = clicked {
+                                self.design_sel = Some(i);
+                            }
+                            if avail.is_empty() {
+                                ui.label("Stock vide : créez des briques dans l'onglet ▣ Création.");
+                            } else if self.design_sel.is_none() {
+                                ui.label("Toutes les pièces du stock sont utilisées.");
+                            }
+
+                            ui.add_space(10.0);
+                            ui.label(egui::RichText::new("ROTATION PIÈCE").strong().small());
+                            ui.horizontal(|ui| {
+                                ui.selectable_value(&mut self.rot, 0, "↻ 0°");
+                                ui.selectable_value(&mut self.rot, 90, "↻ 90°");
+                            });
+
+                            ui.add_space(12.0);
+                            ui.separator();
+                            ui.label(egui::RichText::new("FICHIER").strong().small());
+                            if ui
+                                .add_sized([225.0, 30.0], egui::Button::new("💾 Exporter le modèle (JSON)").fill(bl(BL_ORANGE)))
+                                .clicked()
+                            {
+                                self.export_json();
+                            }
+                            if ui
+                                .add_sized([225.0, 30.0], egui::Button::new("💾 Exporter la liste (CSV)").fill(bl(BL_GREEN)))
+                                .clicked()
+                            {
+                                self.export_csv();
+                            }
+                            if ui
+                                .add_sized([225.0, 30.0], egui::Button::new("📥 Importer un modèle (JSON)").fill(bl(BL_BLUE)))
+                                .clicked()
+                            {
+                                self.import_json();
+                            }
+                            if ui
+                                .add_sized([225.0, 30.0], egui::Button::new("🗑️ Tout effacer").fill(bl(BL_RED)))
+                                .clicked()
+                            {
+                                self.model.clear();
+                                self.layer = 0;
+                                self.set_status("Modèle effacé.".to_string(), false);
+                            }
+
+                            ui.add_space(8.0);
+                            if !self.status.is_empty() {
+                                let color = if self.status_error { bl(BL_RED) } else { bl(BL_GREEN) };
+                                ui.colored_label(color, &self.status);
+                            }
+                        }
+                        MainTab::Creation | MainTab::Stock => {
+                            // ----- Création de briques : catégorie, taille, couleur -----
+                            ui.add_space(4.0);
+                            ui.label(egui::RichText::new("CATÉGORIE").strong().small());
+                            ui.horizontal_wrapped(|ui| {
+                                ui.selectable_value(&mut self.category, Kind::Brick, "▣ Briques & Plaques");
+                                ui.selectable_value(&mut self.category, Kind::Round, "○ Ronds & Plaques rondes");
+                                ui.selectable_value(&mut self.category, Kind::Slope, "🔺 Sloped Brick");
+                                ui.selectable_value(&mut self.category, Kind::Headlight, "✨ Spéciales");
+                                ui.selectable_value(&mut self.category, Kind::Technic, "🔧 Technic Bar");
+                            });
+                            // garder la pièce preset sélectionnée dans la catégorie active
+                            let indices = category_indices(self.category);
+                            if !indices.contains(&self.piece_idx) {
+                                self.piece_idx = indices[0];
+                                self.lisse = PIECES[self.piece_idx].1.smooth;
+                                self.trous2 = PIECES[self.piece_idx].1.stud_holes;
+                                self.plate_mode = matches!(
+                                    PIECES[self.piece_idx].1.kind,
+                                    Kind::Plate | Kind::RoundPlate
+                                );
+                            }
+
+                            ui.add_space(8.0);
+                            ui.label(egui::RichText::new("TAILLE").strong().small());
+                            // bouton presets -> popup
+                            let preset_label = if self.custom_active {
+                                "📐 Tailles prédéfinies  ▶".to_string()
+                            } else {
+                                format!("📐 {}  ▶", PIECES[self.piece_idx].0)
+                            };
+                            if ui
+                                .add_sized([225.0, 30.0], egui::Button::new(preset_label).fill(bl(BL_DBG)))
+                                .clicked()
+                            {
+                                self.size_popup_open = true;
+                            }
+                            // saisie libre des dimensions (largeur parfois bloquée par
+                            // les règles de catégorie, ex. Technic Bar = 1 🔒)
+                            ui.add_space(4.0);
+                            ui.label("Ou saisir les dimensions (studs) :");
+                            let rules = category_rules(self.current_kind());
+                            ui.horizontal(|ui| {
+                                ui.label("Largeur");
+                                if let Some(lw) = rules.lock_width {
+                                    self.custom_w = lw;
+                                    ui.add_enabled(
+                                        false,
+                                        egui::DragValue::new(&mut self.custom_w).range(1..=20),
+                                    );
+                                    ui.label("🔒");
+                                } else {
+                                    let resp =
+                                        ui.add(egui::DragValue::new(&mut self.custom_w).range(1..=20));
+                                    if resp.changed() {
+                                        self.custom_active = true;
+                                    }
+                                }
+                                ui.label("Longueur");
+                                let resp = ui.add(egui::DragValue::new(&mut self.custom_h).range(1..=20));
+                                if resp.changed() {
+                                    self.custom_active = true;
+                                }
+                            });
+                            // hauteur figée par le mode brique/plaque (catégories fusionnées)
+                            if self.category == Kind::Brick || self.category == Kind::Round {
+                                ui.horizontal(|ui| {
+                                    ui.label("Hauteur");
+                                    let h_label = if self.plate_mode { "1/3 🔒" } else { "1 🔒" };
+                                    ui.add_enabled(false, egui::Button::new(h_label));
+                                    let toggle = if self.category == Kind::Round {
+                                        if self.plate_mode {
+                                            "○ Passer en rond"
+                                        } else {
+                                            "○ Passer en plaque ronde"
+                                        }
+                                    } else if self.plate_mode {
+                                        "▣ Passer en brique"
+                                    } else {
+                                        "▪ Passer en plaque"
+                                    };
+                                    if ui.button(toggle).clicked() {
+                                        self.plate_mode = !self.plate_mode;
+                                        self.custom_active = true;
+                                    }
+                                });
+                            }
+                            // option « lisse » (sans tenons) pour les plaques
+                            let ck = self.current_kind();
+                            if matches!(ck, Kind::Plate | Kind::RoundPlate) {
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .checkbox(&mut self.lisse, "⬜ Lisse (sans tenons)")
+                                        .changed()
+                                        && !self.custom_active
+                                    {
+                                        // basculer vers la variante lisse / à tenons
+                                        // de la pièce preset courante
+                                        let (w, h, k) = piece_dims(&PIECES[self.piece_idx].0, 0);
+                                        if let Some(i) = PIECES.iter().position(|(_, d)| {
+                                            d.w == w && d.h == h && d.kind == k && d.smooth == self.lisse
+                                        }) {
+                                            self.piece_idx = i;
+                                        }
+                                    }
+                                });
+                            }
+                            // option « trous sous les tenons » pour les Technic Bar
+                            // (en 1x1 : un seul tenon, donc un seul trou possible)
+                            let cur_len = if self.custom_active {
+                                apply_category_rules(ck, self.custom_w, self.custom_h).1
+                            } else {
+                                piece_dims(&PIECES[self.piece_idx].0, 0).1
+                            };
+                            if ck == Kind::Technic {
+                                let label = if cur_len == 1 {
+                                    "◎ 1 trou (sous le tenon)"
+                                } else {
+                                    "◎ 2 trous (sous les tenons)"
+                                };
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .checkbox(&mut self.trous2, label)
+                                        .changed()
+                                        && !self.custom_active
+                                    {
+                                        // basculer vers la variante à 1 ou 2 trous du
+                                        // preset courant ; à défaut, passer en taille
+                                        // libre (le suffixe « (2 trous) » est parsé)
+                                        let (w, h, k) = piece_dims(&PIECES[self.piece_idx].0, 0);
+                                        if let Some(i) = variant_preset_index(w, h, k, self.trous2)
+                                        {
+                                            self.piece_idx = i;
+                                        } else {
+                                            self.custom_w = w;
+                                            self.custom_h = h;
+                                            self.custom_active = true;
+                                        }
+                                    }
+                                });
+                            }
+
+                            ui.add_space(8.0);
+                            ui.label("Couleur");
+                            egui::Grid::new("color_grid")
+                                .spacing(egui::vec2(4.0, 4.0))
+                                .show(ui, |ui| {
+                                    for (i, (name, hex)) in LEGO_COLORS.iter().enumerate() {
+                                        if i > 0 && i % 7 == 0 {
+                                            ui.end_row();
+                                        }
+                                        let (rect, resp) = ui.allocate_exact_size(
+                                            egui::vec2(28.0, 28.0),
+                                            egui::Sense::click(),
+                                        );
+                                        let resp = resp.on_hover_text(*name);
+                                        ui.painter().rect_filled(
+                                            rect,
+                                            egui::CornerRadius::ZERO,
+                                            hex_to_color32(hex),
+                                        );
+                                        let stroke = if i == self.color_idx {
+                                            Stroke::new(3.0_f32, bl(BL_YELLOW))
+                                        } else {
+                                            Stroke::new(1.0_f32, bl(BL_BLACK))
+                                        };
+                                        ui.painter().rect_stroke(
+                                            rect,
+                                            egui::CornerRadius::ZERO,
+                                            stroke,
+                                            egui::StrokeKind::Middle,
+                                        );
+                                        if resp.clicked() {
+                                            self.color_idx = i;
+                                        }
+                                    }
+                                });
+
+                            // petit aperçu 2D de la pièce en cours
+                            let piece_name = self.selected_piece();
+                            let (pw, ph, pkind) = piece_dims(&piece_name, self.rot);
+                            let (preview_rect, _) =
+                                ui.allocate_exact_size(egui::vec2(225.0, 84.0), egui::Sense::hover());
+                            ui.painter().rect_filled(
+                                preview_rect,
+                                egui::CornerRadius::ZERO,
+                                Color32::from_rgb(0x21, 0x21, 0x21),
+                            );
+                            draw_piece_preview(
+                                ui,
+                                preview_rect,
+                                pw,
+                                ph,
+                                pkind,
+                                hex_to_color32(color_hex(self.selected_color())),
+                                self.rot,
+                                piece_smooth(&piece_name),
+                            );
+                            ui.label(format!(
+                                "{} — empreinte {pw}×{ph} studs, hauteur {} brique",
+                                piece_name,
+                                if piece_height(pkind) < 1.0 { "1/3" } else { "1" }
+                            ));
+
+                            ui.add_space(10.0);
+                            ui.label(egui::RichText::new("ROTATION PIÈCE").strong().small());
+                            ui.horizontal(|ui| {
+                                ui.selectable_value(&mut self.rot, 0, "↻ 0°");
+                                ui.selectable_value(&mut self.rot, 90, "↻ 90°");
+                            });
+
+                            ui.add_space(12.0);
+                            ui.separator();
+                            ui.label(egui::RichText::new("FICHIER").strong().small());
+                            if ui
+                                .add_sized([225.0, 30.0], egui::Button::new("💾 Exporter le modèle (JSON)").fill(bl(BL_ORANGE)))
+                                .clicked()
+                            {
+                                self.export_json();
+                            }
+                            if ui
+                                .add_sized([225.0, 30.0], egui::Button::new("💾 Exporter la liste (CSV)").fill(bl(BL_GREEN)))
+                                .clicked()
+                            {
+                                self.export_csv();
+                            }
+                            if ui
+                                .add_sized([225.0, 30.0], egui::Button::new("📥 Importer un modèle (JSON)").fill(bl(BL_BLUE)))
+                                .clicked()
+                            {
+                                self.import_json();
+                            }
+                            if ui
+                                .add_sized([225.0, 30.0], egui::Button::new("🗑️ Tout effacer").fill(bl(BL_RED)))
+                                .clicked()
+                            {
+                                self.model.clear();
+                                self.layer = 0;
+                                self.set_status("Modèle effacé.".to_string(), false);
+                            }
+
+                            ui.add_space(8.0);
+                            if !self.status.is_empty() {
+                                let color = if self.status_error { bl(BL_RED) } else { bl(BL_GREEN) };
+                                ui.colored_label(color, &self.status);
+                            }
+                        }
+                    }
+                });
+        }
+        if collapse_left {
+            self.show_left = false;
+        }
+
+        // ----- Panneau latéral droit : inventaire (redimensionnable et repliable) -----
+        let mut collapse_right = false;
+        if self.show_right && self.main_tab == MainTab::Builder {
+            egui::SidePanel::right("inventory")
+                .default_width(290.0)
+                .resizable(true)
+                .show(ctx, |ui| {
+                    // en-tête : titre + bouton « Replier » directement sur le menu
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("📦 INVENTAIRE").strong().small());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .small_button("Replier ▶")
+                                .on_hover_text(
+                                    "Replier ce panneau (rouvrir via le bouton 📦 Inventaire de la barre d'outils)",
+                                )
+                                .clicked()
+                            {
+                                collapse_right = true;
+                            }
+                        });
+                    });
+                    ui.separator();
+                    ui.horizontal_wrapped(|ui| {
+                        ui.selectable_value(&mut self.list_tab, ListView::Pieces, "📋 Posées");
+                        ui.selectable_value(&mut self.list_tab, ListView::Used, "📊 Utilisées");
+                        ui.label(format!("({})", self.model.len()));
+                    });
+                    ui.separator();
+                    egui::ScrollArea::vertical().show(ui, |ui| match self.list_tab {
+                        ListView::Pieces => {
+                            if self.model.is_empty() {
+                                ui.label("Aucune pièce pour le moment. Choisissez une pièce et cliquez sur la grille !");
+                            } else {
+                                egui::Grid::new("pieces_grid")
+                                    .striped(true)
+                                    .show(ui, |ui| {
+                                        ui.strong("Pièce");
+                                        ui.strong("Couleur");
+                                        ui.strong("Position");
+                                        ui.strong("Couche");
+                                        ui.end_row();
+                                        let mut sorted: Vec<&Placement> =
+                                            self.model.iter().collect();
+                                        sorted.sort_by_key(|p| (p.layer, p.y, p.x));
+                                        for p in sorted {
+                                            ui.label(&p.piece_type);
+                                            ui.label(&p.color);
+                                            ui.label(format!("{},{}", p.x, p.y));
+                                            ui.label(p.layer.to_string());
+                                            ui.end_row();
+                                        }
+                                    });
+                            }
+                        }
+                        ListView::Used => {
+                            let parts = parts_list(&self.model);
+                            if parts.is_empty() {
+                                ui.label("Aucune pièce utilisée pour le moment.");
+                            } else {
+                                egui::Grid::new("used_grid").striped(true).show(ui, |ui| {
+                                    ui.strong("Pièce");
+                                    ui.strong("Couleur");
+                                    ui.strong("Qté");
+                                    ui.end_row();
+                                    for (t, c, q) in &parts {
+                                        ui.label(t);
+                                        ui.label(c);
+                                        ui.label(q.to_string());
+                                        ui.end_row();
+                                    }
+                                });
+                                let total: u32 = parts.iter().map(|(_, _, q)| q).sum();
+                                ui.label(format!(
+                                    "{} pièce(s) utilisée(s) — {} référence(s).",
+                                    total,
+                                    parts.len()
+                                ));
+                            }
+                        }
+                    });
+                });
+        }
+        if collapse_right {
+            self.show_right = false;
+        }
+
+        // ----- Panneau central : atelier (canvas) ou page stock -----
+        egui::CentralPanel::default().show(ctx, |ui| match self.main_tab {
+            MainTab::Builder => {
+                if self.view_3d {
+                    self.show_3d(ui);
+                } else {
+                    self.show_2d(ui);
+                }
+            }
+            MainTab::Creation => self.show_creation_page(ui),
+            MainTab::Stock => self.show_stock_page(ui),
+        });
+
+        // ----- Popup de choix de la taille (presets) -----
+        if self.size_popup_open {
+            let mut open = true;
+            let mut chosen: Option<usize> = None;
+            let cat = self.category;
+            let cur_color = self.selected_color().to_string();
+            egui::Window::new(format!("📐 Taille — {}", category_label(cat)))
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .show(ctx, |ui| {
+                    let indices = category_indices(cat);
+                    egui::Grid::new("size_grid")
+                        .spacing(egui::vec2(10.0, 10.0))
+                        .show(ui, |ui| {
+                            for (n, &i) in indices.iter().enumerate() {
+                                if n > 0 && n % 4 == 0 {
+                                    ui.end_row();
+                                }
+                                ui.vertical(|ui| {
+                                    let (w, h, pkind) = piece_dims(PIECES[i].0, 0);
+                                    let (r, _) = ui.allocate_exact_size(
+                                        egui::vec2(72.0, 72.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    draw_piece_preview(
+                                        ui,
+                                        r,
+                                        w,
+                                        h,
+                                        pkind,
+                                        hex_to_color32(color_hex(&cur_color)),
+                                        0,
+                                        PIECES[i].1.smooth,
+                                    );
+                                    let short = PIECES[i]
+                                        .0
+                                        .replace("Plaque ronde ", "")
+                                        .replace("Sloped Brick ", "")
+                                        .replace("Technic Bar ", "")
+                                        .replace("Brique ", "")
+                                        .replace("Plaque ", "")
+                                        .replace("Rond ", "")
+                                        .replace("Pente ", "")
+                                        .replace("Phare ", "")
+                                        .replace("Technic ", "");
+                                    if ui.button(short).clicked() {
+                                        chosen = Some(i);
+                                    }
+                                });
+                            }
+                        });
+                });
+            if let Some(i) = chosen {
+                self.piece_idx = i;
+                self.plate_mode = matches!(PIECES[i].1.kind, Kind::Plate | Kind::RoundPlate);
+                self.lisse = PIECES[i].1.smooth;
+                self.trous2 = PIECES[i].1.stud_holes;
+                self.custom_active = false;
+                self.size_popup_open = false;
+            } else {
+                self.size_popup_open = open;
+            }
+        }
+    }
+}
+
+/// Dessine une pièce en 3D (toutes catégories) dans la projection `iso`.
+/// Factorisé depuis show_3d pour être réutilisé par l'aperçu 3D (onglet Création).
+/// Empreinte rapide du modèle pour invalider le cache du maillage 3D GPU.
+fn model_hash(model: &[Placement]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    model.len().hash(&mut h);
+    for p in model {
+        p.id.hash(&mut h);
+        p.piece_type.hash(&mut h);
+        p.color.hash(&mut h);
+        p.x.hash(&mut h);
+        p.y.hash(&mut h);
+        p.layer.hash(&mut h);
+        p.rot.hash(&mut h);
+    }
+    h.finish()
+}
+
+fn draw_piece_3d(
+    painter: &egui::Painter,
+    p: &Placement,
+    iso: &impl Fn(f32, f32, f32) -> Pos2,
+    c: f32,
+    s: f32,
+    cell: f32,
+) {
+
+    let (w, h, kind) = piece_dims(&p.piece_type, p.rot);
+    let smooth = piece_smooth(&p.piece_type);
+    let bh = piece_height(kind);
+    let color = hex_to_color32(color_hex(&p.color));
+    let z0 = p.layer as f32;
+    let z1 = z0 + bh;
+    let (x, y) = (p.x as f32, p.y as f32);
+    let (wf, hf) = (w as f32, h as f32);
+    let stroke = Stroke::new(1.0_f32, bl(BL_BLACK));
+
+    if kind == Kind::Round || kind == Kind::RoundPlate {
+        // cylindre : segments de côté visibles + ellipse du dessus
+        let ccx = x + wf / 2.0;
+        let ccy = y + hf / 2.0;
+        let ra = wf / 2.0;
+        let rb = hf / 2.0;
+        const N: usize = 32;
+        let tau = std::f32::consts::TAU;
+        for i in 0..N {
+            let t0 = i as f32 / N as f32 * tau;
+            let t1 = (i + 1) as f32 / N as f32 * tau;
+            let tm = (t0 + t1) / 2.0;
+            // normale de l'ellipse au milieu du segment
+            let mut nx = rb * tm.cos();
+            let mut ny = ra * tm.sin();
+            let norm = (nx * nx + ny * ny).sqrt().max(0.0001);
+            nx /= norm;
+            ny /= norm;
+            let rnx = nx * c - ny * s;
+            let rny = nx * s + ny * c;
+            if rnx + rny <= 0.0 {
+                continue; // segment dos à la caméra
+            }
+            // ombrage continu selon l'orientation vers la caméra
+            let dot = (rnx + rny) / 1.4142;
+            let shade_amt = (-25.0 + 15.0 * dot).round() as i32;
+            let seg_color = shade(color, shade_amt);
+            let quad = vec![
+                iso(ccx + ra * t0.cos(), ccy + rb * t0.sin(), z1),
+                iso(ccx + ra * t1.cos(), ccy + rb * t1.sin(), z1),
+                iso(ccx + ra * t1.cos(), ccy + rb * t1.sin(), z0),
+                iso(ccx + ra * t0.cos(), ccy + rb * t0.sin(), z0),
+            ];
+            painter.add(egui::Shape::convex_polygon(
+                quad,
+                seg_color,
+                Stroke::new(0.5_f32, seg_color),
+            ));
+        }
+        // dessus (ellipse)
+        let top: Vec<Pos2> = (0..N)
+            .map(|i| {
+                let t = i as f32 / N as f32 * tau;
+                iso(ccx + ra * t.cos(), ccy + rb * t.sin(), z1)
+            })
+            .collect();
+        painter.add(egui::Shape::convex_polygon(top, color, stroke));
+        if !smooth {
+            // tenons sur le dessus (mini-cylindres avec logo LEGO)
+            let mut any_stud = false;
+            for sx in 0..w {
+                for sy in 0..h {
+                    let lx = sx as f32 + 0.5;
+                    let ly = sy as f32 + 0.5;
+                    let ex = (lx - wf / 2.0) / ra;
+                    let ey = (ly - hf / 2.0) / rb;
+                    if ex * ex + ey * ey <= 0.36 {
+                        draw_stud_3d(painter, iso, x + lx, y + ly, z1, color, c, s, false);
+                        any_stud = true;
+                    }
+                }
+            }
+            if !any_stud {
+                // petit rond : un tenon central
+                draw_stud_3d(painter, iso, x + wf / 2.0, y + hf / 2.0, z1, color, c, s, false);
+            }
+
+        }
+        return;
+    }
+
+    if kind == Kind::Headlight {
+        let d = piece_def(&p.piece_type).expect("pièce inconnue");
+        draw_headlight_3d(painter, p, d.w, d.h, z0, z1, color, iso, c, s);
+        return;
+    }
+
+    if kind == Kind::Technic {
+        let d = piece_def(&p.piece_type).expect("pièce inconnue");
+        draw_technic_3d(painter, p, d.w, d.h, z0, z1, color, iso, c, s);
+        return;
+    }
+
+    // faces : (normale 3D, polygone) — seules les faces tournées vers
+    // la caméra sont dessinées
+    let faces: Vec<((f32, f32, f32), Vec<Pos2>)> = if kind == Kind::Slope {
+        let d = piece_def(&p.piece_type).expect("pièce inconnue");
+        slope_faces_3d(p, d.w, d.h, z0, z1, iso)
+    } else {
+        vec![
+            (
+                (0.0, 0.0, 1.0),
+                vec![
+                    iso(x, y, z1),
+                    iso(x + wf, y, z1),
+                    iso(x + wf, y + hf, z1),
+                    iso(x, y + hf, z1),
+                ],
+            ), // dessus
+            (
+                (1.0, 0.0, 0.0),
+                vec![
+                    iso(x + wf, y, z1),
+                    iso(x + wf, y + hf, z1),
+                    iso(x + wf, y + hf, z0),
+                    iso(x + wf, y, z0),
+                ],
+            ), // +x
+            (
+                (-1.0, 0.0, 0.0),
+                vec![
+                    iso(x, y, z1),
+                    iso(x, y + hf, z1),
+                    iso(x, y + hf, z0),
+                    iso(x, y, z0),
+                ],
+            ), // -x
+            (
+                (0.0, 1.0, 0.0),
+                vec![
+                    iso(x, y + hf, z1),
+                    iso(x + wf, y + hf, z1),
+                    iso(x + wf, y + hf, z0),
+                    iso(x, y + hf, z0),
+                ],
+            ), // +y
+            (
+                (0.0, -1.0, 0.0),
+                vec![
+                    iso(x, y, z1),
+                    iso(x + wf, y, z1),
+                    iso(x + wf, y, z0),
+                    iso(x, y, z0),
+                ],
+            ), // -y
+        ]
+    };
+
+    for ((nx, ny, nz), poly) in faces {
+        // normale tournée du même angle que le plateau
+        let rnx = nx * c - ny * s;
+        let rny = nx * s + ny * c;
+        // caméra en direction (1, 1, VIEW_Z) : face visible si le
+        // produit scalaire avec la normale tournée est > 0
+        if rnx + rny + VIEW_Z * nz <= 0.0 {
+            continue;
+        }
+        let shade_amt = if nx == 0.0 && ny == 0.0 {
+            0 // dessus plat
+        } else if nz > 0.0 {
+            -10 // rampe
+        } else if rnx.abs() >= rny.abs() {
+            -12
+        } else {
+            -25
+        };
+        painter.add(egui::Shape::convex_polygon(poly, shade(color, shade_amt), stroke));
+    }
+
+    // tenons (mini-cylindres avec logo LEGO)
+    if kind == Kind::Slope {
+        let d = piece_def(&p.piece_type).expect("pièce inconnue");
+        // surface texturée de la rampe (pointillés)
+        draw_slope_texture_3d(painter, p, d.w, d.h, z0, z1, color, iso, c, s, cell);
+        for sx in 0..d.w {
+            let (bx, by) = slope_map(p.x, p.y, p.rot, d.w, sx as f32 + 0.5, 0.5);
+            draw_stud_3d(painter, iso, bx, by, z1, color, c, s, false);
+        }
+    } else if !smooth {
+        for sx in 0..w {
+            for sy in 0..h {
+                draw_stud_3d(
+                    painter,
+                    iso,
+                    x + sx as f32 + 0.5,
+                    y + sy as f32 + 0.5,
+                    z1,
+                    color,
+                    c,
+                    s,
+                    false,
+                );
+            }
+        }
+    }
+}
+
+/// Aperçu 3D d'une seule pièce (onglet Création) : projection iso centrée
+/// dans `rect`, avec un petit plateau sous la pièce.
+fn show_brick_3d_preview(
+    ui: &mut egui::Ui,
+    rect: egui::Rect,
+    piece_name: &str,
+    color: &str,
+    rot: i32,
+) {
+    let painter = ui.painter_at(rect);
+    let zero = egui::CornerRadius::ZERO;
+    painter.rect_filled(rect, zero, bl(BL_BLACK));
+    let (w, h, kind) = piece_dims(piece_name, rot);
+    let bh = piece_height(kind);
+    let ztop = bh + STUD_HEIGHT_LAYERS;
+    // étendue projetée de la boîte englobante (0..w, 0..h, 0..ztop)
+    let mut min_ux = f32::INFINITY;
+    let mut max_ux = f32::NEG_INFINITY;
+    let mut min_uy = f32::INFINITY;
+    let mut max_uy = f32::NEG_INFINITY;
+    for px in [0.0_f32, w as f32] {
+        for py in [0.0_f32, h as f32] {
+            for pz in [0.0_f32, ztop] {
+                let ux = (px - py) * 0.866 / 2.0;
+                let uy = (px + py) * ISO_B - pz * ISO_D;
+                min_ux = min_ux.min(ux);
+                max_ux = max_ux.max(ux);
+                min_uy = min_uy.min(uy);
+                max_uy = max_uy.max(uy);
+            }
+        }
+    }
+    let margin = 16.0_f32;
+    let cell = ((rect.width() - margin) / (max_ux - min_ux).max(0.001))
+        .min((rect.height() - margin) / (max_uy - min_uy).max(0.001))
+        .clamp(2.0_f32, 120.0_f32);
+    let unit_cx = (min_ux + max_ux) / 2.0;
+    let unit_cy = (min_uy + max_uy) / 2.0;
+    let origin = rect.center() - egui::vec2(unit_cx * cell, unit_cy * cell);
+    let iso = |px: f32, py: f32, pz: f32| -> Pos2 {
+        origin
+            + egui::vec2(
+                (px - py) * 0.866 * cell / 2.0,
+                (px + py) * ISO_B * cell - pz * ISO_D * cell,
+            )
+    };
+    // petit plateau sous la pièce
+    let ground: Vec<Pos2> = [(0.0, 0.0), (w as f32, 0.0), (w as f32, h as f32), (0.0, h as f32)]
+        .iter()
+        .map(|(px, py)| iso(*px, *py, 0.0))
+        .collect();
+    painter.add(egui::Shape::convex_polygon(
+        ground,
+        bl(BL_LBG),
+        Stroke::new(1.5_f32, bl(BL_DBG)),
+    ));
+    // la pièce (angle plateau 0 : c=1, s=0)
+    let p = Placement {
+        id: String::new(),
+        piece_type: piece_name.to_string(),
+        color: color.to_string(),
+        x: 0,
+        y: 0,
+        layer: 0,
+        rot,
+    };
+    draw_piece_3d(&painter, &p, &iso, 1.0, 0.0, cell);
+}
+
+fn main() -> eframe::Result<()> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default().with_inner_size([1360.0, 920.0]),
+        // buffer de profondeur + MSAA pour le prototype de rendu 3D GPU (gl3d)
+        depth_buffer: 24,
+        multisampling: 4,
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Lego Builder",
+        options,
+        Box::new(|cc| Ok(Box::new(LegoApp::new(cc)))),
+    )
+}

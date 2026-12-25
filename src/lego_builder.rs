@@ -1,0 +1,983 @@
+//! Logique métier du Lego Builder : pièces, couleurs, modèle et exports.
+//! Port Rust de `lego_builder.py` — format JSON identique pour que les modèles
+//! soient interchangeables entre l'app Streamlit et l'app desktop Rust.
+
+use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+pub const GRID_W: i32 = 20;
+pub const GRID_H: i32 = 20;
+
+pub const BRICK_HEIGHT: f32 = 1.0;
+pub const PLATE_HEIGHT: f32 = 1.0 / 3.0;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    Brick,
+    Plate,
+    Round,
+    RoundPlate,
+    Slope,
+    Headlight,
+    Technic,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct PieceDef {
+    pub w: i32,
+    pub h: i32,
+    pub kind: Kind,
+    /// Plaque lisse (sans tenons sur le dessus)
+    pub smooth: bool,
+    /// Trous Technic sous chaque tenon (variante « 2 trous » au lieu
+    /// des trous entre les tenons)
+    pub stud_holes: bool,
+}
+
+/// Les 14 couleurs Lego : (nom, hex).
+/// Codes hex du guide des couleurs BrickLink (v2.bricklink.com/en-fr/catalog/color-guide).
+/// Les noms français sont inchangés pour garder la compatibilité JSON avec l'app Python.
+pub const LEGO_COLORS: &[(&str, &str)] = &[
+    ("Rouge", "#D82424"),        // BrickLink : Red
+    ("Bleu", "#196BCF"),         // BrickLink : Blue
+    ("Jaune", "#FFDA19"),        // BrickLink : Yellow
+    ("Vert", "#009D48"),         // BrickLink : Green
+    ("Blanc", "#F3F4EF"),        // BrickLink : White
+    ("Noir", "#2E2E2E"),         // BrickLink : Black
+    ("Gris clair", "#B9B9B9"),   // BrickLink : Light Bluish Gray
+    ("Gris foncé", "#7D7C78"),   // BrickLink : Dark Bluish Gray
+    ("Orange", "#FF8D34"),       // BrickLink : Orange
+    ("Violet", "#8622A1"),       // BrickLink : Purple
+    ("Rose", "#FCB1DB"),         // BrickLink : Bright Pink
+    ("Marron", "#7C442C"),       // BrickLink : Reddish Brown
+    ("Bleu clair", "#C8D9E1"),   // BrickLink : Light Blue
+    ("Vert clair", "#D7EED1"),   // BrickLink : Light Green
+];
+
+/// Les 14 pièces : (nom, déf) ; hauteur brique = 1, plaque = 1/3.
+pub const PIECES: &[(&str, PieceDef)] = &[
+    ("Brique 1x1", PieceDef { w: 1, h: 1, kind: Kind::Brick, smooth: false, stud_holes: false }),
+    ("Brique 1x2", PieceDef { w: 1, h: 2, kind: Kind::Brick, smooth: false, stud_holes: false }),
+    ("Brique 1x3", PieceDef { w: 1, h: 3, kind: Kind::Brick, smooth: false, stud_holes: false }),
+    ("Brique 1x4", PieceDef { w: 1, h: 4, kind: Kind::Brick, smooth: false, stud_holes: false }),
+    ("Brique 2x2", PieceDef { w: 2, h: 2, kind: Kind::Brick, smooth: false, stud_holes: false }),
+    ("Brique 2x3", PieceDef { w: 2, h: 3, kind: Kind::Brick, smooth: false, stud_holes: false }),
+    ("Brique 2x4", PieceDef { w: 2, h: 4, kind: Kind::Brick, smooth: false, stud_holes: false }),
+    ("Plaque 1x1", PieceDef { w: 1, h: 1, kind: Kind::Plate, smooth: false, stud_holes: false }),
+    ("Plaque lisse 1x1", PieceDef { w: 1, h: 1, kind: Kind::Plate, smooth: true, stud_holes: false }),
+    ("Plaque 1x2", PieceDef { w: 1, h: 2, kind: Kind::Plate, smooth: false, stud_holes: false }),
+    ("Plaque lisse 1x2", PieceDef { w: 1, h: 2, kind: Kind::Plate, smooth: true, stud_holes: false }),
+    ("Plaque 1x4", PieceDef { w: 1, h: 4, kind: Kind::Plate, smooth: false, stud_holes: false }),
+    ("Plaque lisse 1x4", PieceDef { w: 1, h: 4, kind: Kind::Plate, smooth: true, stud_holes: false }),
+    ("Plaque 2x2", PieceDef { w: 2, h: 2, kind: Kind::Plate, smooth: false, stud_holes: false }),
+    ("Plaque lisse 2x2", PieceDef { w: 2, h: 2, kind: Kind::Plate, smooth: true, stud_holes: false }),
+    ("Plaque 2x4", PieceDef { w: 2, h: 4, kind: Kind::Plate, smooth: false, stud_holes: false }),
+    ("Plaque lisse 2x4", PieceDef { w: 2, h: 4, kind: Kind::Plate, smooth: true, stud_holes: false }),
+    ("Rond 1x1", PieceDef { w: 1, h: 1, kind: Kind::Round, smooth: false, stud_holes: false }),
+    ("Rond 2x2", PieceDef { w: 2, h: 2, kind: Kind::Round, smooth: false, stud_holes: false }),
+    ("Plaque ronde 1x1", PieceDef { w: 1, h: 1, kind: Kind::RoundPlate, smooth: false, stud_holes: false }),
+    ("Plaque ronde lisse 1x1", PieceDef { w: 1, h: 1, kind: Kind::RoundPlate, smooth: true, stud_holes: false }),
+    ("Plaque ronde 2x2", PieceDef { w: 2, h: 2, kind: Kind::RoundPlate, smooth: false, stud_holes: false }),
+    ("Plaque ronde lisse 2x2", PieceDef { w: 2, h: 2, kind: Kind::RoundPlate, smooth: true, stud_holes: false }),
+    ("Sloped Brick 2x2", PieceDef { w: 2, h: 2, kind: Kind::Slope, smooth: false, stud_holes: false }),
+    ("Sloped Brick 2x3", PieceDef { w: 2, h: 3, kind: Kind::Slope, smooth: false, stud_holes: false }),
+    ("Sloped Brick 2x4", PieceDef { w: 2, h: 4, kind: Kind::Slope, smooth: false, stud_holes: false }),
+    ("Phare 1x1", PieceDef { w: 1, h: 1, kind: Kind::Headlight, smooth: false, stud_holes: false }),
+    ("Technic Bar 1x1 (1 trou)", PieceDef { w: 1, h: 1, kind: Kind::Technic, smooth: false, stud_holes: true }),
+    ("Technic Bar 1x2", PieceDef { w: 1, h: 2, kind: Kind::Technic, smooth: false, stud_holes: false }),
+    ("Technic Bar 1x2 (2 trous)", PieceDef { w: 1, h: 2, kind: Kind::Technic, smooth: false, stud_holes: true }),
+    ("Technic Bar 1x3", PieceDef { w: 1, h: 3, kind: Kind::Technic, smooth: false, stud_holes: false }),
+    ("Technic Bar 1x4", PieceDef { w: 1, h: 4, kind: Kind::Technic, smooth: false, stud_holes: false }),
+];
+
+pub fn color_hex(name: &str) -> &'static str {
+    LEGO_COLORS
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, h)| *h)
+        .unwrap_or("#999999")
+}
+
+pub fn piece_def(piece_type: &str) -> Option<PieceDef> {
+    let d = PIECES
+        .iter()
+        .find(|(n, _)| *n == piece_type)
+        .map(|(_, d)| *d)
+        .or_else(|| parse_piece_name(piece_type))?;
+    // les règles de catégorie s'appliquent partout (ex. largeur Technic = 1)
+    let (w, h) = apply_category_rules(d.kind, d.w, d.h);
+    Some(PieceDef {
+        w,
+        h,
+        kind: d.kind,
+        smooth: d.smooth,
+        stud_holes: d.stud_holes,
+    })
+}
+
+/// Préfixe de catégorie utilisé dans les noms de pièces (« Brique 2x4 »).
+pub fn kind_prefix(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Brick => "Brique",
+        Kind::Plate => "Plaque",
+        Kind::Round => "Rond",
+        Kind::RoundPlate => "Plaque ronde",
+        Kind::Slope => "Sloped Brick",
+        Kind::Headlight => "Phare",
+        Kind::Technic => "Technic Bar",
+    }
+}
+
+/// Parse un nom de pièce à taille libre du type « Brique 3x5 ».
+/// Permet de saisir des dimensions arbitraires (1 à 20 studs).
+fn parse_piece_name(name: &str) -> Option<PieceDef> {
+    // variante « 2 trous sous les tenons » : « Technic Bar 1x2 (2 trous) »…
+    let (name, stud_holes) = match name
+        .strip_suffix(" (2 trous)")
+        .or_else(|| name.strip_suffix(" (1 trou)"))
+    {
+        Some(n) => (n, true),
+        None => (name, false),
+    };
+    let (prefix, dims) = name.rsplit_once(' ')?;
+    // variante lisse : « Plaque lisse 3x5 », « Plaque ronde lisse 2x2 »…
+    let (prefix, smooth) = match prefix.strip_suffix(" lisse") {
+        Some(p) => (p, true),
+        None => (prefix, false),
+    };
+    let kind = match prefix {
+        "Brique" => Kind::Brick,
+        "Plaque" => Kind::Plate,
+        "Rond" => Kind::Round,
+        "Plaque ronde" => Kind::RoundPlate,
+        "Pente" | "Sloped Brick" => Kind::Slope,
+        "Phare" => Kind::Headlight,
+        "Technic" | "Technic Bar" => Kind::Technic,
+        _ => return None,
+    };
+    let (w, h) = dims.split_once('x')?;
+    let w: i32 = w.parse().ok()?;
+    let h: i32 = h.parse().ok()?;
+    if !(1..=20).contains(&w) || !(1..=20).contains(&h) {
+        return None;
+    }
+    Some(PieceDef { w, h, kind, smooth, stud_holes })
+}
+
+/// Module de règles par catégorie : contraintes de saisie et particularités
+/// déduites de la catégorie de la pièce (ex. largeur bloquée à 1 pour les
+/// Technic Bar, trous traversants entre les tenons, tenons creux…).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CategoryRules {
+    /// Largeur imposée en studs (None = saisie libre)
+    pub lock_width: Option<i32>,
+    /// Longueur imposée en studs (None = saisie libre)
+    pub lock_length: Option<i32>,
+    /// Trous traversants sur les grandes faces, entre les tenons
+    pub side_holes: bool,
+    /// Tenons creux sur le dessus
+    pub hollow_studs: bool,
+}
+
+/// Règles de la catégorie : les Technic Bar ont la largeur bloquée à 1 stud,
+/// des trous traversants entre les tenons et des tenons creux.
+pub fn category_rules(kind: Kind) -> CategoryRules {
+    match kind {
+        Kind::Technic => CategoryRules {
+            lock_width: Some(1),
+            lock_length: None,
+            side_holes: true,
+            hollow_studs: true,
+        },
+        _ => CategoryRules {
+            lock_width: None,
+            lock_length: None,
+            side_holes: false,
+            hollow_studs: false,
+        },
+    }
+}
+
+/// Applique les règles de catégorie à une taille (largeur × longueur) :
+/// ex. une Technic Bar saisie en 3x4 devient 1x4 (largeur bloquée à 1).
+pub fn apply_category_rules(kind: Kind, w: i32, h: i32) -> (i32, i32) {
+    let r = category_rules(kind);
+    let w = r.lock_width.unwrap_or(w).clamp(1, 20);
+    let h = r.lock_length.unwrap_or(h).clamp(1, 20);
+    (w, h)
+}
+
+/// Positions locales (le long de la longueur) des trous traversants des
+/// grandes faces. Variante standard : entre les tenons, soit longueur − 1
+/// trous (1x2 → 1 trou, 1x3 → 2 trous, 1x4 → 3 trous…). Variante
+/// « stud_holes » (ex. Technic Bar 1x2 (2 trous)) : un trou sous chaque
+/// tenon, soit longueur trous (1x2 → 2 trous en 0,5 et 1,5).
+pub fn hole_positions(def: &PieceDef) -> Vec<f32> {
+    if !category_rules(def.kind).side_holes {
+        return vec![];
+    }
+    if def.stud_holes {
+        (0..def.h).map(|k| k as f32 + 0.5).collect()
+    } else {
+        (1..def.h).map(|k| k as f32).collect()
+    }
+}
+
+pub fn new_id() -> String {
+    uuid::Uuid::new_v4().simple().to_string()[..8].to_string()
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Placement {
+    #[serde(default = "new_id")]
+    pub id: String,
+    #[serde(rename = "type")]
+    pub piece_type: String,
+    pub color: String,
+    pub x: i32,
+    pub y: i32,
+    #[serde(default)]
+    pub layer: i32,
+    #[serde(default)]
+    pub rot: i32,
+}
+
+pub fn piece_dims(piece_type: &str, rot: i32) -> (i32, i32, Kind) {
+    let d = piece_def(piece_type).expect("type de pièce inconnu");
+    if rot == 90 && d.w != d.h {
+        (d.h, d.w, d.kind)
+    } else {
+        (d.w, d.h, d.kind)
+    }
+}
+
+/// Indice du preset PIECES correspondant à (w, h, kind, stud_holes) :
+/// sert à basculer entre variantes d'une même pièce (ex. Technic Bar
+/// 1 trou <-> 2 trous). None si le preset n'existe pas (-> taille libre).
+pub fn variant_preset_index(w: i32, h: i32, kind: Kind, stud_holes: bool) -> Option<usize> {
+    PIECES.iter().position(|(_, d)| {
+        d.w == w && d.h == h && d.kind == kind && d.stud_holes == stud_holes
+    })
+}
+
+/// Pièce lisse (sans tenons) ?
+pub fn piece_smooth(piece_type: &str) -> bool {
+    piece_def(piece_type).map(|d| d.smooth).unwrap_or(false)
+}
+
+pub fn piece_height(kind: Kind) -> f32 {
+    match kind {
+        Kind::Plate | Kind::RoundPlate => PLATE_HEIGHT,
+        _ => BRICK_HEIGHT,
+    }
+}
+
+pub fn contains(p: &Placement, x: i32, y: i32) -> bool {
+    let (w, h, _) = piece_dims(&p.piece_type, p.rot);
+    p.x <= x && x < p.x + w && p.y <= y && y < p.y + h
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn rects_overlap(ax: i32, ay: i32, aw: i32, ah: i32, bx: i32, by: i32, bw: i32, bh: i32) -> bool {
+    !(ax + aw <= bx || bx + bw <= ax || ay + ah <= by || by + bh <= ay)
+}
+
+pub fn overlapping<'a>(
+    model: &'a [Placement],
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    layer: i32,
+) -> Vec<&'a Placement> {
+    model
+        .iter()
+        .filter(|p| {
+            if p.layer != layer {
+                return false;
+            }
+            let (pw, ph, _) = piece_dims(&p.piece_type, p.rot);
+            rects_overlap(x, y, w, h, p.x, p.y, pw, ph)
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn fits(
+    model: &[Placement],
+    piece_type: &str,
+    rot: i32,
+    x: i32,
+    y: i32,
+    layer: i32,
+    grid_w: i32,
+    grid_h: i32,
+) -> bool {
+    let (w, h, _) = piece_dims(piece_type, rot);
+    if x < 0 || y < 0 || x + w > grid_w || y + h > grid_h {
+        return false;
+    }
+    overlapping(model, x, y, w, h, layer).is_empty()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn add_piece(
+    model: &mut Vec<Placement>,
+    piece_type: &str,
+    color: &str,
+    x: i32,
+    y: i32,
+    layer: i32,
+    rot: i32,
+    overwrite: bool,
+) -> Option<Placement> {
+    let (w, h, _) = piece_dims(piece_type, rot);
+    if overwrite {
+        let ids: Vec<String> = overlapping(model, x, y, w, h, layer)
+            .iter()
+            .map(|p| p.id.clone())
+            .collect();
+        model.retain(|p| !ids.contains(&p.id));
+    }
+    // Comme en Python : la vérification de bornes est faite par l'appelant,
+    // add_piece ne contrôle que les chevauchements.
+    if !fits(model, piece_type, rot, x, y, layer, 1_000_000, 1_000_000) {
+        return None;
+    }
+    let p = Placement {
+        id: new_id(),
+        piece_type: piece_type.to_string(),
+        color: color.to_string(),
+        x,
+        y,
+        layer,
+        rot,
+    };
+    model.push(p.clone());
+    Some(p)
+}
+
+/// Couche cible pour poser une pièce avec empilement automatique :
+/// la couche `from_layer` si la case y est libre, sinon la première couche
+/// au-dessus où la pièce rentre (au pire la première couche vide du modèle).
+/// Renvoie None si la pièce dépasse de la grille.
+#[allow(clippy::too_many_arguments)]
+pub fn stack_target_layer(
+    model: &[Placement],
+    piece_type: &str,
+    rot: i32,
+    x: i32,
+    y: i32,
+    from_layer: i32,
+    grid_w: i32,
+    grid_h: i32,
+) -> Option<i32> {
+    let (w, h, _) = piece_dims(piece_type, rot);
+    if x < 0 || y < 0 || x + w > grid_w || y + h > grid_h {
+        return None; // hors grille
+    }
+    if fits(model, piece_type, rot, x, y, from_layer, grid_w, grid_h) {
+        return Some(from_layer);
+    }
+    let top = model.iter().map(|p| p.layer).max().unwrap_or(-1) + 1;
+    for l in (from_layer + 1)..=top.max(from_layer + 1) {
+        if fits(model, piece_type, rot, x, y, l, grid_w, grid_h) {
+            return Some(l);
+        }
+    }
+    None
+}
+
+pub fn remove_at(model: &mut Vec<Placement>, x: i32, y: i32, layer: i32) -> Option<Placement> {
+    let idx = model
+        .iter()
+        .position(|p| p.layer == layer && contains(p, x, y))?;
+    Some(model.remove(idx))
+}
+
+#[derive(Serialize)]
+struct ModelRef<'a> {
+    meta: serde_json::Value,
+    pieces: &'a [Placement],
+}
+
+pub fn to_json(model: &[Placement], meta: serde_json::Value) -> String {
+    serde_json::to_string_pretty(&ModelRef { meta, pieces: model }).expect("sérialisation JSON")
+}
+
+#[derive(Deserialize)]
+struct ModelOwned {
+    #[serde(default)]
+    pieces: Vec<Placement>,
+}
+
+pub fn from_json(text: &str) -> Result<Vec<Placement>, serde_json::Error> {
+    let data: ModelOwned = serde_json::from_str(text)?;
+    Ok(data.pieces)
+}
+
+/// Inventaire : (type, couleur, quantité), trié comme en Python.
+pub fn parts_list(model: &[Placement]) -> Vec<(String, String, u32)> {
+    let mut counts: BTreeMap<(String, String), u32> = BTreeMap::new();
+    for p in model {
+        *counts
+            .entry((p.piece_type.clone(), p.color.clone()))
+            .or_insert(0) += 1;
+    }
+    counts
+        .into_iter()
+        .map(|((t, c), q)| (t, c, q))
+        .collect()
+}
+
+/// Inventaire disponible : pour chaque entrée du stock (type, couleur, quantité),
+/// déduit les pièces utilisées dans le modèle.
+/// Retourne (type, couleur, stock, utilisées, disponibles).
+pub fn available_parts(
+    stock: &[(String, String, i32)],
+    model: &[Placement],
+) -> Vec<(String, String, i32, i32, i32)> {
+    let used = parts_list(model);
+    stock
+        .iter()
+        .map(|(t, c, q)| {
+            let u = used
+                .iter()
+                .find(|(ut, uc, _)| ut == t && uc == c)
+                .map(|(_, _, n)| *n as i32)
+                .unwrap_or(0);
+            (t.clone(), c.clone(), *q, u, (*q - u).max(0))
+        })
+        .collect()
+}
+
+// ----- Persistance du stock dans une base de données SQLite -----
+
+/// Chemin par défaut de la base de données du stock :
+/// ~/.local/share/lego-builder/stock.db
+pub fn default_db_path() -> PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    PathBuf::from(home)
+        .join(".local")
+        .join("share")
+        .join("lego-builder")
+        .join("stock.db")
+}
+
+/// Ouvre la base (crée le dossier et la table si besoin).
+fn open_db(path: &Path) -> Result<Connection, String> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("création dossier DB : {e}"))?;
+    }
+    let conn = Connection::open(path).map_err(|e| format!("ouverture DB : {e}"))?;
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS stock (
+            piece_type TEXT NOT NULL,
+            color TEXT NOT NULL,
+            qty INTEGER NOT NULL,
+            PRIMARY KEY (piece_type, color)
+        )",
+        [],
+    )
+    .map_err(|e| format!("création table : {e}"))?;
+    Ok(conn)
+}
+
+/// Charge le stock depuis la base SQLite (type, couleur, quantité).
+/// Retourne une liste vide si la base est absente ou illisible (jamais de panique).
+pub fn load_stock_db(path: &Path) -> Vec<(String, String, i32)> {
+    let Ok(conn) = open_db(path) else {
+        return vec![];
+    };
+    let Ok(mut stmt) =
+        conn.prepare("SELECT piece_type, color, qty FROM stock ORDER BY piece_type, color")
+    else {
+        return vec![];
+    };
+    match stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, i32>(2)?,
+        ))
+    }) {
+        Ok(mapped) => mapped.filter_map(|r| r.ok()).collect(),
+        Err(_) => vec![],
+    }
+}
+
+/// Remplace le contenu de la table `stock` par la liste donnée (transaction).
+pub fn save_stock_db(path: &Path, stock: &[(String, String, i32)]) -> Result<(), String> {
+    let mut conn = open_db(path)?;
+    let tx = conn.transaction().map_err(|e| format!("transaction : {e}"))?;
+    tx.execute("DELETE FROM stock", [])
+        .map_err(|e| format!("effacement : {e}"))?;
+    for (t, c, q) in stock {
+        tx.execute(
+            "INSERT INTO stock (piece_type, color, qty) VALUES (?1, ?2, ?3)",
+            rusqlite::params![t, c, q],
+        )
+        .map_err(|e| format!("insertion : {e}"))?;
+    }
+    tx.commit().map_err(|e| format!("commit : {e}"))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_dims_rotation() {
+        assert_eq!(piece_dims("Brique 1x4", 0), (1, 4, Kind::Brick));
+        assert_eq!(piece_dims("Brique 1x4", 90), (4, 1, Kind::Brick));
+        assert_eq!(piece_dims("Brique 2x2", 90), (2, 2, Kind::Brick));
+        assert_eq!(piece_height(Kind::Plate), 1.0 / 3.0);
+        assert_eq!(piece_height(Kind::Brick), 1.0);
+    }
+
+    #[test]
+    fn test_add_and_overlap() {
+        let mut model = vec![];
+        let p = add_piece(&mut model, "Brique 2x4", "Rouge", 0, 0, 0, 0, false);
+        assert!(p.is_some() && model.len() == 1);
+        // chevauche la brique 2x4 en (1,1)
+        assert!(add_piece(&mut model, "Brique 1x1", "Bleu", 1, 1, 0, 0, false).is_none());
+        assert_eq!(model.len(), 1);
+        // même empreinte mais couche différente : OK
+        assert!(add_piece(&mut model, "Brique 1x1", "Bleu", 1, 1, 1, 0, false).is_some());
+        // hors empreinte : OK
+        assert!(add_piece(&mut model, "Brique 1x1", "Vert", 5, 5, 0, 0, false).is_some());
+        assert_eq!(model.len(), 3);
+    }
+
+    #[test]
+    fn test_fits_grid_bounds() {
+        let model: Vec<Placement> = vec![];
+        assert!(!fits(&model, "Brique 2x4", 0, GRID_W - 1, 0, 0, GRID_W, GRID_H));
+        assert!(fits(&model, "Brique 2x4", 0, GRID_W - 2, 0, 0, GRID_W, GRID_H));
+    }
+
+    #[test]
+    fn test_remove_at() {
+        let mut model = vec![];
+        add_piece(&mut model, "Brique 2x3", "Jaune", 2, 2, 0, 0, false);
+        let removed = remove_at(&mut model, 3, 4, 0);
+        assert!(removed.is_some() && removed.unwrap().piece_type == "Brique 2x3");
+        assert!(remove_at(&mut model, 3, 4, 0).is_none());
+        assert!(model.is_empty());
+    }
+
+    #[test]
+    fn test_contains_and_overlapping() {
+        let mut model = vec![];
+        let p = add_piece(&mut model, "Plaque 2x2", "Noir", 4, 4, 0, 0, false).unwrap();
+        assert!(contains(&p, 4, 4) && contains(&p, 5, 5) && !contains(&p, 6, 6));
+        assert_eq!(overlapping(&model, 5, 5, 1, 1, 0).len(), 1);
+        assert_eq!(overlapping(&model, 5, 5, 1, 1, 1).len(), 0);
+    }
+
+    #[test]
+    fn test_json_roundtrip() {
+        let mut model = vec![];
+        add_piece(&mut model, "Rond 2x2", "Blanc", 0, 0, 0, 0, false);
+        add_piece(&mut model, "Brique 1x4", "Rouge", 3, 3, 2, 90, false);
+        let text = to_json(&model, serde_json::json!({"name": "test"}));
+        let data: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(data["meta"]["name"].as_str(), Some("test"));
+        let model2 = from_json(&text).unwrap();
+        assert_eq!(model2.len(), 2);
+        assert!(model2[1].rot == 90 && model2[1].layer == 2);
+        assert_eq!(
+            to_json(&model2, serde_json::json!({})),
+            to_json(&model, serde_json::json!({}))
+        );
+    }
+
+    #[test]
+    fn test_parts_list() {
+        let mut model = vec![];
+        add_piece(&mut model, "Brique 1x1", "Rouge", 0, 0, 0, 0, false);
+        add_piece(&mut model, "Brique 1x1", "Rouge", 1, 0, 0, 0, false);
+        add_piece(&mut model, "Brique 1x1", "Bleu", 2, 0, 0, 0, false);
+        let parts = parts_list(&model);
+        assert!(parts.contains(&("Brique 1x1".to_string(), "Rouge".to_string(), 2)));
+        assert!(parts.contains(&("Brique 1x1".to_string(), "Bleu".to_string(), 1)));
+    }
+
+    #[test]
+    fn test_parts_list_empty() {
+        assert!(parts_list(&[]).is_empty());
+    }
+
+    #[test]
+    fn test_add_piece_overwrite() {
+        let mut model = vec![];
+        add_piece(&mut model, "Brique 2x2", "Rouge", 0, 0, 0, 0, false);
+        add_piece(&mut model, "Brique 1x1", "Bleu", 5, 5, 0, 0, false);
+        // sans overwrite : refusé car chevauchement
+        assert!(add_piece(&mut model, "Brique 1x1", "Vert", 1, 1, 0, 0, false).is_none());
+        assert_eq!(model.len(), 2);
+        // avec overwrite : remplace la brique 2x2
+        let p = add_piece(&mut model, "Brique 1x1", "Vert", 1, 1, 0, 0, true);
+        assert!(p.is_some() && model.len() == 2);
+        assert!(model.iter().all(|p2| p2.piece_type != "Brique 2x2"));
+    }
+
+    #[test]
+    fn test_from_json_defaults() {
+        let text = r#"{"pieces": [{"type": "Brique 1x2", "color": "Rouge", "x": 3, "y": 4}]}"#;
+        let model = from_json(text).unwrap();
+        assert_eq!(model.len(), 1);
+        let p = &model[0];
+        assert!(!p.id.is_empty() && p.layer == 0 && p.rot == 0);
+    }
+
+    #[test]
+    fn test_remove_at_wrong_layer() {
+        let mut model = vec![];
+        add_piece(&mut model, "Brique 1x1", "Rouge", 2, 2, 0, 0, false);
+        assert!(remove_at(&mut model, 2, 2, 1).is_none());
+        assert_eq!(model.len(), 1);
+    }
+
+    #[test]
+    fn test_fits_negative_and_edges() {
+        let model: Vec<Placement> = vec![];
+        assert!(!fits(&model, "Brique 1x1", 0, -1, 0, 0, GRID_W, GRID_H));
+        assert!(!fits(&model, "Brique 1x1", 0, 0, -1, 0, GRID_W, GRID_H));
+        assert!(fits(&model, "Brique 1x1", 0, GRID_W - 1, GRID_H - 1, 0, GRID_W, GRID_H));
+        // rotation 90 d'une 1x4 en bord de grille
+        assert!(fits(&model, "Brique 1x4", 90, GRID_W - 4, 0, 0, GRID_W, GRID_H));
+        assert!(!fits(&model, "Brique 1x4", 90, GRID_W - 3, 0, 0, GRID_W, GRID_H));
+    }
+
+    #[test]
+    fn test_headlight() {
+        assert_eq!(piece_dims("Phare 1x1", 0), (1, 1, Kind::Headlight));
+        assert_eq!(piece_height(Kind::Headlight), 1.0);
+        assert_eq!(kind_prefix(Kind::Headlight), "Phare");
+        // taille libre
+        assert_eq!(piece_dims("Phare 2x2", 0), (2, 2, Kind::Headlight));
+        assert_eq!(piece_dims("Phare 2x2", 90), (2, 2, Kind::Headlight));
+        let mut model = vec![];
+        assert!(add_piece(&mut model, "Phare 1x1", "Jaune", 3, 3, 0, 0, false).is_some());
+        // collision sur toute l'emprise
+        assert!(add_piece(&mut model, "Brique 1x1", "Rouge", 3, 3, 0, 0, false).is_none());
+        let text = to_json(&model, serde_json::json!({}));
+        assert_eq!(from_json(&text).unwrap()[0].piece_type, "Phare 1x1");
+    }
+
+    #[test]
+    fn test_technic() {
+        // Technic Bar : largeur bloquée à 1, longueur libre
+        assert_eq!(piece_dims("Technic Bar 1x2", 0), (1, 2, Kind::Technic));
+        assert_eq!(piece_dims("Technic Bar 1x2", 90), (2, 1, Kind::Technic));
+        assert_eq!(piece_height(Kind::Technic), 1.0);
+        assert_eq!(kind_prefix(Kind::Technic), "Technic Bar");
+        // taille libre : la largeur est forcée à 1 par les règles de catégorie
+        assert_eq!(piece_dims("Technic Bar 1x3", 0), (1, 3, Kind::Technic));
+        assert_eq!(piece_dims("Technic Bar 3x4", 0), (1, 4, Kind::Technic));
+        // compat ancien nom
+        assert_eq!(piece_dims("Technic 1x2", 0), (1, 2, Kind::Technic));
+        // trous entre les tenons : longueur − 1 (1x2 → 1, 1x3 → 2, 1x4 → 3)
+        let d = piece_def("Technic Bar 1x2").unwrap();
+        assert_eq!(hole_positions(&d).len(), 1);
+        let d = piece_def("Technic Bar 1x3").unwrap();
+        assert_eq!(hole_positions(&d).len(), 2);
+        let d = piece_def("Technic Bar 1x4").unwrap();
+        assert_eq!(hole_positions(&d), vec![1.0, 2.0, 3.0]);
+        // 1x1 avec trou : un trou sous l'unique tenon
+        let d = piece_def("Technic Bar 1x1 (1 trou)").unwrap();
+        assert!(d.stud_holes);
+        assert_eq!(hole_positions(&d), vec![0.5]);
+        // compat : l'ancien suffixe « (2 trous) » en 1x1 reste parsé
+        let d = piece_def("Technic Bar 1x1 (2 trous)").unwrap();
+        assert_eq!(hole_positions(&d), vec![0.5]);
+        // variante « 2 trous » : un trou sous chaque tenon (1x2 → 2 trous)
+        let d = piece_def("Technic Bar 1x2 (2 trous)").unwrap();
+        assert!(d.stud_holes);
+        assert_eq!(hole_positions(&d), vec![0.5, 1.5]);
+        // taille libre avec le suffixe
+        let d = piece_def("Technic Bar 1x6 (2 trous)").unwrap();
+        assert_eq!(hole_positions(&d).len(), 6);
+        // la variante standard n'a pas le drapeau
+        assert!(!piece_def("Technic Bar 1x2").unwrap().stud_holes);
+        let mut model = vec![];
+        assert!(add_piece(&mut model, "Technic Bar 1x2", "Jaune", 2, 2, 0, 0, false).is_some());
+        // collision sur toute l'emprise
+        assert!(add_piece(&mut model, "Brique 1x1", "Rouge", 2, 2, 0, 0, false).is_none());
+        let text = to_json(&model, serde_json::json!({}));
+        assert_eq!(from_json(&text).unwrap()[0].piece_type, "Technic Bar 1x2");
+    }
+
+    #[test]
+    fn test_variant_preset_index() {
+        // bascule 1 trou <-> 2 trous sur le preset 1x2
+        let i1 = variant_preset_index(1, 2, Kind::Technic, false).unwrap();
+        assert_eq!(PIECES[i1].0, "Technic Bar 1x2");
+        let i2 = variant_preset_index(1, 2, Kind::Technic, true).unwrap();
+        assert_eq!(PIECES[i2].0, "Technic Bar 1x2 (2 trous)");
+        // pas de preset « 2 trous » en 1x3/1x4 -> None (bascule en taille libre)
+        assert!(variant_preset_index(1, 3, Kind::Technic, true).is_none());
+        assert!(variant_preset_index(1, 4, Kind::Technic, true).is_none());
+        // le preset 1x1 avec trou existe
+        let i = variant_preset_index(1, 1, Kind::Technic, true).unwrap();
+        assert_eq!(PIECES[i].0, "Technic Bar 1x1 (1 trou)");
+        // les autres catégories n'ont pas de variante stud_holes
+        assert!(variant_preset_index(2, 4, Kind::Brick, true).is_none());
+    }
+
+    #[test]
+    fn test_category_rules() {
+        let r = category_rules(Kind::Technic);
+        assert_eq!(r.lock_width, Some(1));
+        assert_eq!(r.lock_length, None);
+        assert!(r.side_holes && r.hollow_studs);
+        let r = category_rules(Kind::Brick);
+        assert_eq!(r.lock_width, None);
+        assert!(!r.side_holes && !r.hollow_studs);
+        // application des règles
+        assert_eq!(apply_category_rules(Kind::Technic, 5, 3), (1, 3));
+        assert_eq!(apply_category_rules(Kind::Brick, 5, 3), (5, 3));
+        assert_eq!(apply_category_rules(Kind::Technic, 0, 25), (1, 20));
+        // pas de trous pour les autres catégories
+        let d = piece_def("Brique 2x4").unwrap();
+        assert!(hole_positions(&d).is_empty());
+    }
+
+    #[test]
+    fn test_stock_db_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("lego_db_test_{}", new_id()));
+        let path = dir.join("stock.db");
+        let stock = vec![
+            ("Brique 2x4".to_string(), "Rouge".to_string(), 5),
+            ("Technic Bar 1x4".to_string(), "Jaune".to_string(), 2),
+        ];
+        // sauvegarde puis rechargement
+        save_stock_db(&path, &stock).unwrap();
+        let loaded = load_stock_db(&path);
+        assert_eq!(loaded.len(), 2);
+        assert!(loaded.contains(&("Brique 2x4".to_string(), "Rouge".to_string(), 5)));
+        assert!(loaded.contains(&("Technic Bar 1x4".to_string(), "Jaune".to_string(), 2)));
+        // la sauvegarde remplace le contenu de la table
+        let stock2 = vec![("Plaque 2x2".to_string(), "Bleu".to_string(), 1)];
+        save_stock_db(&path, &stock2).unwrap();
+        assert_eq!(
+            load_stock_db(&path),
+            vec![("Plaque 2x2".to_string(), "Bleu".to_string(), 1)]
+        );
+        // base absente : liste vide, pas de panique (crée une base vide)
+        assert!(load_stock_db(&dir.join("autre.db")).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_available_parts() {
+        let mut model = vec![];
+        add_piece(&mut model, "Brique 2x4", "Rouge", 0, 0, 0, 0, false);
+        add_piece(&mut model, "Brique 2x4", "Rouge", 0, 0, 1, 0, false);
+        add_piece(&mut model, "Brique 1x1", "Bleu", 5, 5, 0, 0, false);
+        let stock = vec![
+            ("Brique 2x4".to_string(), "Rouge".to_string(), 5),
+            ("Brique 1x1".to_string(), "Bleu".to_string(), 1),
+            ("Plaque 2x2".to_string(), "Vert".to_string(), 3),
+        ];
+        let avail = available_parts(&stock, &model);
+        assert_eq!(
+            avail[0],
+            ("Brique 2x4".to_string(), "Rouge".to_string(), 5, 2, 3)
+        );
+        assert_eq!(
+            avail[1],
+            ("Brique 1x1".to_string(), "Bleu".to_string(), 1, 1, 0)
+        );
+        assert_eq!(
+            avail[2],
+            ("Plaque 2x2".to_string(), "Vert".to_string(), 3, 0, 3)
+        );
+    }
+
+    #[test]
+    fn test_rounds() {
+        assert_eq!(piece_dims("Rond 2x2", 0), (2, 2, Kind::Round));
+        assert_eq!(piece_height(Kind::Round), 1.0);
+        assert_eq!(piece_dims("Plaque ronde 2x2", 0), (2, 2, Kind::RoundPlate));
+        assert_eq!(piece_height(Kind::RoundPlate), 1.0 / 3.0);
+        assert_eq!(kind_prefix(Kind::RoundPlate), "Plaque ronde");
+        // tailles libres : cylindres de la taille souhaitée
+        assert_eq!(piece_dims("Rond 3x3", 0), (3, 3, Kind::Round));
+        assert_eq!(piece_dims("Plaque ronde 3x2", 0), (3, 2, Kind::RoundPlate));
+        assert_eq!(piece_dims("Plaque ronde 3x2", 90), (2, 3, Kind::RoundPlate));
+        // dans le modèle + JSON
+        let mut model = vec![];
+        assert!(add_piece(&mut model, "Plaque ronde 2x2", "Bleu", 0, 0, 0, 0, false).is_some());
+        assert!(add_piece(&mut model, "Rond 1x1", "Rouge", 5, 5, 0, 0, false).is_some());
+        let text = to_json(&model, serde_json::json!({}));
+        let model2 = from_json(&text).unwrap();
+        assert_eq!(model2[0].piece_type, "Plaque ronde 2x2");
+        assert_eq!(piece_dims(&model2[0].piece_type, 0).2, Kind::RoundPlate);
+    }
+
+    #[test]
+    fn test_stack_target_layer() {
+        let mut model = vec![];
+        add_piece(&mut model, "Brique 2x2", "Rouge", 0, 0, 0, 0, false);
+        // case libre sur la couche courante : on reste dessus
+        assert_eq!(
+            stack_target_layer(&model, "Brique 1x1", 0, 5, 5, 0, GRID_W, GRID_H),
+            Some(0)
+        );
+        // case occupée : empile sur la couche au-dessus
+        assert_eq!(
+            stack_target_layer(&model, "Brique 1x1", 0, 0, 0, 0, GRID_W, GRID_H),
+            Some(1)
+        );
+        // déjà quelque chose en couche 1 : monte encore d'une couche
+        add_piece(&mut model, "Brique 1x1", "Bleu", 0, 0, 1, 0, false);
+        assert_eq!(
+            stack_target_layer(&model, "Brique 1x1", 0, 0, 0, 0, GRID_W, GRID_H),
+            Some(2)
+        );
+        // depuis la couche 1, case libre en couche 1 : on reste en 1
+        assert_eq!(
+            stack_target_layer(&model, "Brique 1x1", 0, 5, 5, 1, GRID_W, GRID_H),
+            Some(1)
+        );
+        // hors grille : refusé
+        assert_eq!(
+            stack_target_layer(&model, "Brique 2x4", 0, GRID_W - 1, 0, 0, GRID_W, GRID_H),
+            None
+        );
+    }
+
+    #[test]
+    fn test_custom_sizes() {
+        // tailles saisies librement, parsées depuis le nom de la pièce
+        assert_eq!(piece_dims("Brique 3x5", 0), (3, 5, Kind::Brick));
+        assert_eq!(piece_dims("Brique 3x5", 90), (5, 3, Kind::Brick));
+        assert_eq!(piece_dims("Plaque 2x7", 0), (2, 7, Kind::Plate));
+        assert_eq!(piece_dims("Sloped Brick 4x4", 0), (4, 4, Kind::Slope));
+        assert_eq!(piece_dims("Pente 4x4", 0), (4, 4, Kind::Slope)); // compat
+        assert_eq!(kind_prefix(Kind::Brick), "Brique");
+        assert_eq!(kind_prefix(Kind::Slope), "Sloped Brick");
+        // noms invalides refusés
+        assert!(piece_def("Truc 1x1").is_none());
+        assert!(piece_def("Brique 0x3").is_none());
+        assert!(piece_def("Brique 3x25").is_none());
+        assert!(piece_def("Brique abc").is_none());
+        // une pièce à taille libre fonctionne dans le modèle
+        let mut model = vec![];
+        assert!(add_piece(&mut model, "Brique 3x5", "Rouge", 0, 0, 0, 0, false).is_some());
+        assert!(add_piece(&mut model, "Brique 1x1", "Bleu", 2, 4, 0, 0, false).is_none());
+        let text = to_json(&model, serde_json::json!({}));
+        assert_eq!(from_json(&text).unwrap()[0].piece_type, "Brique 3x5");
+    }
+
+    #[test]
+    fn test_slopes() {
+        assert_eq!(piece_dims("Sloped Brick 2x3", 0), (2, 3, Kind::Slope));
+        assert_eq!(piece_dims("Sloped Brick 2x3", 90), (3, 2, Kind::Slope));
+        assert_eq!(piece_dims("Sloped Brick 2x2", 90), (2, 2, Kind::Slope));
+        assert_eq!(piece_height(Kind::Slope), 1.0);
+        assert_eq!(kind_prefix(Kind::Slope), "Sloped Brick");
+        // compat ancien nom « Pente »
+        assert_eq!(piece_dims("Pente 2x3", 0), (2, 3, Kind::Slope));
+        let mut model = vec![];
+        assert!(add_piece(&mut model, "Sloped Brick 2x3", "Gris foncé", 0, 0, 0, 0, false).is_some());
+        // une pente occupe toute son emprise pour les collisions
+        assert!(add_piece(&mut model, "Brique 1x1", "Rouge", 1, 2, 0, 0, false).is_none());
+        // rotation 90 : emprise tournée (3 large, 2 profond)
+        assert!(fits(&model, "Sloped Brick 2x3", 90, 5, 5, 0, GRID_W, GRID_H));
+        assert!(!fits(&model, "Sloped Brick 2x3", 90, GRID_W - 2, 5, 0, GRID_W, GRID_H));
+        // JSON roundtrip avec une pente
+        let text = to_json(&model, serde_json::json!({}));
+        let model2 = from_json(&text).unwrap();
+        assert_eq!(model2[0].piece_type, "Sloped Brick 2x3");
+    }
+
+    /// Compatibilité avec le format JSON généré par l'app Python (Streamlit).
+    #[test]
+    fn test_python_json_compat() {
+        let python_json = r#"{
+  "meta": {
+    "name": "mon-modele",
+    "grid": [
+      20,
+      20
+    ]
+  },
+  "pieces": [
+    {
+      "id": "bd8e3d00",
+      "type": "Brique 2x4",
+      "color": "Rouge",
+      "x": 2,
+      "y": 3,
+      "layer": 0,
+      "rot": 0
+    },
+    {
+      "id": "495b50f8",
+      "type": "Plaque 2x2",
+      "color": "Bleu",
+      "x": 0,
+      "y": 0,
+      "layer": 1,
+      "rot": 90
+    },
+    {
+      "id": "64bf004e",
+      "type": "Rond 1x1",
+      "color": "Jaune",
+      "x": 5,
+      "y": 5,
+      "layer": 0,
+      "rot": 0
+    }
+  ]
+}"#;
+        let model = from_json(python_json).unwrap();
+        assert_eq!(model.len(), 3);
+        assert_eq!(model[0].id, "bd8e3d00");
+        assert_eq!(model[0].piece_type, "Brique 2x4");
+        assert_eq!(model[1].rot, 90);
+        assert_eq!(model[1].layer, 1);
+        // et dans l'autre sens : le JSON Rust doit se relire en Python
+        let rust_json = to_json(
+            &model,
+            serde_json::json!({"name": "mon-modele", "grid": [GRID_W, GRID_H]}),
+        );
+        let reparsed = from_json(&rust_json).unwrap();
+        assert_eq!(reparsed, model);
+    }
+
+    #[test]
+    fn test_smooth_parsing() {
+        // variantes lisses : présets et tailles libres
+        let d = piece_def("Plaque lisse 2x4").unwrap();
+        assert!(d.smooth);
+        assert_eq!((d.w, d.h, d.kind), (2, 4, Kind::Plate));
+        let d = piece_def("Plaque ronde lisse 2x2").unwrap();
+        assert!(d.smooth);
+        assert_eq!((d.w, d.h, d.kind), (2, 2, Kind::RoundPlate));
+        // tailles libres lisses
+        let d = piece_def("Plaque lisse 3x5").unwrap();
+        assert!(d.smooth);
+        assert_eq!((d.w, d.h), (3, 5));
+        let d = piece_def("Plaque ronde lisse 4x4").unwrap();
+        assert!(d.smooth);
+        assert_eq!(d.kind, Kind::RoundPlate);
+        // les versions à tenons restent non lisses
+        assert!(!piece_def("Plaque 2x4").unwrap().smooth);
+        assert!(!piece_def("Plaque ronde 2x2").unwrap().smooth);
+        assert!(!piece_def("Brique 2x4").unwrap().smooth);
+        assert!(!piece_smooth("Plaque 2x4"));
+        assert!(piece_smooth("Plaque lisse 2x4"));
+        assert!(piece_smooth("Plaque ronde lisse 1x1"));
+        // piece_dims ne change pas avec le lisse
+        assert_eq!(piece_dims("Plaque lisse 2x4", 0), piece_dims("Plaque 2x4", 0));
+    }
+}

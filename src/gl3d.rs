@@ -1,0 +1,963 @@
+//! Prototype de rendu 3D GPU (OpenGL via un callback de peinture egui_glow).
+//!
+//! La scène est dessinée par le GPU dans un `egui::PaintCallback` : vrai
+//! pipeline 3D (z-buffer, backface culling, éclairage directionnel calculé
+//! par fragment), au lieu du tri « peintre » CPU de la vue 3D historique.
+//! La projection reproduit exactement la projection iso de `show_3d`
+//! (mêmes constantes ISO_B / ISO_D / VIEW_Z, même cadrage automatique).
+//!
+//! Limites du prototype : pièces Technic et phares rendues comme des boîtes
+//! (pas de trous traversants), pas de logo « DUBO » sur les tenons, pas de
+//! texture pointillée des rampes. La géométrie des pentes (coin + rampe +
+//! lèvre) et des ronds (cylindres) est en revanche fidèle.
+
+use std::sync::{Arc, Mutex};
+
+use eframe::egui;
+use glow::HasContext;
+
+use crate::lego_builder::{
+    color_hex, hole_positions, piece_def, piece_dims, piece_height, piece_smooth, Kind,
+    Placement, GRID_H, GRID_W,
+};
+use crate::{
+    hex_to_color32, slope_map, BL_LBG, ISO_B, ISO_D, SLOPE_LIP, SLOPE_MAX_DROP,
+    STUD_HEIGHT_LAYERS, STUD_RADIUS_STUDS, STUD_SEGMENTS, VIEW_Z,
+};
+
+/// Floats par sommet : position (3) + normale (3) + couleur (3).
+const FLOATS_PER_VERTEX: usize = 9;
+
+/// Direction de la lumière dans l'espace de vue (x = droite écran,
+/// y = haut écran, z = vers la caméra) : éclairée depuis la gauche, le
+/// haut et l'avant, comme une lampe frontale.
+const LIGHT_VIEW: [f32; 3] = [-0.41, 0.55, 0.73];
+
+// ---------------------------------------------------------------------------
+// Matrices 4x4 column-major (convention OpenGL)
+// ---------------------------------------------------------------------------
+
+fn mat4_translate(x: f32, y: f32, z: f32) -> [f32; 16] {
+    [
+        1.0, 0.0, 0.0, 0.0, //
+        0.0, 1.0, 0.0, 0.0, //
+        0.0, 0.0, 1.0, 0.0, //
+        x, y, z, 1.0,
+    ]
+}
+
+fn mat4_rot_z(ang: f32) -> [f32; 16] {
+    let (s, c) = ang.sin_cos();
+    [
+        c, s, 0.0, 0.0, //
+        -s, c, 0.0, 0.0, //
+        0.0, 0.0, 1.0, 0.0, //
+        0.0, 0.0, 0.0, 1.0,
+    ]
+}
+
+/// a * b (column-major).
+fn mat4_mul(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
+    let mut out = [0.0_f32; 16];
+    for col in 0..4 {
+        for row in 0..4 {
+            let mut sum = 0.0;
+            for k in 0..4 {
+                sum += a[k * 4 + row] * b[col * 4 + k];
+            }
+            out[col * 4 + row] = sum;
+        }
+    }
+    out
+}
+
+fn apply_mat4(m: &[f32; 16], p: [f32; 4]) -> [f32; 4] {
+    let mut out = [0.0_f32; 4];
+    for row in 0..4 {
+        out[row] = m[row] * p[0] + m[4 + row] * p[1] + m[8 + row] * p[2] + m[12 + row] * p[3];
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Caméra : reproduit la projection iso + le cadrage de show_3d
+// ---------------------------------------------------------------------------
+
+pub struct Camera {
+    pub mvp: [f32; 16],
+    /// Matrice normale (partie 3x3 de vue * rotation plateau), column-major.
+    pub nmat: [f32; 9],
+}
+
+pub fn compute_camera(
+    rect_w: f32,
+    rect_h: f32,
+    board_angle_deg: f32,
+    zoom: f32,
+    zmax: f32,
+) -> Camera {
+    let ang = board_angle_deg.to_radians();
+    let (s, c) = ang.sin_cos();
+    let ccx = GRID_W as f32 / 2.0;
+    let ccy = GRID_H as f32 / 2.0;
+    let rot = |px: f32, py: f32| -> (f32, f32) {
+        let dx = px - ccx;
+        let dy = py - ccy;
+        (ccx + dx * c - dy * s, ccy + dx * s + dy * c)
+    };
+
+    // emprise projetée unitaire (cell = 1), identique à show_3d
+    let mut min_ux = f32::INFINITY;
+    let mut max_ux = f32::NEG_INFINITY;
+    let mut min_uy = f32::INFINITY;
+    let mut max_uy = f32::NEG_INFINITY;
+    for (px, py) in [
+        (0.0, 0.0),
+        (GRID_W as f32, 0.0),
+        (GRID_W as f32, GRID_H as f32),
+        (0.0, GRID_H as f32),
+    ] {
+        let (rx, ry) = rot(px, py);
+        let ux = (rx - ry) * 0.866 / 2.0;
+        let uy = (rx + ry) * ISO_B;
+        min_ux = min_ux.min(ux);
+        max_ux = max_ux.max(ux);
+        min_uy = min_uy.min(uy);
+        max_uy = max_uy.max(uy);
+    }
+    let bbox_w = (max_ux - min_ux).max(0.001);
+    let bbox_h = (max_uy - min_uy + zmax * ISO_D).max(0.001);
+    let margin = 40.0_f32;
+    let fit = ((rect_w - margin) / bbox_w).min((rect_h - margin) / bbox_h);
+    let cell = (fit * zoom).clamp(2.0_f32, 200.0_f32);
+    let unit_cx = (min_ux + max_ux) / 2.0;
+    let unit_cy = (min_uy + max_uy - zmax * ISO_D) / 2.0;
+    let kx = cell / (rect_w / 2.0).max(1.0);
+    let ky = cell / (rect_h / 2.0).max(1.0);
+
+    // Base orthonormée de la vue qui reproduit la projection iso :
+    // ux = A * dot(p, r), uy = -B * dot(p, u), profondeur = dot(p, cam).
+    let sq2 = std::f32::consts::SQRT_2;
+    let r = [1.0 / sq2, -1.0 / sq2, 0.0];
+    let u_raw = [-ISO_B, -ISO_B, ISO_D];
+    let nu = (u_raw[0] * u_raw[0] + u_raw[1] * u_raw[1] + u_raw[2] * u_raw[2]).sqrt();
+    let u = [u_raw[0] / nu, u_raw[1] / nu, u_raw[2] / nu];
+    let nc = (1.0 + 1.0 + VIEW_Z * VIEW_Z).sqrt();
+    let cam = [1.0 / nc, 1.0 / nc, VIEW_Z / nc];
+    let a = 0.866 / 2.0 * sq2; // ux = a * dot(p, r)
+    let b = nu; // uy = -b * dot(p, u)
+
+    // T : rotation du plateau autour de son centre
+    let t = mat4_mul(
+        &mat4_translate(ccx, ccy, 0.0),
+        &mat4_mul(&mat4_rot_z(ang), &mat4_translate(-ccx, -ccy, 0.0)),
+    );
+    // V : lignes r, u, cam (column-major : colonne j = (r[j], u[j], cam[j], 0))
+    let v = [
+        r[0], u[0], cam[0], 0.0, //
+        r[1], u[1], cam[1], 0.0, //
+        r[2], u[2], cam[2], 0.0, //
+        0.0, 0.0, 0.0, 1.0,
+    ];
+
+    // bornes de profondeur sur la boîte du plateau (coins transformés par T)
+    let ztop = zmax + STUD_HEIGHT_LAYERS;
+    let mut z_min = f32::INFINITY;
+    let mut z_max = f32::NEG_INFINITY;
+    for px in [0.0, GRID_W as f32] {
+        for py in [0.0, GRID_H as f32] {
+            for pz in [0.0, ztop] {
+                let p = apply_mat4(&t, [px, py, pz, 1.0]);
+                let zv = p[0] * cam[0] + p[1] * cam[1] + p[2] * cam[2];
+                z_min = z_min.min(zv);
+                z_max = z_max.max(zv);
+            }
+        }
+    }
+    let zspan = (z_max - z_min).max(0.001);
+
+    // P : (xv, yv, zv) -> clip. Plus proche = zv grand = ndc_z petit.
+    let p = [
+        a * kx, 0.0, 0.0, 0.0, // col 0
+        0.0, b * ky, 0.0, 0.0, // col 1
+        0.0, 0.0, -2.0 / zspan, 0.0, // col 2
+        -unit_cx * kx,
+        unit_cy * ky,
+        1.0 + 2.0 * z_min / zspan,
+        1.0, // col 3
+    ];
+
+    let vt = mat4_mul(&v, &t);
+    let mvp = mat4_mul(&p, &vt);
+    let nmat = [
+        vt[0], vt[1], vt[2], //
+        vt[4], vt[5], vt[6], //
+        vt[8], vt[9], vt[10],
+    ];
+    Camera { mvp, nmat }
+}
+
+// ---------------------------------------------------------------------------
+// Construction du maillage (CPU, mise en cache dans l'app)
+// ---------------------------------------------------------------------------
+
+fn rgb(hex: &str) -> [f32; 3] {
+    let c = hex_to_color32(hex);
+    [
+        c.r() as f32 / 255.0,
+        c.g() as f32 / 255.0,
+        c.b() as f32 / 255.0,
+    ]
+}
+
+struct MeshBuilder {
+    v: Vec<f32>,
+}
+
+impl MeshBuilder {
+    fn new() -> Self {
+        Self { v: Vec::new() }
+    }
+
+    fn vert(&mut self, p: [f32; 3], n: [f32; 3], c: [f32; 3]) {
+        self.v.extend_from_slice(&p);
+        self.v.extend_from_slice(&n);
+        self.v.extend_from_slice(&c);
+    }
+
+    /// Triangle avec enroulement automatique : CCW vu depuis le côté de la
+    /// normale (le backface culling GL élimine ensuite les faces cachées).
+    fn tri(&mut self, a: [f32; 3], b: [f32; 3], c: [f32; 3], n: [f32; 3], col: [f32; 3]) {
+        let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let ac = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+        let cross = [
+            ab[1] * ac[2] - ab[2] * ac[1],
+            ab[2] * ac[0] - ab[0] * ac[2],
+            ab[0] * ac[1] - ab[1] * ac[0],
+        ];
+        let d = cross[0] * n[0] + cross[1] * n[1] + cross[2] * n[2];
+        if d >= 0.0 {
+            self.vert(a, n, col);
+            self.vert(b, n, col);
+            self.vert(c, n, col);
+        } else {
+            self.vert(a, n, col);
+            self.vert(c, n, col);
+            self.vert(b, n, col);
+        }
+    }
+
+    fn quad(&mut self, a: [f32; 3], b: [f32; 3], c: [f32; 3], d: [f32; 3], n: [f32; 3], col: [f32; 3]) {
+        self.tri(a, b, c, n, col);
+        self.tri(a, c, d, n, col);
+    }
+
+    /// Polygone convexe en éventail depuis pts[0].
+    fn poly(&mut self, pts: &[[f32; 3]], n: [f32; 3], col: [f32; 3]) {
+        for i in 1..pts.len().saturating_sub(1) {
+            self.tri(pts[0], pts[i], pts[i + 1], n, col);
+        }
+    }
+}
+
+fn add_box(mb: &mut MeshBuilder, x: f32, y: f32, z0: f32, wf: f32, hf: f32, z1: f32, col: [f32; 3]) {
+    mb.quad([x, y, z1], [x + wf, y, z1], [x + wf, y + hf, z1], [x, y + hf, z1], [0.0, 0.0, 1.0], col);
+    mb.quad([x, y, z0], [x + wf, y, z0], [x + wf, y + hf, z0], [x, y + hf, z0], [0.0, 0.0, -1.0], col);
+    mb.quad([x + wf, y, z0], [x + wf, y + hf, z0], [x + wf, y + hf, z1], [x + wf, y, z1], [1.0, 0.0, 0.0], col);
+    mb.quad([x, y, z0], [x, y + hf, z0], [x, y + hf, z1], [x, y, z1], [-1.0, 0.0, 0.0], col);
+    mb.quad([x, y + hf, z0], [x + wf, y + hf, z0], [x + wf, y + hf, z1], [x, y + hf, z1], [0.0, 1.0, 0.0], col);
+    mb.quad([x, y, z0], [x + wf, y, z0], [x + wf, y, z1], [x, y, z1], [0.0, -1.0, 0.0], col);
+}
+
+fn add_stud(mb: &mut MeshBuilder, cx: f32, cy: f32, z_top: f32, col: [f32; 3]) {
+    let r = STUD_RADIUS_STUDS;
+    let zs = z_top + STUD_HEIGHT_LAYERS;
+    let n = STUD_SEGMENTS;
+    let tau = std::f32::consts::TAU;
+    for i in 0..n {
+        let t0 = i as f32 / n as f32 * tau;
+        let t1 = (i + 1) as f32 / n as f32 * tau;
+        let tm = (t0 + t1) / 2.0;
+        let nrm = [tm.cos(), tm.sin(), 0.0];
+        mb.quad(
+            [cx + r * t0.cos(), cy + r * t0.sin(), z_top],
+            [cx + r * t1.cos(), cy + r * t1.sin(), z_top],
+            [cx + r * t1.cos(), cy + r * t1.sin(), zs],
+            [cx + r * t0.cos(), cy + r * t0.sin(), zs],
+            nrm,
+            col,
+        );
+    }
+    // dessus du tenon (éventail)
+    let center = [cx, cy, zs];
+    for i in 0..n {
+        let t0 = i as f32 / n as f32 * tau;
+        let t1 = (i + 1) as f32 / n as f32 * tau;
+        mb.tri(
+            center,
+            [cx + r * t0.cos(), cy + r * t0.sin(), zs],
+            [cx + r * t1.cos(), cy + r * t1.sin(), zs],
+            [0.0, 0.0, 1.0],
+            col,
+        );
+    }
+}
+
+/// Cylindre elliptique (pièces rondes) : côté + dessus.
+fn add_cylinder(mb: &mut MeshBuilder, cx: f32, cy: f32, ra: f32, rb: f32, z0: f32, z1: f32, col: [f32; 3]) {
+    const N: usize = 32;
+    let tau = std::f32::consts::TAU;
+    for i in 0..N {
+        let t0 = i as f32 / N as f32 * tau;
+        let t1 = (i + 1) as f32 / N as f32 * tau;
+        let tm = (t0 + t1) / 2.0;
+        // normale de l'ellipse au milieu du segment (comme le painter)
+        let mut nx = rb * tm.cos();
+        let mut ny = ra * tm.sin();
+        let norm = (nx * nx + ny * ny).sqrt().max(0.0001);
+        nx /= norm;
+        ny /= norm;
+        mb.quad(
+            [cx + ra * t0.cos(), cy + rb * t0.sin(), z0],
+            [cx + ra * t1.cos(), cy + rb * t1.sin(), z0],
+            [cx + ra * t1.cos(), cy + rb * t1.sin(), z1],
+            [cx + ra * t0.cos(), cy + rb * t0.sin(), z1],
+            [nx, ny, 0.0],
+            col,
+        );
+    }
+    let center = [cx, cy, z1];
+    for i in 0..N {
+        let t0 = i as f32 / N as f32 * tau;
+        let t1 = (i + 1) as f32 / N as f32 * tau;
+        mb.tri(
+            center,
+            [cx + ra * t0.cos(), cy + rb * t0.sin(), z1],
+            [cx + ra * t1.cos(), cy + rb * t1.sin(), z1],
+            [0.0, 0.0, 1.0],
+            col,
+        );
+    }
+}
+
+/// Pente : dos vertical, dessus plat (1 stud) avec tenons, rampe descendante,
+/// lèvre avant, côtés en pentagone — même géométrie que slope_faces_3d.
+fn add_slope(mb: &mut MeshBuilder, p: &Placement, wl: i32, hl: i32, z0: f32, z1: f32, col: [f32; 3]) {
+    let t = 1.0_f32.min(hl as f32);
+    let bh = z1 - z0;
+    let run = (hl as f32 - t).max(0.0);
+    let drop = (bh * (1.0 - SLOPE_LIP)).min(run * SLOPE_MAX_DROP);
+    let z_lip = z1 - drop;
+    let wlf = wl as f32;
+    let hlf = hl as f32;
+    let prot = p.rot;
+    let map_pt = |lx: f32, ly: f32, z: f32| -> [f32; 3] {
+        let (bx, by) = slope_map(p.x, p.y, prot, wl, lx, ly);
+        [bx, by, z]
+    };
+    // les normales locales subissent la même rotation que les positions
+    let map_n = |nx: f32, ny: f32, nz: f32| -> [f32; 3] {
+        if prot == 90 {
+            [ny, -nx, nz]
+        } else {
+            [nx, ny, nz]
+        }
+    };
+    // dos vertical (normale locale -y)
+    mb.quad(
+        map_pt(0.0, 0.0, z0),
+        map_pt(wlf, 0.0, z0),
+        map_pt(wlf, 0.0, z1),
+        map_pt(0.0, 0.0, z1),
+        map_n(0.0, -1.0, 0.0),
+        col,
+    );
+    // dessus plat (normale +z)
+    mb.quad(
+        map_pt(0.0, 0.0, z1),
+        map_pt(wlf, 0.0, z1),
+        map_pt(wlf, t, z1),
+        map_pt(0.0, t, z1),
+        map_n(0.0, 0.0, 1.0),
+        col,
+    );
+    // rampe (normale locale (0, drop, run), vers le haut et l'avant)
+    let rl = (drop * drop + run * run).sqrt().max(0.0001);
+    mb.quad(
+        map_pt(0.0, t, z1),
+        map_pt(wlf, t, z1),
+        map_pt(wlf, hlf, z_lip),
+        map_pt(0.0, hlf, z_lip),
+        map_n(0.0, drop / rl, run / rl),
+        col,
+    );
+    // face avant verticale = lèvre (normale locale +y)
+    mb.quad(
+        map_pt(0.0, hlf, z_lip),
+        map_pt(wlf, hlf, z_lip),
+        map_pt(wlf, hlf, z0),
+        map_pt(0.0, hlf, z0),
+        map_n(0.0, 1.0, 0.0),
+        col,
+    );
+    // côtés : pentagones de profil
+    let left = [
+        map_pt(0.0, 0.0, z0),
+        map_pt(0.0, 0.0, z1),
+        map_pt(0.0, t, z1),
+        map_pt(0.0, hlf, z_lip),
+        map_pt(0.0, hlf, z0),
+    ];
+    mb.poly(&left, map_n(-1.0, 0.0, 0.0), col);
+    let right = [
+        map_pt(wlf, 0.0, z0),
+        map_pt(wlf, 0.0, z1),
+        map_pt(wlf, t, z1),
+        map_pt(wlf, hlf, z_lip),
+        map_pt(wlf, hlf, z0),
+    ];
+    mb.poly(&right, map_n(1.0, 0.0, 0.0), col);
+    // tenons sur le dessus plat
+    for sx in 0..wl {
+        let (bx, by) = slope_map(p.x, p.y, prot, wl, sx as f32 + 0.5, 0.5);
+        add_stud(mb, bx, by, z1, col);
+    }
+}
+
+/// Tenon creux (Technic) : paroi externe + paroi interne du trou + anneau
+/// supérieur + fond sombre, dans les coordonnées plateau (cylindre vertical,
+/// symétrique de révolution : généré directement dans le repère plateau).
+fn add_hollow_stud(
+    mb: &mut MeshBuilder,
+    cx: f32,
+    cy: f32,
+    z_base: f32,
+    z_top: f32,
+    r_out: f32,
+    r_in: f32,
+    col: [f32; 3],
+    dark: [f32; 3],
+) {
+    const N: usize = 20;
+    let tau = std::f32::consts::TAU;
+    for i in 0..N {
+        let t0 = i as f32 / N as f32 * tau;
+        let t1 = (i + 1) as f32 / N as f32 * tau;
+        let tm = (t0 + t1) / 2.0;
+        // paroi externe (normale sortante)
+        mb.quad(
+            [cx + r_out * t0.cos(), cy + r_out * t0.sin(), z_base],
+            [cx + r_out * t1.cos(), cy + r_out * t1.sin(), z_base],
+            [cx + r_out * t1.cos(), cy + r_out * t1.sin(), z_top],
+            [cx + r_out * t0.cos(), cy + r_out * t0.sin(), z_top],
+            [tm.cos(), tm.sin(), 0.0],
+            col,
+        );
+        // paroi interne du trou (normale entrante, visible par l'ouverture) ;
+        // assombrie pour simuler l ombre portée à l intérieur du trou
+        let col_in = [col[0] * 0.55, col[1] * 0.55, col[2] * 0.55];
+        mb.quad(
+            [cx + r_in * t0.cos(), cy + r_in * t0.sin(), z_base],
+            [cx + r_in * t1.cos(), cy + r_in * t1.sin(), z_base],
+            [cx + r_in * t1.cos(), cy + r_in * t1.sin(), z_top],
+            [cx + r_in * t0.cos(), cy + r_in * t0.sin(), z_top],
+            [-tm.cos(), -tm.sin(), 0.0],
+            col_in,
+        );
+        // anneau supérieur (entre rayon externe et interne)
+        mb.quad(
+            [cx + r_out * t0.cos(), cy + r_out * t0.sin(), z_top],
+            [cx + r_out * t1.cos(), cy + r_out * t1.sin(), z_top],
+            [cx + r_in * t1.cos(), cy + r_in * t1.sin(), z_top],
+            [cx + r_in * t0.cos(), cy + r_in * t0.sin(), z_top],
+            [0.0, 0.0, 1.0],
+            col,
+        );
+    }
+    // fond sombre du trou (disque à la base, très légèrement surélevé pour
+    // éviter le z-fighting avec le dessus de la brique)
+    let zb = z_base + 0.002;
+    let center = [cx, cy, zb];
+    for i in 0..N {
+        let t0 = i as f32 / N as f32 * tau;
+        let t1 = (i + 1) as f32 / N as f32 * tau;
+        mb.tri(
+            center,
+            [cx + r_in * t0.cos(), cy + r_in * t0.sin(), zb],
+            [cx + r_in * t1.cos(), cy + r_in * t1.sin(), zb],
+            [0.0, 0.0, 1.0],
+            dark,
+        );
+    }
+}
+
+/// Barre Technic redessinée comme la brique réelle : vrais trous traversants
+/// sur les grandes faces ±x locales (face triangulée autour de chaque
+/// ouverture + tube interne visible à travers) et tenons creux sur le dessus.
+/// Géométrie locale identique à draw_technic_3d (mapping slope_map).
+fn add_technic(mb: &mut MeshBuilder, p: &Placement, wl: i32, hl: i32, z0: f32, z1: f32, col: [f32; 3]) {
+    let wlf = wl as f32;
+    let hlf = hl as f32;
+    let prot = p.rot;
+    let map_pt = |lx: f32, ly: f32, z: f32| -> [f32; 3] {
+        let (bx, by) = slope_map(p.x, p.y, prot, wl, lx, ly);
+        [bx, by, z]
+    };
+    let map_n = |nx: f32, ny: f32, nz: f32| -> [f32; 3] {
+        if prot == 90 {
+            [ny, -nx, nz]
+        } else {
+            [nx, ny, nz]
+        }
+    };
+    let zc = (z0 + z1) / 2.0;
+    let r = 0.3 * wlf.min(hlf); // trou Technic : ⌀ 4,8 mm = 0,6 stud
+    let holes = piece_def(&p.piece_type)
+        .map(|d| hole_positions(&d))
+        .unwrap_or_default();
+    let tau = std::f32::consts::TAU;
+    const NR: usize = 24; // segments des cercles de trou
+
+    // ----- faces pleines : dessus, dessous, extrémités ±y -----
+    mb.quad(
+        map_pt(0.0, 0.0, z1),
+        map_pt(wlf, 0.0, z1),
+        map_pt(wlf, hlf, z1),
+        map_pt(0.0, hlf, z1),
+        map_n(0.0, 0.0, 1.0),
+        col,
+    );
+    mb.quad(
+        map_pt(0.0, 0.0, z0),
+        map_pt(wlf, 0.0, z0),
+        map_pt(wlf, hlf, z0),
+        map_pt(0.0, hlf, z0),
+        map_n(0.0, 0.0, -1.0),
+        col,
+    );
+    mb.quad(
+        map_pt(0.0, 0.0, z0),
+        map_pt(wlf, 0.0, z0),
+        map_pt(wlf, 0.0, z1),
+        map_pt(0.0, 0.0, z1),
+        map_n(0.0, -1.0, 0.0),
+        col,
+    );
+    mb.quad(
+        map_pt(0.0, hlf, z0),
+        map_pt(wlf, hlf, z0),
+        map_pt(wlf, hlf, z1),
+        map_pt(0.0, hlf, z1),
+        map_n(0.0, 1.0, 0.0),
+        col,
+    );
+
+    // ----- grandes faces lx=0 et lx=wlf, trouées -----
+    for (nx, lx) in [(-1.0_f32, 0.0_f32), (1.0_f32, wlf)] {
+        let n = map_n(nx, 0.0, 0.0);
+        // bandes pleines entre les tranches de trou (pleine hauteur)
+        let mut edges: Vec<f32> = vec![0.0];
+        for &hy in &holes {
+            edges.push(hy - r);
+            edges.push(hy + r);
+        }
+        edges.push(hlf);
+        for i in 0..holes.len() + 1 {
+            let lo = edges[2 * i];
+            let hi = edges[2 * i + 1];
+            if hi - lo > 0.001 {
+                mb.quad(
+                    map_pt(lx, lo, z0),
+                    map_pt(lx, hi, z0),
+                    map_pt(lx, hi, z1),
+                    map_pt(lx, lo, z1),
+                    n,
+                    col,
+                );
+            }
+        }
+        // autour de chaque trou : anneau du cercle projeté radialement sur le
+        // bord de sa tranche [hy-r, hy+r] × [z0, z1]
+        for &hy in &holes {
+            let (ly0, ly1) = (hy - r, hy + r);
+            let mut ring: Vec<[f32; 2]> = Vec::with_capacity(NR);
+            let mut bnd: Vec<[f32; 2]> = Vec::with_capacity(NR);
+            for i in 0..NR {
+                let t = i as f32 / NR as f32 * tau;
+                let (dy, dz) = (t.cos(), t.sin());
+                ring.push([hy + r * dy, zc + r * dz]);
+                let mut tbest = f32::INFINITY;
+                if dy > 1e-6 {
+                    tbest = tbest.min((ly1 - hy) / dy);
+                }
+                if dy < -1e-6 {
+                    tbest = tbest.min((ly0 - hy) / dy);
+                }
+                if dz > 1e-6 {
+                    tbest = tbest.min((z1 - zc) / dz);
+                }
+                if dz < -1e-6 {
+                    tbest = tbest.min((z0 - zc) / dz);
+                }
+                bnd.push([hy + tbest * dy, zc + tbest * dz]);
+            }
+            for i in 0..NR {
+                let j = (i + 1) % NR;
+                mb.quad(
+                    map_pt(lx, ring[i][0], ring[i][1]),
+                    map_pt(lx, ring[j][0], ring[j][1]),
+                    map_pt(lx, bnd[j][0], bnd[j][1]),
+                    map_pt(lx, bnd[i][0], bnd[i][1]),
+                    n,
+                    col,
+                );
+            }
+        }
+    }
+
+    // ----- tubes internes des trous (axe local x, paroi entrante) -----
+    // paroi assombrie : simule l'ombre portée à l'intérieur du trou
+    let col_tube = [col[0] * 0.45, col[1] * 0.45, col[2] * 0.45];
+    for &hy in &holes {
+        for i in 0..NR {
+            let t0 = i as f32 / NR as f32 * tau;
+            let t1 = (i + 1) as f32 / NR as f32 * tau;
+            let tm = (t0 + t1) / 2.0;
+            let n_in = map_n(0.0, -tm.cos(), -tm.sin());
+            mb.quad(
+                map_pt(0.0, hy + r * t0.cos(), zc + r * t0.sin()),
+                map_pt(0.0, hy + r * t1.cos(), zc + r * t1.sin()),
+                map_pt(wlf, hy + r * t1.cos(), zc + r * t1.sin()),
+                map_pt(wlf, hy + r * t0.cos(), zc + r * t0.sin()),
+                n_in,
+                col_tube,
+            );
+        }
+    }
+
+    // ----- tenons creux sur le dessus -----
+    let rs = STUD_RADIUS_STUDS;
+    let ri = rs * 0.5;
+    let zs = z1 + STUD_HEIGHT_LAYERS;
+    let dark = [col[0] * 0.22, col[1] * 0.22, col[2] * 0.22];
+    for sx in 0..wl {
+        for sy in 0..hl {
+            let (cx, cy) = slope_map(p.x, p.y, prot, wl, sx as f32 + 0.5, sy as f32 + 0.5);
+            add_hollow_stud(mb, cx, cy, z1, zs, rs, ri, col, dark);
+        }
+    }
+}
+
+/// Maillage complet de la scène (plateau + modèle), en coordonnées plateau :
+/// x/y en studs, z en hauteurs de brique (comme la vue painter).
+pub fn build_mesh(model: &[Placement]) -> Vec<f32> {
+    let mut mb = MeshBuilder::new();
+    // plateau au sol
+    let g = rgb(BL_LBG);
+    mb.quad(
+        [0.0, 0.0, 0.0],
+        [GRID_W as f32, 0.0, 0.0],
+        [GRID_W as f32, GRID_H as f32, 0.0],
+        [0.0, GRID_H as f32, 0.0],
+        [0.0, 0.0, 1.0],
+        g,
+    );
+    for p in model {
+        let (w, h, kind) = piece_dims(&p.piece_type, p.rot);
+        let smooth = piece_smooth(&p.piece_type);
+        let bh = piece_height(kind);
+        let z0 = p.layer as f32;
+        let z1 = z0 + bh;
+        let col = rgb(color_hex(&p.color));
+        let (x, y) = (p.x as f32, p.y as f32);
+        let (wf, hf) = (w as f32, h as f32);
+        match kind {
+            Kind::Round | Kind::RoundPlate => {
+                let cx = x + wf / 2.0;
+                let cy = y + hf / 2.0;
+                let ra = wf / 2.0;
+                let rb = hf / 2.0;
+                add_cylinder(&mut mb, cx, cy, ra, rb, z0, z1, col);
+                if !smooth {
+                    // tenons sur le dessus (même règle que le painter)
+                    let mut any = false;
+                    for sx in 0..w {
+                        for sy in 0..h {
+                            let lx = sx as f32 + 0.5;
+                            let ly = sy as f32 + 0.5;
+                            let ex = (lx - wf / 2.0) / ra;
+                            let ey = (ly - hf / 2.0) / rb;
+                            if ex * ex + ey * ey <= 0.36 {
+                                add_stud(&mut mb, x + lx, y + ly, z1, col);
+                                any = true;
+                            }
+                        }
+                    }
+                    if !any {
+                        add_stud(&mut mb, cx, cy, z1, col);
+                    }
+                }
+            }
+            Kind::Slope => {
+                if let Some(d) = piece_def(&p.piece_type) {
+                    add_slope(&mut mb, p, d.w, d.h, z0, z1, col);
+                }
+            }
+            Kind::Technic => {
+                if let Some(d) = piece_def(&p.piece_type) {
+                    add_technic(&mut mb, p, d.w, d.h, z0, z1, col);
+                }
+            }
+            _ => {
+                // Briques, plaques, phares : boîte + tenons pleins
+                add_box(&mut mb, x, y, z0, wf, hf, z1, col);
+                if !smooth {
+    for sx in 0..w {
+                        for sy in 0..h {
+                            add_stud(&mut mb, x + sx as f32 + 0.5, y + sy as f32 + 0.5, z1, col);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    mb.v
+}
+
+// ---------------------------------------------------------------------------
+// Renderer OpenGL (créé paresseusement au premier callback, contexte GL requis)
+// ---------------------------------------------------------------------------
+
+pub struct Scene {
+    pub vertices: Arc<Vec<f32>>,
+    pub mvp: [f32; 16],
+    pub nmat: [f32; 9],
+}
+
+#[derive(Default)]
+pub struct Shared {
+    renderer: Option<Renderer>,
+    failed: bool,
+    pub scene: Option<Scene>,
+}
+
+struct Renderer {
+    prog: glow::NativeProgram,
+    vao: glow::NativeVertexArray,
+    vbo: glow::NativeBuffer,
+    u_mvp: glow::NativeUniformLocation,
+    u_nmat: glow::NativeUniformLocation,
+    u_light: glow::NativeUniformLocation,
+}
+
+fn parse_gl_version(s: &str) -> (u32, u32) {
+    let s = s.strip_prefix("OpenGL ES ").unwrap_or(s);
+    let mut it = s.split(|ch: char| ch == '.' || ch == ' ');
+    let major = it.next().and_then(|t| t.parse().ok()).unwrap_or(2);
+    let minor = it.next().and_then(|t| t.parse().ok()).unwrap_or(0);
+    (major, minor)
+}
+
+fn shader_sources(modern: bool) -> (&'static str, &'static str) {
+    if modern {
+        (
+            r#"#version 150
+in vec3 a_pos;
+in vec3 a_nrm;
+in vec3 a_col;
+uniform mat4 u_mvp;
+uniform mat3 u_nmat;
+out vec3 v_nrm;
+out vec3 v_col;
+void main() {
+    gl_Position = u_mvp * vec4(a_pos, 1.0);
+    v_nrm = u_nmat * a_nrm;
+    v_col = a_col;
+}
+"#,
+            r#"#version 150
+in vec3 v_nrm;
+in vec3 v_col;
+uniform vec3 u_light;
+out vec4 f_col;
+void main() {
+    vec3 n = normalize(v_nrm);
+    float diff = max(dot(n, normalize(u_light)), 0.0);
+    vec3 c = v_col * (0.45 + 0.55 * diff);
+    f_col = vec4(c, 1.0);
+}
+"#,
+        )
+    } else {
+        (
+            r#"#version 120
+attribute vec3 a_pos;
+attribute vec3 a_nrm;
+attribute vec3 a_col;
+uniform mat4 u_mvp;
+uniform mat3 u_nmat;
+varying vec3 v_nrm;
+varying vec3 v_col;
+void main() {
+    gl_Position = u_mvp * vec4(a_pos, 1.0);
+    v_nrm = u_nmat * a_nrm;
+    v_col = a_col;
+}
+"#,
+            r#"#version 120
+varying vec3 v_nrm;
+varying vec3 v_col;
+uniform vec3 u_light;
+void main() {
+    vec3 n = normalize(v_nrm);
+    float diff = max(dot(n, normalize(u_light)), 0.0);
+    vec3 c = v_col * (0.45 + 0.55 * diff);
+    gl_FragColor = vec4(c, 1.0);
+}
+"#,
+        )
+    }
+}
+
+impl Renderer {
+    fn new(gl: &glow::Context) -> Result<Self, String> {
+        // Toutes les appels glow sont unsafe ; regroupés dans un seul bloc.
+        unsafe {
+            let version = gl.get_parameter_string(glow::VERSION);
+            let (major, minor) = parse_gl_version(&version);
+            let modern = (major, minor) >= (3, 2);
+            let (vs_src, fs_src) = shader_sources(modern);
+
+            let compile = |gl: &glow::Context, kind: u32, src: &str| -> Result<glow::NativeShader, String> {
+                let sh = gl.create_shader(kind)?;
+                gl.shader_source(sh, src);
+                gl.compile_shader(sh);
+                if !gl.get_shader_compile_status(sh) {
+                    let log = gl.get_shader_info_log(sh);
+                    gl.delete_shader(sh);
+                    return Err(format!("compilation shader (GL {major}.{minor}) : {log}"));
+                }
+                Ok(sh)
+            };
+            let vs = compile(gl, glow::VERTEX_SHADER, vs_src)?;
+            let fs = compile(gl, glow::FRAGMENT_SHADER, fs_src)?;
+
+            let prog = gl.create_program()?;
+            gl.attach_shader(prog, vs);
+            gl.attach_shader(prog, fs);
+            gl.link_program(prog);
+            if !gl.get_program_link_status(prog) {
+                return Err(format!("link programme : {}", gl.get_program_info_log(prog)));
+            }
+            gl.detach_shader(prog, vs);
+            gl.detach_shader(prog, fs);
+            gl.delete_shader(vs);
+            gl.delete_shader(fs);
+
+            let u_mvp = gl.get_uniform_location(prog, "u_mvp").ok_or("uniform u_mvp introuvable")?;
+            let u_nmat = gl.get_uniform_location(prog, "u_nmat").ok_or("uniform u_nmat introuvable")?;
+            let u_light = gl.get_uniform_location(prog, "u_light").ok_or("uniform u_light introuvable")?;
+            let a_pos = gl.get_attrib_location(prog, "a_pos").ok_or("attrib a_pos introuvable")?;
+            let a_nrm = gl.get_attrib_location(prog, "a_nrm").ok_or("attrib a_nrm introuvable")?;
+            let a_col = gl.get_attrib_location(prog, "a_col").ok_or("attrib a_col introuvable")?;
+
+            let vao = gl.create_vertex_array()?;
+            let vbo = gl.create_buffer()?;
+            gl.bind_vertex_array(Some(vao));
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
+            let stride = (FLOATS_PER_VERTEX * 4) as i32;
+            gl.enable_vertex_attrib_array(a_pos);
+            gl.vertex_attrib_pointer_f32(a_pos, 3, glow::FLOAT, false, stride, 0);
+            gl.enable_vertex_attrib_array(a_nrm);
+            gl.vertex_attrib_pointer_f32(a_nrm, 3, glow::FLOAT, false, stride, 12);
+            gl.enable_vertex_attrib_array(a_col);
+            gl.vertex_attrib_pointer_f32(a_col, 3, glow::FLOAT, false, stride, 24);
+            gl.bind_vertex_array(None);
+
+            Ok(Self {
+                prog,
+                vao,
+                vbo,
+                u_mvp,
+                u_nmat,
+                u_light,
+            })
+        }
+    }
+}
+
+/// Callback de peinture egui_glow prêt à être mis dans un `egui::PaintCallback`.
+pub fn make_callback(shared: Arc<Mutex<Shared>>) -> Arc<dyn std::any::Any + Send + Sync> {
+    Arc::new(egui_glow::CallbackFn::new(
+        move |info: egui::PaintCallbackInfo, painter: &egui_glow::Painter| {
+            paint(&info, painter, &shared);
+        },
+    ))
+}
+
+fn paint(_info: &egui::PaintCallbackInfo, painter: &egui_glow::Painter, shared: &Arc<Mutex<Shared>>) {
+    let gl = painter.gl();
+    let mut sh = match shared.lock() {
+        Ok(g) => g,
+        Err(_) => return,
+    };
+    unsafe {
+        if sh.renderer.is_none() && !sh.failed {
+            match Renderer::new(gl) {
+                Ok(r) => sh.renderer = Some(r),
+                Err(e) => {
+                    eprintln!("[gl3d] initialisation OpenGL échouée : {e}");
+                    sh.failed = true;
+                    return;
+                }
+            }
+        }
+        let Some(r) = sh.renderer.as_ref() else {
+            return;
+        };
+        let Some(scene) = sh.scene.as_ref() else {
+            return;
+        };
+        let verts = &scene.vertices;
+        if verts.is_empty() {
+            return;
+        }
+
+        // upload du maillage (orphaning : simple et suffisant pour le prototype)
+        gl.bind_vertex_array(Some(r.vao));
+        gl.bind_buffer(glow::ARRAY_BUFFER, Some(r.vbo));
+        let bytes =
+            std::slice::from_raw_parts(verts.as_ptr() as *const u8, verts.len() * size_of::<f32>());
+        gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes, glow::STREAM_DRAW);
+
+        // état GL pour la scène 3D (egui_glow restaurera le sien après)
+        gl.enable(glow::DEPTH_TEST);
+        gl.depth_func(glow::LEQUAL);
+        gl.depth_mask(true);
+        gl.clear(glow::DEPTH_BUFFER_BIT); // limité au rectangle de clip (scissor)
+        gl.disable(glow::BLEND);
+        gl.enable(glow::CULL_FACE);
+        gl.cull_face(glow::BACK);
+        // La projection reproduit la vue iso historique, dont la matrice de
+        // vue est un miroir (det < 0) : les triangles enroulés CCW dans le
+        // monde (vu depuis l'extérieur) apparaissent CW dans la fenêtre.
+        gl.front_face(glow::CW);
+
+        gl.use_program(Some(r.prog));
+        gl.uniform_matrix_4_f32_slice(Some(&r.u_mvp), false, &scene.mvp);
+        gl.uniform_matrix_3_f32_slice(Some(&r.u_nmat), false, &scene.nmat);
+        gl.uniform_3_f32(Some(&r.u_light), LIGHT_VIEW[0], LIGHT_VIEW[1], LIGHT_VIEW[2]);
+        gl.draw_arrays(
+            glow::TRIANGLES,
+            0,
+            (verts.len() / FLOATS_PER_VERTEX) as i32,
+        );
+
+        // restauration sommaire (prepare_painting d'egui_glow suit de toute façon)
+        gl.bind_vertex_array(None);
+        gl.use_program(None);
+        gl.disable(glow::CULL_FACE);
+        gl.disable(glow::DEPTH_TEST);
+        gl.enable(glow::BLEND);
+    }
+}

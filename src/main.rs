@@ -101,6 +101,7 @@ fn category_label(kind: Kind) -> &'static str {
         Kind::Headlight => "Spéciales",
         Kind::Technic => "Technic Bar",
         Kind::Gear => "⚙ Engrenages",
+        Kind::Axle => "🔧 Axes & Connecteurs",
     }
 }
 
@@ -700,6 +701,7 @@ fn draw_piece_preview(
     color: Color32,
     rot: i32,
     smooth: bool,
+    name: &str,
 ) {
     let (dw, dh) = if rot == 90 && w != h { (h, w) } else { (w, h) };
     let max_w = (rect.width() - 16.0).max(10.0);
@@ -726,6 +728,25 @@ fn draw_piece_preview(
             0.0,
             color,
             true,
+            smooth,
+        );
+        return;
+    }
+    if kind == Kind::Axle {
+        // tige Technic vue de dessus : baguette + sections cruciformes
+        let (diam, stop) = axle_spec(name);
+        draw_axle_2d(
+            ui.painter(),
+            pr.min.x,
+            pr.min.y,
+            dw,
+            dh,
+            scale,
+            diam,
+            stop,
+            color,
+            rect.center(),
+            0.0,
         );
         return;
     }
@@ -770,6 +791,20 @@ fn draw_piece_preview(
             })
             .collect();
         ui.painter().add(egui::Shape::convex_polygon(ellipse, color, stroke));
+        if is_tire(name) {
+            // pneu : trou central sombre (anneau)
+            let inner: Vec<Pos2> = (0..32)
+                .map(|i| {
+                    let t = i as f32 / 32.0 * std::f32::consts::TAU;
+                    egui::pos2(ccx + ra * 0.55 * t.cos(), ccy + rb * 0.55 * t.sin())
+                })
+                .collect();
+            ui.painter().add(egui::Shape::convex_polygon(
+                inner,
+                Color32::from_rgb(30, 30, 30),
+                Stroke::NONE,
+            ));
+        }
         if !smooth {
             for sx in 0..dw {
                 for sy in 0..dh {
@@ -1497,6 +1532,25 @@ impl LegoApp {
                     })
                     .collect();
                 painter.add(egui::Shape::convex_polygon(ellipse, color, piece_stroke));
+                if is_tire(&p.piece_type) {
+                    // pneu : trou central sombre (anneau)
+                    let hole_col = if is_active {
+                        Color32::from_rgb(30, 30, 30)
+                    } else {
+                        Color32::from_rgb(30, 30, 30).linear_multiply(0.25)
+                    };
+                    let inner: Vec<Pos2> = (0..32)
+                        .map(|i| {
+                            let t = i as f32 / 32.0 * std::f32::consts::TAU;
+                            rotate_pt(
+                                egui::pos2(ccx + ra * 0.55 * t.cos(), ccy + rb * 0.55 * t.sin()),
+                                center,
+                                ang,
+                            )
+                        })
+                        .collect();
+                    painter.add(egui::Shape::convex_polygon(inner, hole_col, Stroke::NONE));
+                }
                 if is_active && !smooth {
                     let mut any_stud = false;
                     for sx in 0..w {
@@ -1616,7 +1670,12 @@ impl LegoApp {
                     ang,
                     color,
                     is_active,
+                    smooth,
                 );
+            } else if kind == Kind::Axle {
+                // tige Technic vue de dessus
+                let (diam, stop) = axle_spec(&p.piece_type);
+                draw_axle_2d(&painter, x0, y0, w, h, cell, diam, stop, color, center, ang);
             } else {
                 painter.add(egui::Shape::convex_polygon(
                     piece_corners(x0, y0, w, h, cell, center, ang),
@@ -1923,6 +1982,7 @@ impl LegoApp {
                     hex_to_color32(color_hex(&color)),
                     self.rot,
                     piece_smooth(&piece_name),
+                    &piece_name,
                 );
             });
             ui.add_space(24.0);
@@ -2289,6 +2349,7 @@ fn draw_gear_2d(
     ang: f32,
     color: Color32,
     is_active: bool,
+    smooth: bool,
 ) {
     let g = gear_geom(n);
     let rot = |lx: f32, ly: f32| -> Pos2 {
@@ -2300,13 +2361,22 @@ fn draw_gear_2d(
     } else {
         Color32::from_rgb(30, 30, 30).linear_multiply(0.25)
     };
-    // contour denté (éventail explicite depuis le centre)
-    let outline = gear_outline(&g);
+    // contour denté (ou circulaire pour une roue lisse)
+    let outline = if smooth {
+        wheel_outline(&g)
+    } else {
+        gear_outline(&g)
+    };
     let rim: Vec<Pos2> = outline.iter().map(|(lx, ly)| rot(*lx, *ly)).collect();
     fill_star(painter, rot(0.0, 0.0), &rim, color);
     stroke_segments(painter, &rim, edge);
-    // trous d'allègement
-    for (dx, dy, r) in gear_lightening_holes(n) {
+    // trous d'allègement (6 en couronne pour une roue)
+    let holes = if smooth {
+        wheel_holes(n)
+    } else {
+        gear_lightening_holes(n)
+    };
+    for (dx, dy, r) in holes {
         let c = rot(dx, dy);
         painter.circle_filled(c, r * cell, dark);
         painter.circle_stroke(c, r * cell, Stroke::new(1.0_f32, shade(color, -100)));
@@ -2325,6 +2395,75 @@ fn draw_gear_2d(
     fill_star(painter, rot(0.0, 0.0), &crim, dark);
 }
 
+/// Vue de dessus d'une tige Technic (Kind::Axle : axe, connecteur, bague) :
+/// fine baguette le long de la grande dimension de l'emprise, sections
+/// cruciformes marquées aux extrémités, disque de butée le cas échéant.
+/// (ox, oy) = coin haut-gauche de l'emprise en pixels (avant rotation
+/// plateau), cell = pixels par stud, (center, ang) = rotation du plateau.
+#[allow(clippy::too_many_arguments)]
+fn draw_axle_2d(
+    painter: &egui::Painter,
+    ox: f32,
+    oy: f32,
+    w: i32,
+    h: i32,
+    cell: f32,
+    diam: f32,
+    stop: bool,
+    color: Color32,
+    center: Pos2,
+    ang: f32,
+) {
+    let rot = |p: Pos2| rotate_pt(p, center, ang);
+    let dark = shade(color, -70);
+    let d = (diam * cell).max(2.0);
+    let horizontal = w >= h;
+    let cx = ox + w as f32 * cell / 2.0;
+    let cy = oy + h as f32 * cell / 2.0;
+    // corps de la tige (quad convexe -> mesh explicite)
+    let (mn, mx) = if horizontal {
+        (
+            egui::pos2(ox, cy - d / 2.0),
+            egui::pos2(ox + w as f32 * cell, cy + d / 2.0),
+        )
+    } else {
+        (
+            egui::pos2(cx - d / 2.0, oy),
+            egui::pos2(cx + d / 2.0, oy + h as f32 * cell),
+        )
+    };
+    let quad = [
+        rot(mn),
+        rot(egui::pos2(mx.x, mn.y)),
+        rot(mx),
+        rot(egui::pos2(mn.x, mx.y)),
+    ];
+    fill_quad(painter, quad, color);
+    stroke_segments(painter, &quad, Stroke::new(1.0_f32, dark));
+    // sections cruciformes aux deux extrémités
+    let la = diam / 2.0;
+    let cross = axle_cross(la * 0.38, la);
+    let ends: [(f32, f32); 2] = if horizontal {
+        [(ox + d / 2.0, cy), (ox + w as f32 * cell - d / 2.0, cy)]
+    } else {
+        [(cx, oy + d / 2.0), (cx, oy + h as f32 * cell - d / 2.0)]
+    };
+    for (ex, ey) in ends {
+        let rim: Vec<Pos2> = cross
+            .iter()
+            .map(|(lx, ly)| rot(egui::pos2(ex + lx * cell, ey + ly * cell)))
+            .collect();
+        fill_star(painter, rot(egui::pos2(ex, ey)), &rim, dark);
+    }
+    // butée d'arrêt : disque à la première extrémité
+    if stop {
+        let (ex, ey) = ends[0];
+        let c = rot(egui::pos2(ex, ey));
+        painter.circle_filled(c, 0.5 * cell, shade(color, -25));
+        painter.circle_stroke(c, 0.5 * cell, Stroke::new(1.0_f32, dark));
+    }
+}
+
 /// Rendu 3D (painter iso) d'un engrenage : flanc denté ombré, dessus denté,
 /// trous d'allègement sombres, moyeu surélevé et croix d'axe.
 fn draw_gear_3d(
@@ -2333,6 +2472,7 @@ fn draw_gear_3d(
     iso: &impl Fn(f32, f32, f32) -> Pos2,
     c: f32,
     s: f32,
+    smooth: bool,
 ) {
     let (w, _h, _kind) = piece_dims(&p.piece_type, p.rot);
     let n = w;
@@ -2343,7 +2483,11 @@ fn draw_gear_3d(
     let hub_top = z1 + STUD_HEIGHT_LAYERS;
     let cx = p.x as f32 + n as f32 / 2.0;
     let cy = p.y as f32 + n as f32 / 2.0;
-    let outline = gear_outline(&g);
+    let outline = if smooth {
+        wheel_outline(&g)
+    } else {
+        gear_outline(&g)
+    };
     let m = outline.len();
     let tau = std::f32::consts::TAU;
     let dark = Color32::from_rgb(30, 30, 30);
@@ -2388,7 +2532,12 @@ fn draw_gear_3d(
     stroke_segments(painter, &rim, Stroke::new(1.0_f32, shade(color, -70)));
 
     // 3) trous d'allègement (disques sombres sur le dessus)
-    for (dx, dy, r) in gear_lightening_holes(n) {
+    let holes = if smooth {
+        wheel_holes(n)
+    } else {
+        gear_lightening_holes(n)
+    };
+    for (dx, dy, r) in holes {
         let hrim: Vec<Pos2> = (0..16)
             .map(|i| {
                 let t = i as f32 / 16.0 * tau;
@@ -2441,6 +2590,143 @@ fn draw_gear_3d(
         .map(|(lx, ly)| iso(cx + lx, cy + ly, hub_top + 0.002))
         .collect();
     fill_star(painter, iso(cx, cy, hub_top + 0.002), &crim, dark);
+}
+
+/// Rendu 3D (painter iso) d'une tige Technic (Kind::Axle) : boîte allongée
+/// à section carrée le long de la grande dimension, croix d'axe sombre sur
+/// les faces d'extrémité visibles, disque de butée le cas échéant.
+fn draw_axle_3d(
+    painter: &egui::Painter,
+    p: &Placement,
+    iso: &impl Fn(f32, f32, f32) -> Pos2,
+    c: f32,
+    s: f32,
+) {
+    let (w, h, _) = piece_dims(&p.piece_type, p.rot);
+    let (diam, stop) = axle_spec(&p.piece_type);
+    let color = hex_to_color32(color_hex(&p.color));
+    let dark = Color32::from_rgb(30, 30, 30);
+    let z0 = p.layer as f32;
+    let z1 = z0 + AXLE_HEIGHT;
+    let x = p.x as f32;
+    let y = p.y as f32;
+    let horizontal = w >= h;
+    // tige centrée sur le petit côté de l'emprise
+    let (x0, x1, y0, y1) = if horizontal {
+        (
+            x,
+            x + w as f32,
+            y + h as f32 / 2.0 - diam / 2.0,
+            y + h as f32 / 2.0 + diam / 2.0,
+        )
+    } else {
+        (
+            x + w as f32 / 2.0 - diam / 2.0,
+            x + w as f32 / 2.0 + diam / 2.0,
+            y,
+            y + h as f32,
+        )
+    };
+    // produit scalaire normale · direction de vue (plateau tourné)
+    let view = |nx: f32, ny: f32, nz: f32| -> f32 {
+        let rnx = nx * c - ny * s;
+        let rny = nx * s + ny * c;
+        rnx + rny + VIEW_Z * nz
+    };
+    let side_col = |dot: f32| shade(color, (-25.0 + 15.0 * dot / 1.4142).round() as i32);
+    // faces du parallélépipède (dessous omis) : (dot, quad, couleur)
+    let mut faces: Vec<(f32, [Pos2; 4], Color32)> = vec![
+        (
+            view(0.0, 0.0, 1.0),
+            [iso(x0, y0, z1), iso(x1, y0, z1), iso(x1, y1, z1), iso(x0, y1, z1)],
+            color,
+        ),
+        (
+            view(0.0, -1.0, 0.0),
+            [iso(x0, y0, z0), iso(x1, y0, z0), iso(x1, y0, z1), iso(x0, y0, z1)],
+            side_col(view(0.0, -1.0, 0.0)),
+        ),
+        (
+            view(0.0, 1.0, 0.0),
+            [iso(x0, y1, z0), iso(x1, y1, z0), iso(x1, y1, z1), iso(x0, y1, z1)],
+            side_col(view(0.0, 1.0, 0.0)),
+        ),
+        (
+            view(-1.0, 0.0, 0.0),
+            [iso(x0, y0, z0), iso(x0, y1, z0), iso(x0, y1, z1), iso(x0, y0, z1)],
+            side_col(view(-1.0, 0.0, 0.0)),
+        ),
+        (
+            view(1.0, 0.0, 0.0),
+            [iso(x1, y0, z0), iso(x1, y1, z0), iso(x1, y1, z1), iso(x1, y0, z1)],
+            side_col(view(1.0, 0.0, 0.0)),
+        ),
+    ];
+    // boîte convexe : les faces visibles ne se chevauchent pas à l'écran
+    faces.retain(|(dot, _, _)| *dot > 0.0);
+    for (_, quad, col) in &faces {
+        fill_quad(painter, *quad, *col);
+    }
+    // croix d'axe sur les faces d'extrémité visibles (perpendiculaires à
+    // la grande dimension)
+    let la = 0.45 * AXLE_HEIGHT;
+    let cross = axle_cross(la * 0.38, la);
+    let cz = (z0 + z1) / 2.0;
+    // extrémités le long de la grande dimension
+    let ends: [(f32, f32, f32, f32); 2] = if horizontal {
+        // (coord fixe x, centre y, normale x, -)
+        [(x0, (y0 + y1) / 2.0, -1.0, 0.0), (x1, (y0 + y1) / 2.0, 1.0, 0.0)]
+    } else {
+        [(x0 + (x1 - x0) / 2.0, y0, 0.0, -1.0), (x0 + (x1 - x0) / 2.0, y1, 0.0, 1.0)]
+    };
+    for (ex, ey, nx, ny) in ends {
+        if view(nx, ny, 0.0) <= 0.0 {
+            continue;
+        }
+        let rim: Vec<Pos2> = if horizontal {
+            cross
+                .iter()
+                .map(|(lx, ly)| iso(ex, ey + lx, cz + ly))
+                .collect()
+        } else {
+            cross
+                .iter()
+                .map(|(lx, ly)| iso(ex + lx, ey, cz + ly))
+                .collect()
+        };
+        fill_star(painter, iso(ex, ey, cz), &rim, dark);
+    }
+    // butée d'arrêt : petit cylindre à l'extrémité +grand de la tige
+    if stop {
+        let (sx, sy) = if horizontal { (x1, (y0 + y1) / 2.0) } else { ((x0 + x1) / 2.0, y1) };
+        let r = 0.5_f32;
+        let zt = z0 + 0.75;
+        const NS: usize = 16;
+        let tau = std::f32::consts::TAU;
+        for i in 0..NS {
+            let t0 = i as f32 / NS as f32 * tau;
+            let t1 = (i + 1) as f32 / NS as f32 * tau;
+            let tm = (t0 + t1) / 2.0;
+            if view(tm.cos(), tm.sin(), 0.0) <= 0.0 {
+                continue;
+            }
+            let dot = view(tm.cos(), tm.sin(), 0.0) / 1.4142;
+            let quad = [
+                iso(sx + r * t0.cos(), sy + r * t0.sin(), zt),
+                iso(sx + r * t1.cos(), sy + r * t1.sin(), zt),
+                iso(sx + r * t1.cos(), sy + r * t1.sin(), z0),
+                iso(sx + r * t0.cos(), sy + r * t0.sin(), z0),
+            ];
+            fill_quad(painter, quad, shade(color, (-25.0 + 15.0 * dot).round() as i32));
+        }
+        let top: Vec<Pos2> = (0..NS)
+            .map(|i| {
+                let t = i as f32 / NS as f32 * tau;
+                iso(sx + r * t.cos(), sy + r * t.sin(), zt)
+            })
+            .collect();
+        painter.add(egui::Shape::convex_polygon(top, shade(color, 10), Stroke::new(1.0_f32, dark)));
+    }
 }
 
 /// Points d'une ellipse (polygone convexe) pour les vues de face.
@@ -2519,13 +2805,22 @@ fn draw_piece_front(painter: &egui::Painter, rect: egui::Rect, piece_type: &str,
         let ccy = rect.center().y;
         let p_at = |lx: f32, ly: f32| egui::pos2(ccx + lx * sc, ccy + ly * sc);
         let dark = Color32::from_rgb(30, 30, 30);
-        // contour denté (éventail explicite depuis le centre)
-        let outline = gear_outline(&g);
+        // contour denté (ou circulaire pour une roue lisse)
+        let outline = if def.smooth {
+            wheel_outline(&g)
+        } else {
+            gear_outline(&g)
+        };
         let rim: Vec<Pos2> = outline.iter().map(|(lx, ly)| p_at(*lx, *ly)).collect();
         fill_star(painter, p_at(0.0, 0.0), &rim, col);
         stroke_segments(painter, &rim, edge_stroke);
         // trous d'allègement
-        for (dx, dy, r) in gear_lightening_holes(n) {
+        let holes = if def.smooth {
+            wheel_holes(n)
+        } else {
+            gear_lightening_holes(n)
+        };
+        for (dx, dy, r) in holes {
             let c = p_at(dx, dy);
             painter.circle_filled(c, r * sc, shade(col, -170));
             painter.circle_filled(egui::pos2(c.x, c.y + r * sc * 0.15), r * sc * 0.75, shade(col, -110));
@@ -2540,6 +2835,35 @@ fn draw_piece_front(painter: &egui::Painter, rect: egui::Rect, piece_type: &str,
         let cross = axle_cross(0.09, 0.30);
         let crim: Vec<Pos2> = cross.iter().map(|(lx, ly)| p_at(*lx, *ly)).collect();
         fill_star(painter, p_at(0.0, 0.0), &crim, dark);
+        return;
+    }
+
+    if def.kind == Kind::Axle {
+        // tige vue de face (comme la photo) : baguette horizontale, sections
+        // cruciformes aux extrémités, disque de butée le cas échéant
+        let (diam, stop) = axle_spec(piece_type);
+        let d = (diam * s).max(3.0);
+        let cy = (y_top + y_bottom) / 2.0;
+        let bar = egui::Rect::from_min_max(
+            egui::pos2(x0, cy - d / 2.0),
+            egui::pos2(x0 + l * s, cy + d / 2.0),
+        );
+        painter.rect_filled(bar, zero, col);
+        painter.rect_stroke(bar, zero, edge_stroke, egui::StrokeKind::Middle);
+        let la = diam / 2.0;
+        let cross = axle_cross(la * 0.38, la);
+        for ex in [x0 + d / 2.0, x0 + l * s - d / 2.0] {
+            let rim: Vec<Pos2> = cross
+                .iter()
+                .map(|(lx, ly)| egui::pos2(ex + lx * s, cy + ly * s))
+                .collect();
+            fill_star(painter, egui::pos2(ex, cy), &rim, shade(col, -70));
+        }
+        if stop {
+            let c = egui::pos2(x0 + d / 2.0, cy);
+            painter.circle_filled(c, 0.5 * s, shade(col, -25));
+            painter.circle_stroke(c, 0.5 * s, edge_stroke);
+        }
         return;
     }
 
@@ -2585,6 +2909,14 @@ fn draw_piece_front(painter: &egui::Painter, rect: egui::Rect, piece_type: &str,
             shade(col, 25),
             edge_stroke,
         ));
+        if is_tire(piece_type) {
+            // pneu : trou central sombre (anneau vu de face)
+            painter.add(egui::Shape::convex_polygon(
+                ellipse_pts(ec, l * s / 2.0 * 0.55, ry * 0.55, 28),
+                Color32::from_rgb(30, 30, 30),
+                Stroke::NONE,
+            ));
+        }
         if studs {
             let r = egui::Rect::from_min_size(
                 egui::pos2(ec.x - STUD_D * s / 2.0, y_top - ry - STUD_H * s),
@@ -2911,6 +3243,7 @@ impl eframe::App for LegoApp {
                                 ui.selectable_value(&mut self.category, Kind::Headlight, "✨ Spéciales");
                                 ui.selectable_value(&mut self.category, Kind::Technic, "🔧 Technic Bar");
                                 ui.selectable_value(&mut self.category, Kind::Gear, "⚙ Engrenages");
+                                ui.selectable_value(&mut self.category, Kind::Axle, "🔧 Axes & Connecteurs");
                             });
                             // garder la pièce preset sélectionnée dans la catégorie active
                             let indices = category_indices(self.category);
@@ -3098,6 +3431,7 @@ impl eframe::App for LegoApp {
                                 hex_to_color32(color_hex(self.selected_color())),
                                 self.rot,
                                 piece_smooth(&piece_name),
+                                &piece_name,
                             );
                             ui.label(format!(
                                 "{} — empreinte {pw}×{ph} studs, hauteur {} brique",
@@ -3260,6 +3594,7 @@ impl eframe::App for LegoApp {
                                         hex_to_color32(color_hex(&cur_color)),
                                         0,
                                         PIECES[i].1.smooth,
+                                        PIECES[i].0,
                                     );
                                     let short = PIECES[i]
                                         .0
@@ -3332,7 +3667,12 @@ fn draw_piece_3d(
     let stroke = Stroke::new(1.0_f32, bl(BL_BLACK));
 
     if kind == Kind::Gear {
-        draw_gear_3d(painter, p, iso, c, s);
+        draw_gear_3d(painter, p, iso, c, s, piece_smooth(&p.piece_type));
+        return;
+    }
+
+    if kind == Kind::Axle {
+        draw_axle_3d(painter, p, iso, c, s);
         return;
     }
 
@@ -3379,6 +3719,20 @@ fn draw_piece_3d(
             })
             .collect();
         painter.add(egui::Shape::convex_polygon(top, color, stroke));
+        if is_tire(&p.piece_type) {
+            // pneu : trou central sombre sur le dessus
+            let inner: Vec<Pos2> = (0..N)
+                .map(|i| {
+                    let t = i as f32 / N as f32 * tau;
+                    iso(ccx + ra * 0.55 * t.cos(), ccy + rb * 0.55 * t.sin(), z1 + 0.002)
+                })
+                .collect();
+            painter.add(egui::Shape::convex_polygon(
+                inner,
+                Color32::from_rgb(30, 30, 30),
+                Stroke::NONE,
+            ));
+        }
         if !smooth {
             // tenons sur le dessus (mini-cylindres avec logo LEGO)
             let mut any_stud = false;

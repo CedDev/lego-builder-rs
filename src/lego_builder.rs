@@ -12,6 +12,9 @@ pub const GRID_H: i32 = 20;
 
 pub const BRICK_HEIGHT: f32 = 1.0;
 pub const PLATE_HEIGHT: f32 = 1.0 / 3.0;
+/// Diamètre d'un axe Technic (⌀ 4,8 mm) en unités « hauteur de brique »
+/// (brique = 9,6 mm = 1,0) : 0,5.
+pub const AXLE_HEIGHT: f32 = 0.5;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
@@ -23,6 +26,8 @@ pub enum Kind {
     Headlight,
     Technic,
     Gear,
+    /// Axe / connecteur Technic : tige horizontale à section cruciforme
+    Axle,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -96,6 +101,20 @@ pub const PIECES: &[(&str, PieceDef)] = &[
     ("Technic Bar 1x2 (2 trous)", PieceDef { w: 1, h: 2, kind: Kind::Technic, smooth: false, stud_holes: true }),
     ("Technic Bar 1x3", PieceDef { w: 1, h: 3, kind: Kind::Technic, smooth: false, stud_holes: false }),
     ("Technic Bar 1x4", PieceDef { w: 1, h: 4, kind: Kind::Technic, smooth: false, stud_holes: false }),
+    // axes et connecteurs Technic (tiges horizontales à section cruciforme)
+    ("Axe Technic 3", PieceDef { w: 1, h: 3, kind: Kind::Axle, smooth: false, stud_holes: false }),
+    ("Axe Technic 4", PieceDef { w: 1, h: 4, kind: Kind::Axle, smooth: false, stud_holes: false }),
+    ("Axe Technic 5", PieceDef { w: 1, h: 5, kind: Kind::Axle, smooth: false, stud_holes: false }),
+    ("Axe Technic 6", PieceDef { w: 1, h: 6, kind: Kind::Axle, smooth: false, stud_holes: false }),
+    ("Axe Technic 7", PieceDef { w: 1, h: 7, kind: Kind::Axle, smooth: false, stud_holes: false }),
+    ("Axe Technic 8", PieceDef { w: 1, h: 8, kind: Kind::Axle, smooth: false, stud_holes: false }),
+    ("Axe Technic 10", PieceDef { w: 1, h: 10, kind: Kind::Axle, smooth: false, stud_holes: false }),
+    ("Axe Technic 12", PieceDef { w: 1, h: 12, kind: Kind::Axle, smooth: false, stud_holes: false }),
+    ("Axe avec butée", PieceDef { w: 1, h: 4, kind: Kind::Axle, smooth: false, stud_holes: false }),
+    ("Connecteur Technic", PieceDef { w: 1, h: 2, kind: Kind::Axle, smooth: false, stud_holes: false }),
+    ("Bague Technic", PieceDef { w: 1, h: 1, kind: Kind::Axle, smooth: false, stud_holes: false }),
+    ("Pneu Technic", PieceDef { w: 2, h: 2, kind: Kind::RoundPlate, smooth: true, stud_holes: false }),
+    ("Roue Technic", PieceDef { w: 3, h: 3, kind: Kind::Gear, smooth: true, stud_holes: false }),
 ];
 
 pub fn color_hex(name: &str) -> &'static str {
@@ -134,6 +153,7 @@ pub fn kind_prefix(kind: Kind) -> &'static str {
         Kind::Headlight => "Phare",
         Kind::Technic => "Technic Bar",
         Kind::Gear => "Engrenage",
+        Kind::Axle => "Axe Technic",
     }
 }
 
@@ -176,6 +196,9 @@ fn parse_piece_name(name: &str) -> Option<PieceDef> {
         "Phare" => Kind::Headlight,
         "Technic" | "Technic Bar" => Kind::Technic,
         "Engrenage" => Kind::Gear,
+        "Axe" | "Axe Technic" | "Connecteur" | "Connecteur Technic" | "Bague" | "Bague Technic" => {
+            Kind::Axle
+        }
         _ => return None,
     };
     let (w, h) = dims.split_once('x')?;
@@ -211,6 +234,13 @@ pub fn category_rules(kind: Kind) -> CategoryRules {
             lock_length: None,
             side_holes: true,
             hollow_studs: true,
+        },
+        // axes et connecteurs : largeur bloquée à 1 stud (tige)
+        Kind::Axle => CategoryRules {
+            lock_width: Some(1),
+            lock_length: None,
+            side_holes: false,
+            hollow_studs: false,
         },
         _ => CategoryRules {
             lock_width: None,
@@ -347,6 +377,52 @@ pub fn new_id() -> String {
     uuid::Uuid::new_v4().simple().to_string()[..8].to_string()
 }
 
+/// Spécification d'une tige Technic (Kind::Axle) d'après son nom :
+/// (diamètre en studs, butée d'arrêt présente). Axe standard ⌀ 0,55 ;
+/// connecteur ⌀ 0,9 ; bague ⌀ 1,0 ; « Axe avec butée » = axe + disque d'arrêt.
+pub fn axle_spec(name: &str) -> (f32, bool) {
+    if name.starts_with("Connecteur") {
+        (0.9, false)
+    } else if name.starts_with("Bague") {
+        (1.0, false)
+    } else if name.starts_with("Axe avec butée") {
+        (0.55, true)
+    } else {
+        (0.55, false)
+    }
+}
+
+/// Vrai pour un pneu (anneau avec trou central) — nom commençant par « Pneu ».
+pub fn is_tire(name: &str) -> bool {
+    name.starts_with("Pneu")
+}
+
+/// Contour circulaire d'une roue Technic (engrenage lisse) : 48 points sur le
+/// rayon de tête, centre à l'origine, sens anti-horaire.
+pub fn wheel_outline(g: &GearGeom) -> Vec<(f32, f32)> {
+    const N: usize = 48;
+    (0..N)
+        .map(|i| {
+            let a = i as f32 / N as f32 * std::f32::consts::TAU;
+            (g.r_tip * a.cos(), g.r_tip * a.sin())
+        })
+        .collect()
+}
+
+/// Trous d'allègement d'une roue Technic : 6 trous en couronne.
+pub fn wheel_holes(n: i32) -> Vec<(f32, f32, f32)> {
+    let nf = n.max(1) as f32;
+    let r_tip = nf / 2.0 + 0.12;
+    let ring = 0.55 * r_tip;
+    let r = 0.055 * nf + 0.035;
+    (0..6)
+        .map(|i| {
+            let a = i as f32 / 6.0 * std::f32::consts::TAU + std::f32::consts::FRAC_PI_6;
+            (ring * a.cos(), ring * a.sin(), r)
+        })
+        .collect()
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Placement {
     #[serde(default = "new_id")]
@@ -388,6 +464,7 @@ pub fn piece_smooth(piece_type: &str) -> bool {
 pub fn piece_height(kind: Kind) -> f32 {
     match kind {
         Kind::Plate | Kind::RoundPlate | Kind::Gear => PLATE_HEIGHT,
+        Kind::Axle => AXLE_HEIGHT,
         _ => BRICK_HEIGHT,
     }
 }
@@ -858,6 +935,46 @@ mod tests {
         assert_eq!(piece_height(Kind::Gear), PLATE_HEIGHT);
         // préfixe de catégorie
         assert_eq!(kind_prefix(Kind::Gear), "Engrenage");
+    }
+
+    #[test]
+    fn test_axles_tire_wheel() {
+        // presets axes : emprise 1xN, hauteur = diamètre d'axe
+        assert_eq!(piece_dims("Axe Technic 3", 0), (1, 3, Kind::Axle));
+        assert_eq!(piece_dims("Axe Technic 8", 0), (1, 8, Kind::Axle));
+        assert_eq!(piece_dims("Axe Technic 12", 0), (1, 12, Kind::Axle));
+        assert_eq!(piece_height(Kind::Axle), AXLE_HEIGHT);
+        // taille libre : largeur bloquée à 1 comme les Technic Bar
+        assert_eq!(apply_category_rules(Kind::Axle, 3, 5), (1, 5));
+        assert_eq!(piece_dims("Axe Technic 1x6", 0), (1, 6, Kind::Axle));
+        // rotation : l'axe devient horizontal
+        assert_eq!(piece_dims("Axe Technic 8", 90), (8, 1, Kind::Axle));
+        // connecteur / bague / butée
+        assert_eq!(piece_dims("Connecteur Technic", 0), (1, 2, Kind::Axle));
+        assert_eq!(piece_dims("Bague Technic", 0), (1, 1, Kind::Axle));
+        assert_eq!(axle_spec("Axe Technic 8"), (0.55, false));
+        assert_eq!(axle_spec("Connecteur Technic"), (0.9, false));
+        assert_eq!(axle_spec("Bague Technic"), (1.0, false));
+        assert_eq!(axle_spec("Axe avec butée"), (0.55, true));
+        assert_eq!(kind_prefix(Kind::Axle), "Axe Technic");
+        // pneu : plaque ronde lisse 2x2 avec trou central
+        let d = piece_def("Pneu Technic").unwrap();
+        assert_eq!((d.w, d.h, d.kind), (2, 2, Kind::RoundPlate));
+        assert!(d.smooth);
+        assert!(is_tire("Pneu Technic"));
+        assert!(!is_tire("Rond 2x2"));
+        // roue : engrenage lisse 3x3, contour circulaire + 6 trous
+        let d = piece_def("Roue Technic").unwrap();
+        assert_eq!((d.w, d.h, d.kind), (3, 3, Kind::Gear));
+        assert!(d.smooth);
+        let g = gear_geom(3);
+        assert_eq!(wheel_outline(&g).len(), 48);
+        assert_eq!(wheel_holes(3).len(), 6);
+        // JSON roundtrip
+        let mut model = vec![];
+        assert!(add_piece(&mut model, "Axe Technic 8", "Noir", 2, 2, 0, 0, false).is_some());
+        let text = to_json(&model, serde_json::json!({}));
+        assert_eq!(from_json(&text).unwrap()[0].piece_type, "Axe Technic 8");
     }
 
     #[test]

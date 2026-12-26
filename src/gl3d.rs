@@ -17,9 +17,9 @@ use eframe::egui;
 use glow::HasContext;
 
 use crate::lego_builder::{
-    axle_cross, color_hex, gear_geom, gear_lightening_holes, gear_outline, hole_positions, piece_def,
-    piece_dims, piece_height, piece_smooth, Kind,
-    Placement, GRID_H, GRID_W,
+    axle_cross, axle_spec, color_hex, gear_geom, gear_lightening_holes, gear_outline, hole_positions,
+    is_tire, piece_def, piece_dims, piece_height, piece_smooth, wheel_holes, wheel_outline, Kind,
+    Placement, AXLE_HEIGHT, GRID_H, GRID_W,
 };
 use crate::{
     hex_to_color32, slope_map, BL_LBG, ISO_B, ISO_D, SLOPE_LIP, SLOPE_MAX_DROP,
@@ -495,11 +495,15 @@ fn add_hollow_stud(
 /// Engrenage Technic : flanc denté, dessus et dessous en éventail, moyeu
 /// surélevé ; trous d'allègement et croix d'axe en disques sombres posés sur
 /// le dessus (fake holes v1 — de vraies ouvertures triangulées viendront).
-fn add_gear(mb: &mut MeshBuilder, p: &Placement, n: i32, z0: f32, z1: f32, col: [f32; 3]) {
+fn add_gear(mb: &mut MeshBuilder, p: &Placement, n: i32, z0: f32, z1: f32, col: [f32; 3], smooth: bool) {
     let g = gear_geom(n);
     let cx = p.x as f32 + n as f32 / 2.0;
     let cy = p.y as f32 + n as f32 / 2.0;
-    let outline = gear_outline(&g);
+    let outline = if smooth {
+        wheel_outline(&g)
+    } else {
+        gear_outline(&g)
+    };
     let m = outline.len();
     let tau = std::f32::consts::TAU;
     let dark = [col[0] * 0.22, col[1] * 0.22, col[2] * 0.22];
@@ -536,7 +540,12 @@ fn add_gear(mb: &mut MeshBuilder, p: &Placement, n: i32, z0: f32, z1: f32, col: 
     }
     // (dessous omis : invisible depuis la caméra au-dessus, et z-fight avec le sol à z0)
     // trous d'allègement : disques sombres juste au-dessus du dessus
-    for (dx, dy, r) in gear_lightening_holes(n) {
+    let holes = if smooth {
+        wheel_holes(n)
+    } else {
+        gear_lightening_holes(n)
+    };
+    for (dx, dy, r) in holes {
         const NH: usize = 16;
         let hc = [cx + dx, cy + dy, z1 + 0.002];
         for i in 0..NH {
@@ -567,6 +576,83 @@ fn add_gear(mb: &mut MeshBuilder, p: &Placement, n: i32, z0: f32, z1: f32, col: 
             [0.0, 0.0, 1.0],
             dark,
         );
+    }
+}
+
+/// Tige Technic (Kind::Axle) en GPU : boîte allongée à section carrée le long
+/// de la grande dimension, croix d'axe sombre sur les faces d'extrémité,
+/// cylindre de butée le cas échéant. Miroir de draw_axle_3d (painter).
+fn add_axle(mb: &mut MeshBuilder, p: &Placement, z0: f32, col: [f32; 3]) {
+    let (w, h, _) = piece_dims(&p.piece_type, p.rot);
+    let (diam, stop) = axle_spec(&p.piece_type);
+    let z1 = z0 + AXLE_HEIGHT;
+    let x = p.x as f32;
+    let y = p.y as f32;
+    let horizontal = w >= h;
+    let (x0, x1, y0, y1) = if horizontal {
+        (
+            x,
+            x + w as f32,
+            y + h as f32 / 2.0 - diam / 2.0,
+            y + h as f32 / 2.0 + diam / 2.0,
+        )
+    } else {
+        (
+            x + w as f32 / 2.0 - diam / 2.0,
+            x + w as f32 / 2.0 + diam / 2.0,
+            y,
+            y + h as f32,
+        )
+    };
+    let dark = [col[0] * 0.22, col[1] * 0.22, col[2] * 0.22];
+    // dessus et côtés (dessous omis)
+    mb.quad([x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1], [0.0, 0.0, 1.0], col);
+    mb.quad([x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1], [0.0, -1.0, 0.0], col);
+    mb.quad([x0, y1, z0], [x1, y1, z0], [x1, y1, z1], [x0, y1, z1], [0.0, 1.0, 0.0], col);
+    mb.quad([x0, y0, z0], [x0, y1, z0], [x0, y1, z1], [x0, y0, z1], [-1.0, 0.0, 0.0], col);
+    mb.quad([x1, y0, z0], [x1, y1, z0], [x1, y1, z1], [x1, y0, z1], [1.0, 0.0, 0.0], col);
+    // croix d'axe sombre sur les deux faces d'extrémité (légèrement saillante)
+    let la = 0.45 * AXLE_HEIGHT;
+    let cross = axle_cross(la * 0.38, la);
+    let m = cross.len();
+    let cz = (z0 + z1) / 2.0;
+    // (coordonnée fixe, centre sur l'autre axe, normale, offset sortant)
+    let ends: [(f32, f32, [f32; 3], f32); 2] = if horizontal {
+        [
+            (x0, (y0 + y1) / 2.0, [-1.0, 0.0, 0.0], -0.002),
+            (x1, (y0 + y1) / 2.0, [1.0, 0.0, 0.0], 0.002),
+        ]
+    } else {
+        [
+            ((x0 + x1) / 2.0, y0, [0.0, -1.0, 0.0], -0.002),
+            ((x0 + x1) / 2.0, y1, [0.0, 1.0, 0.0], 0.002),
+        ]
+    };
+    for (efix, ecenter, nrm, off) in ends {
+        let cc = if horizontal {
+            [efix + off, ecenter, cz]
+        } else {
+            [ecenter, efix + off, cz]
+        };
+        for i in 0..m {
+            let (ax, ay) = cross[i];
+            let (bx, by) = cross[(i + 1) % m];
+            let (pa, pb) = if horizontal {
+                ([efix + off, ecenter + ax, cz + ay], [efix + off, ecenter + bx, cz + by])
+            } else {
+                ([ecenter + ax, efix + off, cz + ay], [ecenter + bx, efix + off, cz + by])
+            };
+            mb.tri(cc, pa, pb, nrm, dark);
+        }
+    }
+    // butée d'arrêt : petit cylindre à l'extrémité +grande de la tige
+    if stop {
+        let (sx, sy) = if horizontal {
+            (x1, (y0 + y1) / 2.0)
+        } else {
+            ((x0 + x1) / 2.0, y1)
+        };
+        add_cylinder(mb, sx, sy, 0.5, 0.5, z0, z0 + 0.75, col);
     }
 }
 
@@ -757,6 +843,24 @@ pub fn build_mesh(model: &[Placement]) -> Vec<f32> {
                 let ra = wf / 2.0;
                 let rb = hf / 2.0;
                 add_cylinder(&mut mb, cx, cy, ra, rb, z0, z1, col);
+                if is_tire(&p.piece_type) {
+                    // pneu : disque sombre central sur le dessus (trou simulé)
+                    let dark = [col[0] * 0.22, col[1] * 0.22, col[2] * 0.22];
+                    let hc = [cx, cy, z1 + 0.002];
+                    const NH: usize = 20;
+                    let tau = std::f32::consts::TAU;
+                    for i in 0..NH {
+                        let t0 = i as f32 / NH as f32 * tau;
+                        let t1 = (i + 1) as f32 / NH as f32 * tau;
+                        mb.tri(
+                            hc,
+                            [cx + ra * 0.55 * t0.cos(), cy + rb * 0.55 * t0.sin(), z1 + 0.002],
+                            [cx + ra * 0.55 * t1.cos(), cy + rb * 0.55 * t1.sin(), z1 + 0.002],
+                            [0.0, 0.0, 1.0],
+                            dark,
+                        );
+                    }
+                }
                 if !smooth {
                     // tenons sur le dessus (même règle que le painter)
                     let mut any = false;
@@ -788,7 +892,10 @@ pub fn build_mesh(model: &[Placement]) -> Vec<f32> {
                 }
             }
             Kind::Gear => {
-                add_gear(&mut mb, p, w, z0, z1, col);
+                add_gear(&mut mb, p, w, z0, z1, col, smooth);
+            }
+            Kind::Axle => {
+                add_axle(&mut mb, p, z0, col);
             }
             _ => {
                 // Briques, plaques, phares : boîte + tenons pleins

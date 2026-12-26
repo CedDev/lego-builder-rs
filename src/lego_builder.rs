@@ -55,6 +55,7 @@ pub const LEGO_COLORS: &[(&str, &str)] = &[
     ("Marron", "#7C442C"),       // BrickLink : Reddish Brown
     ("Bleu clair", "#C8D9E1"),   // BrickLink : Light Blue
     ("Vert clair", "#D7EED1"),   // BrickLink : Light Green
+    ("Beige", "#E4CD9E"),        // BrickLink : Beige
 ];
 
 /// Les 14 pièces : (nom, déf) ; hauteur brique = 1, plaque = 1/3.

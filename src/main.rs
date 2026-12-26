@@ -2651,6 +2651,27 @@ impl eframe::App for LegoApp {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new("▣ LEGO BUILDER").strong().size(18.0));
                 ui.separator();
+                // menu Fichier : exports, import, effacement (comme un menu
+                // « Fichier » classique, ouvert au clic)
+                ui.menu_button("📁 Fichier", |ui| {
+                    ui.set_min_width(230.0);
+                    if ui.button("💾 Exporter le modèle (JSON)").clicked() {
+                        self.export_json();
+                    }
+                    if ui.button("📊 Exporter la liste (CSV)").clicked() {
+                        self.export_csv();
+                    }
+                    if ui.button("📥 Importer un modèle (JSON)").clicked() {
+                        self.import_json();
+                    }
+                    ui.separator();
+                    if ui.button("🗑 Tout effacer").clicked() {
+                        self.model.clear();
+                        self.layer = 0;
+                        self.set_status("Modèle effacé.".to_string(), false);
+                    }
+                });
+                ui.separator();
                 ui.selectable_value(&mut self.view_3d, false, "📐 2D");
                 ui.selectable_value(&mut self.view_3d, true, "❄ 3D");
                 if self.view_3d {
@@ -2878,36 +2899,6 @@ impl eframe::App for LegoApp {
                                 ui.selectable_value(&mut self.rot, 90, "↻ 90°");
                             });
 
-                            ui.add_space(12.0);
-                            ui.separator();
-                            ui.label(egui::RichText::new("FICHIER").strong().small());
-                            if ui
-                                .add_sized([225.0, 30.0], egui::Button::new("💾 Exporter le modèle (JSON)").fill(bl(BL_ORANGE)))
-                                .clicked()
-                            {
-                                self.export_json();
-                            }
-                            if ui
-                                .add_sized([225.0, 30.0], egui::Button::new("💾 Exporter la liste (CSV)").fill(bl(BL_GREEN)))
-                                .clicked()
-                            {
-                                self.export_csv();
-                            }
-                            if ui
-                                .add_sized([225.0, 30.0], egui::Button::new("📥 Importer un modèle (JSON)").fill(bl(BL_BLUE)))
-                                .clicked()
-                            {
-                                self.import_json();
-                            }
-                            if ui
-                                .add_sized([225.0, 30.0], egui::Button::new("🗑️ Tout effacer").fill(bl(BL_RED)))
-                                .clicked()
-                            {
-                                self.model.clear();
-                                self.layer = 0;
-                                self.set_status("Modèle effacé.".to_string(), false);
-                            }
-
                             ui.add_space(8.0);
                             if !self.status.is_empty() {
                                 let color = if self.status_error { bl(BL_RED) } else { bl(BL_GREEN) };
@@ -3125,36 +3116,6 @@ impl eframe::App for LegoApp {
                                 ui.selectable_value(&mut self.rot, 0, "↻ 0°");
                                 ui.selectable_value(&mut self.rot, 90, "↻ 90°");
                             });
-
-                            ui.add_space(12.0);
-                            ui.separator();
-                            ui.label(egui::RichText::new("FICHIER").strong().small());
-                            if ui
-                                .add_sized([225.0, 30.0], egui::Button::new("💾 Exporter le modèle (JSON)").fill(bl(BL_ORANGE)))
-                                .clicked()
-                            {
-                                self.export_json();
-                            }
-                            if ui
-                                .add_sized([225.0, 30.0], egui::Button::new("💾 Exporter la liste (CSV)").fill(bl(BL_GREEN)))
-                                .clicked()
-                            {
-                                self.export_csv();
-                            }
-                            if ui
-                                .add_sized([225.0, 30.0], egui::Button::new("📥 Importer un modèle (JSON)").fill(bl(BL_BLUE)))
-                                .clicked()
-                            {
-                                self.import_json();
-                            }
-                            if ui
-                                .add_sized([225.0, 30.0], egui::Button::new("🗑️ Tout effacer").fill(bl(BL_RED)))
-                                .clicked()
-                            {
-                                self.model.clear();
-                                self.layer = 0;
-                                self.set_status("Modèle effacé.".to_string(), false);
-                            }
 
                             ui.add_space(8.0);
                             if !self.status.is_empty() {

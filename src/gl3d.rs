@@ -623,9 +623,10 @@ fn add_axle(mb: &mut MeshBuilder, p: &Placement, z0: f32, col: [f32; 3]) {
             (x1, (y0 + y1) / 2.0, [1.0, 0.0, 0.0], 0.002),
         ]
     } else {
+        // (coordonnée fixe y, centre x, normale, offset sortant)
         [
-            ((x0 + x1) / 2.0, y0, [0.0, -1.0, 0.0], -0.002),
-            ((x0 + x1) / 2.0, y1, [0.0, 1.0, 0.0], 0.002),
+            (y0, (x0 + x1) / 2.0, [0.0, -1.0, 0.0], -0.002),
+            (y1, (x0 + x1) / 2.0, [0.0, 1.0, 0.0], 0.002),
         ]
     };
     for (efix, ecenter, nrm, off) in ends {
@@ -1147,5 +1148,41 @@ fn paint(_info: &egui::PaintCallbackInfo, painter: &egui_glow::Painter, shared: 
         gl.disable(glow::CULL_FACE);
         gl.disable(glow::DEPTH_TEST);
         gl.enable(glow::BLEND);
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Régression : les croix d'extrémité d'un axe vertical ne doivent pas
+    /// être transposées (bug x/y qui projetait la croix à (y_fin, x_centre)
+    /// hors de l'emprise de la pièce).
+    #[test]
+    fn axle_vertical_geometry_stays_in_footprint() {
+        let p = Placement {
+            id: "t".to_string(),
+            piece_type: "Axe Technic 10".to_string(),
+            color: "Noir".to_string(),
+            x: 3,
+            y: 3,
+            layer: 0,
+            rot: 0,
+        };
+        let mesh = build_mesh(std::slice::from_ref(&p));
+        let n_vert = mesh.len() / 9;
+        for v in 0..n_vert {
+            let o = v * 9;
+            let (x, y, z) = (mesh[o], mesh[o + 1], mesh[o + 2]);
+            // ignorer le plateau (z == 0 et grande étendue)
+            if z == 0.0 && (x < 2.0 || x > 14.0 || y < 2.0 || y > 14.0) {
+                continue;
+            }
+            assert!(
+                x >= 2.9 && x <= 4.1 && y >= 2.9 && y <= 13.1 && z >= -0.01 && z <= 0.51,
+                "sommet hors emprise axe vertical : ({x:.3}, {y:.3}, {z:.3})"
+            );
+        }
     }
 }

@@ -2702,11 +2702,6 @@ impl eframe::App for LegoApp {
                                         .suffix("°"),
                                 );
                             });
-                            for a in [90.0_f32, 180.0, 270.0] {
-                                if ui.button(format!("↻ {}°", a as i32)).clicked() {
-                                    self.board_angle = a;
-                                }
-                            }
                             if ui
                                 .button("↺")
                                 .on_hover_text("Réinitialiser la rotation (0°)")

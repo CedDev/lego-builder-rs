@@ -1017,6 +1017,8 @@ struct LegoApp {
     list_tab: ListView,
     show_left: bool,
     show_right: bool,
+    /// Liste de sélection du stock dans le panneau gauche (vue Design).
+    show_stock_list: bool,
     stock: Vec<StockEntry>,
     stock_qty: i32,
     /// Recherche texte de la page stock (nom de pièce ou couleur).
@@ -1073,6 +1075,7 @@ impl LegoApp {
             list_tab: ListView::Pieces,
             show_left: true,
             show_right: true,
+            show_stock_list: true,
             stock,
             stock_qty: 1,
             stock_search: String::new(),
@@ -2961,24 +2964,13 @@ impl eframe::App for LegoApp {
             self.tool = Tool::Add;
         }
         // ----- Barre du haut : titre, vue, rotation, onglets, panneaux repliables -----
-        // variables locales pour le groupe aligné à droite (évite les doubles
-        // emprunts mutables de self dans les fermetures imbriquées)
-        let show_left_now = self.show_left;
+        // variables locales pour les fermetures imbriquées (évite les doubles
+        // emprunts mutables de self)
         let n_layers = self.max_layer();
-        let show_right_now = self.show_right;
         let mut tab = self.main_tab;
-        let mut toggle_left = false;
-        let mut toggle_right = false;
-        let left_label = if show_left_now {
-            "🛠 Outils ◀"
-        } else {
-            "🛠 Outils ▶"
-        };
-        let right_label = if show_right_now {
-            "📦 Inventaire ▶"
-        } else {
-            "◀ 📦 Inventaire"
-        };
+        let mut cb_left = self.show_left;
+        let mut cb_right = self.show_right;
+        let mut cb_stock = self.show_stock_list;
         egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new("▣ LEGO BUILDER").strong().size(18.0));
@@ -3002,6 +2994,25 @@ impl eframe::App for LegoApp {
                         self.layer = 0;
                         self.set_status("Modèle effacé.".to_string(), false);
                     }
+                });
+                ui.separator();
+                // menu Affichage : vues principales + affichage des panneaux
+                // (remplace les anciens boutons d'onglets et de repli de la barre)
+                ui.menu_button("👁 Affichage", |ui| {
+                    ui.set_min_width(250.0);
+                    ui.label(egui::RichText::new("VUES").strong().small());
+                    ui.selectable_value(&mut tab, MainTab::Builder, "🎨 Design");
+                    ui.selectable_value(&mut tab, MainTab::Creation, "▣ Création");
+                    ui.selectable_value(&mut tab, MainTab::Stock, "📦 Stock (gérer)");
+                    ui.separator();
+                    ui.label(egui::RichText::new("PANNEAUX").strong().small());
+                    ui.checkbox(&mut cb_left, "🛠 Outils (panneau gauche)");
+                    ui.checkbox(&mut cb_stock, "📦 Liste stock (sélection — vue Design)")
+                        .on_hover_text(
+                            "Affiche/masque la liste des pièces du stock dans le panneau gauche \
+                             de la vue Design, pour choisir la pièce à poser.",
+                        );
+                    ui.checkbox(&mut cb_right, "📋 Inventaire (panneau droit)");
                 });
                 ui.separator();
                 ui.selectable_value(&mut self.view_3d, false, "📐 2D");
@@ -3073,35 +3084,11 @@ impl eframe::App for LegoApp {
                         });
                     });
                 }
-                // groupe aligné à droite : onglets principaux + repli des panneaux
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.selectable_value(&mut tab, MainTab::Stock, "📦 Stock");
-                    ui.selectable_value(&mut tab, MainTab::Creation, "▣ Création");
-                    ui.selectable_value(&mut tab, MainTab::Builder, "🎨 Design");
-                    ui.separator();
-                    if ui
-                        .add(egui::Button::new(right_label).selected(show_right_now))
-                        .on_hover_text("Replier / déplier le panneau inventaire (bouton « Replier » aussi sur le panneau ; glisser le bord pour redimensionner)")
-                        .clicked()
-                    {
-                        toggle_right = true;
-                    }
-                    if ui
-                        .add(egui::Button::new(left_label).selected(show_left_now))
-                        .on_hover_text("Replier / déplier le panneau outils (bouton « Replier » aussi sur le panneau ; glisser le bord pour redimensionner)")
-                        .clicked()
-                    {
-                        toggle_left = true;
-                    }
-                });
             });
         });
-        if toggle_left {
-            self.show_left = !self.show_left;
-        }
-        if toggle_right {
-            self.show_right = !self.show_right;
-        }
+        self.show_left = cb_left;
+        self.show_right = cb_right;
+        self.show_stock_list = cb_stock;
         self.main_tab = tab;
 
         // ----- Panneau latéral gauche : outils (redimensionnable et repliable) -----
@@ -3122,7 +3109,7 @@ impl eframe::App for LegoApp {
                             if ui
                                 .small_button("◀ Replier")
                                 .on_hover_text(
-                                    "Replier ce panneau (rouvrir via le bouton 🛠 Outils de la barre d'outils)",
+                                    "Replier ce panneau (rouvrir via le menu 👁 Affichage de la barre d'outils)",
                                 )
                                 .clicked()
                             {
@@ -3177,9 +3164,7 @@ impl eframe::App for LegoApp {
                                 ui.add_space(4.0);
                             }
 
-                            ui.add_space(10.0);
-                            ui.label(egui::RichText::new("PIÈCES DU STOCK").strong().small());
-                            // valider la sélection courante
+                            // valider la sélection courante (même si la liste est masquée)
                             if let Some(i) = self.design_sel {
                                 if i >= self.stock.len() {
                                     self.design_sel = None;
@@ -3194,29 +3179,33 @@ impl eframe::App for LegoApp {
                                     self.design_sel = Some(i);
                                 }
                             }
-                            let mut clicked: Option<usize> = None;
-                            egui::ScrollArea::vertical()
-                                .max_height(230.0)
-                                .show(ui, |ui| {
-                                    for (i, (t, c, _q, _u, dispo)) in avail.iter().enumerate() {
-                                        let selected = self.design_sel == Some(i);
-                                        let label = format!("{} — {}  (dispo {})", t, c, dispo);
-                                        let resp = ui.add_enabled(
-                                            *dispo > 0,
-                                            egui::Button::new(label).selected(selected),
-                                        );
-                                        if resp.clicked() {
-                                            clicked = Some(i);
+                            if self.show_stock_list {
+                                ui.add_space(10.0);
+                                ui.label(egui::RichText::new("PIÈCES DU STOCK").strong().small());
+                                let mut clicked: Option<usize> = None;
+                                egui::ScrollArea::vertical()
+                                    .max_height(230.0)
+                                    .show(ui, |ui| {
+                                        for (i, (t, c, _q, _u, dispo)) in avail.iter().enumerate() {
+                                            let selected = self.design_sel == Some(i);
+                                            let label = format!("{} — {}  (dispo {})", t, c, dispo);
+                                            let resp = ui.add_enabled(
+                                                *dispo > 0,
+                                                egui::Button::new(label).selected(selected),
+                                            );
+                                            if resp.clicked() {
+                                                clicked = Some(i);
+                                            }
                                         }
-                                    }
-                                });
-                            if let Some(i) = clicked {
-                                self.design_sel = Some(i);
-                            }
-                            if avail.is_empty() {
-                                ui.label("Stock vide : créez des briques dans l'onglet ▣ Création.");
-                            } else if self.design_sel.is_none() {
-                                ui.label("Toutes les pièces du stock sont utilisées.");
+                                    });
+                                if let Some(i) = clicked {
+                                    self.design_sel = Some(i);
+                                }
+                                if avail.is_empty() {
+                                    ui.label("Stock vide : créez des briques dans l'onglet ▣ Création.");
+                                } else if self.design_sel.is_none() {
+                                    ui.label("Toutes les pièces du stock sont utilisées.");
+                                }
                             }
 
                             ui.add_space(10.0);
@@ -3473,7 +3462,7 @@ impl eframe::App for LegoApp {
                             if ui
                                 .small_button("Replier ▶")
                                 .on_hover_text(
-                                    "Replier ce panneau (rouvrir via le bouton 📦 Inventaire de la barre d'outils)",
+                                    "Replier ce panneau (rouvrir via le menu 👁 Affichage de la barre d'outils)",
                                 )
                                 .clicked()
                             {

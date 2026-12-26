@@ -22,6 +22,7 @@ pub enum Kind {
     Slope,
     Headlight,
     Technic,
+    Gear,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -85,6 +86,10 @@ pub const PIECES: &[(&str, PieceDef)] = &[
     ("Sloped Brick 2x3", PieceDef { w: 2, h: 3, kind: Kind::Slope, smooth: false, stud_holes: false }),
     ("Sloped Brick 2x4", PieceDef { w: 2, h: 4, kind: Kind::Slope, smooth: false, stud_holes: false }),
     ("Phare 1x1", PieceDef { w: 1, h: 1, kind: Kind::Headlight, smooth: false, stud_holes: false }),
+    ("Engrenage 8 dents", PieceDef { w: 1, h: 1, kind: Kind::Gear, smooth: false, stud_holes: false }),
+    ("Engrenage 16 dents", PieceDef { w: 2, h: 2, kind: Kind::Gear, smooth: false, stud_holes: false }),
+    ("Engrenage 24 dents", PieceDef { w: 3, h: 3, kind: Kind::Gear, smooth: false, stud_holes: false }),
+    ("Engrenage 40 dents", PieceDef { w: 5, h: 5, kind: Kind::Gear, smooth: false, stud_holes: false }),
     ("Technic Bar 1x1 (1 trou)", PieceDef { w: 1, h: 1, kind: Kind::Technic, smooth: false, stud_holes: true }),
     ("Technic Bar 1x2", PieceDef { w: 1, h: 2, kind: Kind::Technic, smooth: false, stud_holes: false }),
     ("Technic Bar 1x2 (2 trous)", PieceDef { w: 1, h: 2, kind: Kind::Technic, smooth: false, stud_holes: true }),
@@ -127,6 +132,7 @@ pub fn kind_prefix(kind: Kind) -> &'static str {
         Kind::Slope => "Sloped Brick",
         Kind::Headlight => "Phare",
         Kind::Technic => "Technic Bar",
+        Kind::Gear => "Engrenage",
     }
 }
 
@@ -141,6 +147,19 @@ fn parse_piece_name(name: &str) -> Option<PieceDef> {
         Some(n) => (n, true),
         None => (name, false),
     };
+    // engrenage : « Engrenage 16 dents » → emprise carrée dents/8 studs
+    if let Some(nd) = name.strip_suffix(" dents") {
+        if let Some((prefix, teeth_s)) = nd.rsplit_once(' ') {
+            if prefix == "Engrenage" {
+                let teeth: i32 = teeth_s.parse().ok()?;
+                if teeth % 8 != 0 || !(8..=160).contains(&teeth) {
+                    return None;
+                }
+                let n = teeth / 8;
+                return Some(PieceDef { w: n, h: n, kind: Kind::Gear, smooth: false, stud_holes });
+            }
+        }
+    }
     let (prefix, dims) = name.rsplit_once(' ')?;
     // variante lisse : « Plaque lisse 3x5 », « Plaque ronde lisse 2x2 »…
     let (prefix, smooth) = match prefix.strip_suffix(" lisse") {
@@ -155,6 +174,7 @@ fn parse_piece_name(name: &str) -> Option<PieceDef> {
         "Pente" | "Sloped Brick" => Kind::Slope,
         "Phare" => Kind::Headlight,
         "Technic" | "Technic Bar" => Kind::Technic,
+        "Engrenage" => Kind::Gear,
         _ => return None,
     };
     let (w, h) = dims.split_once('x')?;
@@ -203,6 +223,11 @@ pub fn category_rules(kind: Kind) -> CategoryRules {
 /// Applique les règles de catégorie à une taille (largeur × longueur) :
 /// ex. une Technic Bar saisie en 3x4 devient 1x4 (largeur bloquée à 1).
 pub fn apply_category_rules(kind: Kind, w: i32, h: i32) -> (i32, i32) {
+    if kind == Kind::Gear {
+        // engrenage : emprise carrée (diamètre primitif = dents/8 studs)
+        let n = w.max(h).clamp(1, 20);
+        return (n, n);
+    }
     let r = category_rules(kind);
     let w = r.lock_width.unwrap_or(w).clamp(1, 20);
     let h = r.lock_length.unwrap_or(h).clamp(1, 20);
@@ -223,6 +248,98 @@ pub fn hole_positions(def: &PieceDef) -> Vec<f32> {
     } else {
         (1..def.h).map(|k| k as f32).collect()
     }
+}
+
+/// Géométrie d'un engrenage Lego Technic. Module Lego : rayon de pas =
+/// dents/16 studs, diamètre primitif = dents/8 studs = emprise carrée n×n
+/// avec n = dents/8 (8 dents → 1x1, 16 → 2x2, 24 → 3x3, 40 → 5x5).
+#[derive(Clone, Copy, Debug)]
+pub struct GearGeom {
+    pub teeth: usize,
+    /// Rayon primitif — sert à la règle d'engrènement (distance entre axes
+    /// = somme des rayons de pas), branchée prochainement.
+    #[allow(dead_code)]
+    pub r_pitch: f32,
+    pub r_tip: f32,
+    pub r_root: f32,
+    pub r_hub: f32,
+}
+
+pub fn gear_geom(n: i32) -> GearGeom {
+    let nf = n.max(1) as f32;
+    let r_pitch = nf / 2.0;
+    GearGeom {
+        teeth: (8.0 * nf).round() as usize,
+        r_pitch,
+        r_tip: r_pitch + 0.12,
+        r_root: (r_pitch - 0.12).max(0.15),
+        r_hub: 0.3 + 0.08 * nf,
+    }
+}
+
+/// Contour denté (centre à l'origine, sens anti-horaire) : 4 points par dent
+/// (pied, tête, tête, pied) — dents trapézoïdales.
+pub fn gear_outline(g: &GearGeom) -> Vec<(f32, f32)> {
+    let tau = std::f32::consts::TAU;
+    let pitch_ang = tau / g.teeth as f32;
+    let half_root = pitch_ang * 0.30;
+    let half_tip = pitch_ang * 0.17;
+    let mut pts = Vec::with_capacity(g.teeth * 4);
+    for i in 0..g.teeth {
+        let ac = (i as f32 + 0.5) * pitch_ang;
+        for (r, da) in [
+            (g.r_root, -half_root),
+            (g.r_tip, -half_tip),
+            (g.r_tip, half_tip),
+            (g.r_root, half_root),
+        ] {
+            let a = ac + da;
+            pts.push((r * a.cos(), r * a.sin()));
+        }
+    }
+    pts
+}
+
+/// Trous d'allègement (dx, dy, rayon en studs relatifs au centre) :
+/// 8 dents → aucun ; 16/24 dents → 4 trous en 2x2 ; 40 dents et + → 8 en couronne.
+pub fn gear_lightening_holes(n: i32) -> Vec<(f32, f32, f32)> {
+    let nf = n as f32;
+    if n <= 1 {
+        vec![]
+    } else if n <= 3 {
+        let d = 0.22 * nf;
+        let r = 0.06 * nf + 0.03;
+        vec![(-d, -d, r), (d, -d, r), (-d, d, r), (d, d, r)]
+    } else {
+        let ring = 0.3 * nf;
+        let r = 0.045 * nf;
+        (0..8)
+            .map(|i| {
+                let a = i as f32 / 8.0 * std::f32::consts::TAU + std::f32::consts::FRAC_PI_8;
+                (ring * a.cos(), ring * a.sin(), r)
+            })
+            .collect()
+    }
+}
+
+/// Croix d'axe Technic (section de l'axe ⌀ 4,8 mm = 0,6 stud) : polygone en
+/// plus, centre à l'origine, sens anti-horaire. wa = demi-largeur de bras,
+/// la = demi-longueur de bras (studs).
+pub fn axle_cross(wa: f32, la: f32) -> Vec<(f32, f32)> {
+    vec![
+        (wa, la),
+        (-wa, la),
+        (-wa, wa),
+        (-la, wa),
+        (-la, -wa),
+        (-wa, -wa),
+        (-wa, -la),
+        (wa, -la),
+        (wa, -wa),
+        (la, -wa),
+        (la, wa),
+        (wa, wa),
+    ]
 }
 
 pub fn new_id() -> String {
@@ -269,7 +386,7 @@ pub fn piece_smooth(piece_type: &str) -> bool {
 
 pub fn piece_height(kind: Kind) -> f32 {
     match kind {
-        Kind::Plate | Kind::RoundPlate => PLATE_HEIGHT,
+        Kind::Plate | Kind::RoundPlate | Kind::Gear => PLATE_HEIGHT,
         _ => BRICK_HEIGHT,
     }
 }
@@ -711,6 +828,35 @@ mod tests {
         assert!(add_piece(&mut model, "Brique 1x1", "Rouge", 2, 2, 0, 0, false).is_none());
         let text = to_json(&model, serde_json::json!({}));
         assert_eq!(from_json(&text).unwrap()[0].piece_type, "Technic Bar 1x2");
+    }
+
+    #[test]
+    fn test_gears() {
+        // presets de l'illustration 2.1 : 8/16/24/40 dents
+        assert_eq!(piece_dims("Engrenage 8 dents", 0), (1, 1, Kind::Gear));
+        assert_eq!(piece_dims("Engrenage 16 dents", 0), (2, 2, Kind::Gear));
+        assert_eq!(piece_dims("Engrenage 24 dents", 0), (3, 3, Kind::Gear));
+        assert_eq!(piece_dims("Engrenage 40 dents", 0), (5, 5, Kind::Gear));
+        // taille libre : emprise carrée (max des deux dimensions)
+        assert_eq!(apply_category_rules(Kind::Gear, 3, 5), (5, 5));
+        assert_eq!(piece_dims("Engrenage 32 dents", 0), (4, 4, Kind::Gear));
+        // géométrie : rayon de pas = dents/16 studs (module Lego)
+        let g = gear_geom(3); // 24 dents
+        assert_eq!(g.teeth, 24);
+        assert!((g.r_pitch - 1.5).abs() < 1e-6);
+        // trous d'allègement : 8 dents → 0, 16/24 → 4, 40 → 8
+        assert_eq!(gear_lightening_holes(1).len(), 0);
+        assert_eq!(gear_lightening_holes(2).len(), 4);
+        assert_eq!(gear_lightening_holes(3).len(), 4);
+        assert_eq!(gear_lightening_holes(5).len(), 8);
+        // contour : 4 points par dent
+        assert_eq!(gear_outline(&g).len(), 24 * 4);
+        // Croix d'axe : 12 points
+        assert_eq!(axle_cross(0.09, 0.30).len(), 12);
+        // hauteur = plaque
+        assert_eq!(piece_height(Kind::Gear), PLATE_HEIGHT);
+        // préfixe de catégorie
+        assert_eq!(kind_prefix(Kind::Gear), "Engrenage");
     }
 
     #[test]

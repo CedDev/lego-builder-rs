@@ -17,7 +17,8 @@ use eframe::egui;
 use glow::HasContext;
 
 use crate::lego_builder::{
-    color_hex, hole_positions, piece_def, piece_dims, piece_height, piece_smooth, Kind,
+    axle_cross, color_hex, gear_geom, gear_lightening_holes, gear_outline, hole_positions, piece_def,
+    piece_dims, piece_height, piece_smooth, Kind,
     Placement, GRID_H, GRID_W,
 };
 use crate::{
@@ -491,6 +492,84 @@ fn add_hollow_stud(
     }
 }
 
+/// Engrenage Technic : flanc denté, dessus et dessous en éventail, moyeu
+/// surélevé ; trous d'allègement et croix d'axe en disques sombres posés sur
+/// le dessus (fake holes v1 — de vraies ouvertures triangulées viendront).
+fn add_gear(mb: &mut MeshBuilder, p: &Placement, n: i32, z0: f32, z1: f32, col: [f32; 3]) {
+    let g = gear_geom(n);
+    let cx = p.x as f32 + n as f32 / 2.0;
+    let cy = p.y as f32 + n as f32 / 2.0;
+    let outline = gear_outline(&g);
+    let m = outline.len();
+    let tau = std::f32::consts::TAU;
+    let dark = [col[0] * 0.22, col[1] * 0.22, col[2] * 0.22];
+
+    // flanc denté (même winding que add_cylinder)
+    for i in 0..m {
+        let (x0, y0) = outline[i];
+        let (x1, y1) = outline[(i + 1) % m];
+        let mx = (x0 + x1) / 2.0;
+        let my = (y0 + y1) / 2.0;
+        let norm = (mx * mx + my * my).sqrt().max(0.0001);
+        let nrm = [mx / norm, my / norm, 0.0];
+        mb.quad(
+            [cx + x0, cy + y0, z0],
+            [cx + x1, cy + y1, z0],
+            [cx + x1, cy + y1, z1],
+            [cx + x0, cy + y0, z1],
+            nrm,
+            col,
+        );
+    }
+    // dessus (éventail depuis le centre)
+    let center = [cx, cy, z1];
+    for i in 0..m {
+        let (x0, y0) = outline[i];
+        let (x1, y1) = outline[(i + 1) % m];
+        mb.tri(
+            center,
+            [cx + x0, cy + y0, z1],
+            [cx + x1, cy + y1, z1],
+            [0.0, 0.0, 1.0],
+            col,
+        );
+    }
+    // (dessous omis : invisible depuis la caméra au-dessus, et z-fight avec le sol à z0)
+    // trous d'allègement : disques sombres juste au-dessus du dessus
+    for (dx, dy, r) in gear_lightening_holes(n) {
+        const NH: usize = 16;
+        let hc = [cx + dx, cy + dy, z1 + 0.002];
+        for i in 0..NH {
+            let t0 = i as f32 / NH as f32 * tau;
+            let t1 = (i + 1) as f32 / NH as f32 * tau;
+            mb.tri(
+                hc,
+                [cx + dx + r * t0.cos(), cy + dy + r * t0.sin(), z1 + 0.002],
+                [cx + dx + r * t1.cos(), cy + dy + r * t1.sin(), z1 + 0.002],
+                [0.0, 0.0, 1.0],
+                dark,
+            );
+        }
+    }
+    // moyeu surélevé
+    let hub_top = z1 + STUD_HEIGHT_LAYERS;
+    add_cylinder(mb, cx, cy, g.r_hub, g.r_hub, z1, hub_top, col);
+    // croix d'axe sur le moyeu (éventail depuis le centre)
+    let cross = axle_cross(0.09, 0.30);
+    let cc = [cx, cy, hub_top + 0.002];
+    for i in 0..cross.len() {
+        let (x0, y0) = cross[i];
+        let (x1, y1) = cross[(i + 1) % cross.len()];
+        mb.tri(
+            cc,
+            [cx + x0, cy + y0, hub_top + 0.002],
+            [cx + x1, cy + y1, hub_top + 0.002],
+            [0.0, 0.0, 1.0],
+            dark,
+        );
+    }
+}
+
 /// Barre Technic redessinée comme la brique réelle : vrais trous traversants
 /// sur les grandes faces ±x locales (face triangulée autour de chaque
 /// ouverture + tube interne visible à travers) et tenons creux sur le dessus.
@@ -707,6 +786,9 @@ pub fn build_mesh(model: &[Placement]) -> Vec<f32> {
                 if let Some(d) = piece_def(&p.piece_type) {
                     add_technic(&mut mb, p, d.w, d.h, z0, z1, col);
                 }
+            }
+            Kind::Gear => {
+                add_gear(&mut mb, p, w, z0, z1, col);
             }
             _ => {
                 // Briques, plaques, phares : boîte + tenons pleins
@@ -938,9 +1020,8 @@ fn paint(_info: &egui::PaintCallbackInfo, painter: &egui_glow::Painter, shared: 
         gl.disable(glow::BLEND);
         gl.enable(glow::CULL_FACE);
         gl.cull_face(glow::BACK);
-        // La projection reproduit la vue iso historique, dont la matrice de
-        // vue est un miroir (det < 0) : les triangles enroulés CCW dans le
-        // monde (vu depuis l'extérieur) apparaissent CW dans la fenêtre.
+        // det(MVP) < 0 (vue miroir) : les triangles CCW vus de l'extérieur
+        // (tri() les ré-enroule ainsi) apparaissent CW dans la fenêtre.
         gl.front_face(glow::CW);
 
         gl.use_program(Some(r.prog));

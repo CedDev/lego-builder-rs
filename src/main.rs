@@ -100,6 +100,7 @@ fn category_label(kind: Kind) -> &'static str {
         Kind::Slope => "Sloped Brick",
         Kind::Headlight => "Spéciales",
         Kind::Technic => "Technic Bar",
+        Kind::Gear => "⚙ Engrenages",
     }
 }
 
@@ -587,17 +588,13 @@ fn draw_stud_3d(
         let dot = (rnx + rny) / 1.4142;
         let shade_amt = (-25.0 + 15.0 * dot).round() as i32;
         let seg_color = shade(color, shade_amt);
-        let quad = vec![
+        let quad = [
             iso(cx + r * t0.cos(), cy + r * t0.sin(), z_stud),
             iso(cx + r * t1.cos(), cy + r * t1.sin(), z_stud),
             iso(cx + r * t1.cos(), cy + r * t1.sin(), z_top),
             iso(cx + r * t0.cos(), cy + r * t0.sin(), z_top),
         ];
-        painter.add(egui::Shape::convex_polygon(
-            quad,
-            seg_color,
-            Stroke::new(0.5_f32, seg_color),
-        ));
+        fill_quad(painter, quad, seg_color);
     }
     // dessus du tenon
     let top: Vec<Pos2> = (0..STUD_SEGMENTS)
@@ -714,6 +711,24 @@ fn draw_piece_preview(
     );
     let stroke = Stroke::new(1.5_f32, bl(BL_BLACK));
     let zero = egui::CornerRadius::ZERO;
+    if kind == Kind::Gear {
+        let g = gear_geom(dw);
+        let sc = ((rect.width() - 16.0) / (2.0 * g.r_tip))
+            .min((rect.height() - 16.0) / (2.0 * g.r_tip))
+            .max(2.0);
+        draw_gear_2d(
+            ui.painter(),
+            rect.center().x,
+            rect.center().y,
+            dw,
+            sc,
+            rect.center(),
+            0.0,
+            color,
+            true,
+        );
+        return;
+    }
     if kind == Kind::Slope {
         // aperçu en coin : côté haut à gauche, rampe vers la droite
         let (ta, tb, tc) = (
@@ -1086,6 +1101,10 @@ impl LegoApp {
                 apply_category_rules(self.current_kind(), self.custom_w, self.custom_h);
             // variante lisse : « Plaque lisse 3x5 », « Plaque ronde lisse 2x2 »…
             let ck = self.current_kind();
+            if ck == Kind::Gear {
+                // engrenage : nom par nombre de dents (emprise carrée = dents/8)
+                return format!("Engrenage {} dents", w * 8);
+            }
             let lisse_inf = if self.lisse && matches!(ck, Kind::Plate | Kind::RoundPlate) {
                 " lisse"
             } else {
@@ -1585,6 +1604,19 @@ impl LegoApp {
                         }
                     }
                 }
+            } else if kind == Kind::Gear {
+                // engrenage vu de dessus : contour denté, moyeu, croix d'axe, trous
+                draw_gear_2d(
+                    &painter,
+                    x0 + w as f32 * cell / 2.0,
+                    y0 + h as f32 * cell / 2.0,
+                    w,
+                    cell,
+                    center,
+                    ang,
+                    color,
+                    is_active,
+                );
             } else {
                 painter.add(egui::Shape::convex_polygon(
                     piece_corners(x0, y0, w, h, cell, center, ang),
@@ -2186,6 +2218,231 @@ impl LegoApp {
     }
 }
 
+/// Remplit un polygone étoilé (contour `rim` autour de `center`) par un
+/// éventail de triangles explicite (Shape::Mesh) — robuste pour les contours
+/// non convexes (engrenages, croix) où le remplissage implicite d'epaint
+/// (éventail depuis le 1er point) produit des secteurs manquants.
+fn fill_star(painter: &egui::Painter, center: Pos2, rim: &[Pos2], color: Color32) {
+    if rim.len() < 3 {
+        return;
+    }
+    let mut mesh = egui::Mesh::default();
+    mesh.vertices.push(egui::epaint::Vertex {
+        pos: center,
+        uv: egui::epaint::WHITE_UV,
+        color,
+    });
+    for p in rim {
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: *p,
+            uv: egui::epaint::WHITE_UV,
+            color,
+        });
+    }
+    let n = rim.len() as u32;
+    for i in 0..n {
+        mesh.indices.extend_from_slice(&[0, 1 + i, 1 + (i + 1) % n]);
+    }
+    painter.add(egui::Shape::Mesh(Arc::new(mesh)));
+}
+
+/// Trace le contour fermé d'un polygone segment par segment. Un seul
+/// Shape::line sur tout le contour créerait des pics « miter » géants aux
+/// angles très aigus (dans le tessellateur epaint, normal/length_sq explose
+/// quand length_sq → 0) — visible sur les valleys des engrenages.
+fn stroke_segments(painter: &egui::Painter, pts: &[Pos2], stroke: Stroke) {
+    for i in 0..pts.len() {
+        let a = pts[i];
+        let b = pts[(i + 1) % pts.len()];
+        painter.add(egui::Shape::line(vec![a, b], stroke));
+    }
+}
+
+/// Remplit un quad par un Mesh explicite (2 triangles). Évite le tessellateur
+/// de chemins epaint (convex_polygon) dont le feathering utilise les normales
+/// miter : aux angles écran très aigus (quad vu presque de profil), la normale
+/// explose (normal/length_sq) et projette des pics parasites de plusieurs
+/// dizaines de pixels.
+fn fill_quad(painter: &egui::Painter, quad: [Pos2; 4], color: Color32) {
+    let mut mesh = egui::Mesh::default();
+    for p in quad {
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: p,
+            uv: egui::epaint::WHITE_UV,
+            color,
+        });
+    }
+    mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+    painter.add(egui::Shape::Mesh(Arc::new(mesh)));
+}
+
+/// Vue de dessus (ou de face) d'un engrenage : contour denté, trous
+/// d'allègement, moyeu central et croix d'axe Technic. `cell` = pixels par
+/// stud, (cx, cy) = centre écran ; rotation plateau (center, ang).
+fn draw_gear_2d(
+    painter: &egui::Painter,
+    cx: f32,
+    cy: f32,
+    n: i32,
+    cell: f32,
+    center: Pos2,
+    ang: f32,
+    color: Color32,
+    is_active: bool,
+) {
+    let g = gear_geom(n);
+    let rot = |lx: f32, ly: f32| -> Pos2 {
+        rotate_pt(egui::pos2(cx + lx * cell, cy + ly * cell), center, ang)
+    };
+    let edge = Stroke::new(1.0_f32, shade(color, -70));
+    let dark = if is_active {
+        Color32::from_rgb(30, 30, 30)
+    } else {
+        Color32::from_rgb(30, 30, 30).linear_multiply(0.25)
+    };
+    // contour denté (éventail explicite depuis le centre)
+    let outline = gear_outline(&g);
+    let rim: Vec<Pos2> = outline.iter().map(|(lx, ly)| rot(*lx, *ly)).collect();
+    fill_star(painter, rot(0.0, 0.0), &rim, color);
+    stroke_segments(painter, &rim, edge);
+    // trous d'allègement
+    for (dx, dy, r) in gear_lightening_holes(n) {
+        let c = rot(dx, dy);
+        painter.circle_filled(c, r * cell, dark);
+        painter.circle_stroke(c, r * cell, Stroke::new(1.0_f32, shade(color, -100)));
+    }
+    // moyeu central
+    let hub: Vec<Pos2> = (0..24)
+        .map(|i| {
+            let t = i as f32 / 24.0 * std::f32::consts::TAU;
+            rot(g.r_hub * t.cos(), g.r_hub * t.sin())
+        })
+        .collect();
+    painter.add(egui::Shape::convex_polygon(hub, shade(color, 20), edge));
+    // croix d'axe Technic
+    let cross = axle_cross(0.09, 0.30);
+    let crim: Vec<Pos2> = cross.iter().map(|(lx, ly)| rot(*lx, *ly)).collect();
+    fill_star(painter, rot(0.0, 0.0), &crim, dark);
+}
+
+/// Rendu 3D (painter iso) d'un engrenage : flanc denté ombré, dessus denté,
+/// trous d'allègement sombres, moyeu surélevé et croix d'axe.
+fn draw_gear_3d(
+    painter: &egui::Painter,
+    p: &Placement,
+    iso: &impl Fn(f32, f32, f32) -> Pos2,
+    c: f32,
+    s: f32,
+) {
+    let (w, _h, _kind) = piece_dims(&p.piece_type, p.rot);
+    let n = w;
+    let g = gear_geom(n);
+    let color = hex_to_color32(color_hex(&p.color));
+    let z0 = p.layer as f32;
+    let z1 = z0 + PLATE_HEIGHT;
+    let hub_top = z1 + STUD_HEIGHT_LAYERS;
+    let cx = p.x as f32 + n as f32 / 2.0;
+    let cy = p.y as f32 + n as f32 / 2.0;
+    let outline = gear_outline(&g);
+    let m = outline.len();
+    let tau = std::f32::consts::TAU;
+    let dark = Color32::from_rgb(30, 30, 30);
+
+    // 1) flanc denté : quads des segments visibles, du plus loin au plus près
+    let mut segs: Vec<(f32, usize)> = Vec::new();
+    for i in 0..m {
+        let (x0, y0) = outline[i];
+        let (x1, y1) = outline[(i + 1) % m];
+        let mx = (x0 + x1) / 2.0;
+        let my = (y0 + y1) / 2.0;
+        let norm = (mx * mx + my * my).sqrt().max(0.0001);
+        let (nx, ny) = (mx / norm, my / norm);
+        let rnx = nx * c - ny * s;
+        let rny = nx * s + ny * c;
+        let depth = rnx + rny;
+        if depth > 0.0 {
+            segs.push((depth, i));
+        }
+    }
+    segs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+    for (depth, i) in segs {
+        let (x0, y0) = outline[i];
+        let (x1, y1) = outline[(i + 1) % m];
+        let dot = depth / 1.4142;
+        let seg_col = shade(color, (-25.0 + 15.0 * dot).round() as i32);
+        let quad = [
+            iso(cx + x0, cy + y0, z0),
+            iso(cx + x1, cy + y1, z0),
+            iso(cx + x1, cy + y1, z1),
+            iso(cx + x0, cy + y0, z1),
+        ];
+        fill_quad(painter, quad, seg_col);
+    }
+
+    // 2) dessus denté (éventail explicite depuis le centre projeté)
+    let rim: Vec<Pos2> = outline
+        .iter()
+        .map(|(lx, ly)| iso(cx + lx, cy + ly, z1))
+        .collect();
+    fill_star(painter, iso(cx, cy, z1), &rim, color);
+    stroke_segments(painter, &rim, Stroke::new(1.0_f32, shade(color, -70)));
+
+    // 3) trous d'allègement (disques sombres sur le dessus)
+    for (dx, dy, r) in gear_lightening_holes(n) {
+        let hrim: Vec<Pos2> = (0..16)
+            .map(|i| {
+                let t = i as f32 / 16.0 * tau;
+                iso(cx + dx + r * t.cos(), cy + dy + r * t.sin(), z1 + 0.002)
+            })
+            .collect();
+        fill_star(painter, iso(cx + dx, cy + dy, z1 + 0.002), &hrim, dark);
+    }
+
+    // 4) moyeu surélevé : flanc visible puis dessus
+    let rh = g.r_hub;
+    const NH: usize = 20;
+    let mut hsegs: Vec<(f32, usize)> = Vec::new();
+    for i in 0..NH {
+        let tm = (i as f32 + 0.5) / NH as f32 * tau;
+        let (nx, ny) = (tm.cos(), tm.sin());
+        let rnx = nx * c - ny * s;
+        let rny = nx * s + ny * c;
+        let depth = rnx + rny;
+        if depth > 0.0 {
+            hsegs.push((depth, i));
+        }
+    }
+    hsegs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+    for (depth, i) in hsegs {
+        let t0 = i as f32 / NH as f32 * tau;
+        let t1 = (i + 1) as f32 / NH as f32 * tau;
+        let dot = depth / 1.4142;
+        let seg_col = shade(color, (-25.0 + 15.0 * dot).round() as i32);
+        let quad = [
+            iso(cx + rh * t0.cos(), cy + rh * t0.sin(), z1),
+            iso(cx + rh * t1.cos(), cy + rh * t1.sin(), z1),
+            iso(cx + rh * t1.cos(), cy + rh * t1.sin(), hub_top),
+            iso(cx + rh * t0.cos(), cy + rh * t0.sin(), hub_top),
+        ];
+        fill_quad(painter, quad, seg_col);
+    }
+    let hrim: Vec<Pos2> = (0..NH)
+        .map(|i| {
+            let t = i as f32 / NH as f32 * tau;
+            iso(cx + rh * t.cos(), cy + rh * t.sin(), hub_top)
+        })
+        .collect();
+    fill_star(painter, iso(cx, cy, hub_top), &hrim, shade(color, 20));
+
+    // 5) croix d'axe sur le moyeu
+    let cross = axle_cross(0.09, 0.30);
+    let crim: Vec<Pos2> = cross
+        .iter()
+        .map(|(lx, ly)| iso(cx + lx, cy + ly, hub_top + 0.002))
+        .collect();
+    fill_star(painter, iso(cx, cy, hub_top + 0.002), &crim, dark);
+}
+
 /// Points d'une ellipse (polygone convexe) pour les vues de face.
 fn ellipse_pts(c: Pos2, rx: f32, ry: f32, n: usize) -> Vec<Pos2> {
     (0..n)
@@ -2248,6 +2505,43 @@ fn draw_piece_front(painter: &egui::Painter, rect: egui::Rect, piece_type: &str,
     let y_bottom = rect.center().y + total_h * s / 2.0;
     let y_top = y_bottom - body_h * s;
     let edge_stroke = Stroke::new(1.0_f32, edge);
+
+    if def.kind == Kind::Gear {
+        // face de l'engrenage (comme l'illustration 2.1) : contour denté,
+        // moyeu, croix d'axe et trous d'allègement
+        let n = def.w;
+        let g = gear_geom(n);
+        let sc = ((rect.width() - 16.0) / (2.0 * g.r_tip))
+            .min((rect.height() - 16.0) / (2.0 * g.r_tip))
+            .min(MAX_S)
+            .max(4.0);
+        let ccx = rect.center().x;
+        let ccy = rect.center().y;
+        let p_at = |lx: f32, ly: f32| egui::pos2(ccx + lx * sc, ccy + ly * sc);
+        let dark = Color32::from_rgb(30, 30, 30);
+        // contour denté (éventail explicite depuis le centre)
+        let outline = gear_outline(&g);
+        let rim: Vec<Pos2> = outline.iter().map(|(lx, ly)| p_at(*lx, *ly)).collect();
+        fill_star(painter, p_at(0.0, 0.0), &rim, col);
+        stroke_segments(painter, &rim, edge_stroke);
+        // trous d'allègement
+        for (dx, dy, r) in gear_lightening_holes(n) {
+            let c = p_at(dx, dy);
+            painter.circle_filled(c, r * sc, shade(col, -170));
+            painter.circle_filled(egui::pos2(c.x, c.y + r * sc * 0.15), r * sc * 0.75, shade(col, -110));
+        }
+        // moyeu central
+        painter.add(egui::Shape::convex_polygon(
+            ellipse_pts(p_at(0.0, 0.0), g.r_hub * sc, g.r_hub * sc, 24),
+            shade(col, 25),
+            edge_stroke,
+        ));
+        // croix d'axe
+        let cross = axle_cross(0.09, 0.30);
+        let crim: Vec<Pos2> = cross.iter().map(|(lx, ly)| p_at(*lx, *ly)).collect();
+        fill_star(painter, p_at(0.0, 0.0), &crim, dark);
+        return;
+    }
 
     if def.kind == Kind::Slope {
         // profil de pente : face haute à gauche, rampe 26,565° vers la droite
@@ -2651,6 +2945,7 @@ impl eframe::App for LegoApp {
                                 ui.selectable_value(&mut self.category, Kind::Slope, "🔺 Sloped Brick");
                                 ui.selectable_value(&mut self.category, Kind::Headlight, "✨ Spéciales");
                                 ui.selectable_value(&mut self.category, Kind::Technic, "🔧 Technic Bar");
+                                ui.selectable_value(&mut self.category, Kind::Gear, "⚙ Engrenages");
                             });
                             // garder la pièce preset sélectionnée dans la catégorie active
                             let indices = category_indices(self.category);
@@ -3101,6 +3396,11 @@ fn draw_piece_3d(
     let (wf, hf) = (w as f32, h as f32);
     let stroke = Stroke::new(1.0_f32, bl(BL_BLACK));
 
+    if kind == Kind::Gear {
+        draw_gear_3d(painter, p, iso, c, s);
+        return;
+    }
+
     if kind == Kind::Round || kind == Kind::RoundPlate {
         // cylindre : segments de côté visibles + ellipse du dessus
         let ccx = x + wf / 2.0;
@@ -3128,17 +3428,13 @@ fn draw_piece_3d(
             let dot = (rnx + rny) / 1.4142;
             let shade_amt = (-25.0 + 15.0 * dot).round() as i32;
             let seg_color = shade(color, shade_amt);
-            let quad = vec![
+            let quad = [
                 iso(ccx + ra * t0.cos(), ccy + rb * t0.sin(), z1),
                 iso(ccx + ra * t1.cos(), ccy + rb * t1.sin(), z1),
                 iso(ccx + ra * t1.cos(), ccy + rb * t1.sin(), z0),
                 iso(ccx + ra * t0.cos(), ccy + rb * t0.sin(), z0),
             ];
-            painter.add(egui::Shape::convex_polygon(
-                quad,
-                seg_color,
-                Stroke::new(0.5_f32, seg_color),
-            ));
+            fill_quad(painter, quad, seg_color);
         }
         // dessus (ellipse)
         let top: Vec<Pos2> = (0..N)

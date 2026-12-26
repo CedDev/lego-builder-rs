@@ -2814,41 +2814,20 @@ impl eframe::App for LegoApp {
                                     }
                                 }
                             });
+                            // Pas de choix de couleur dans le menu Design : la couleur
+                            // vient de l'entrée de stock sélectionnée (selected_color).
+                            // L'outil Recolorer applique cette même couleur.
                             ui.add_space(6.0);
-                            ui.label("Couleur (outil Recolorer)");
-                            egui::Grid::new("color_grid")
-                                .spacing(egui::vec2(4.0, 4.0))
-                                .show(ui, |ui| {
-                                    for (i, (name, hex)) in LEGO_COLORS.iter().enumerate() {
-                                        if i > 0 && i % 7 == 0 {
-                                            ui.end_row();
-                                        }
-                                        let (rect, resp) = ui.allocate_exact_size(
-                                            egui::vec2(28.0, 28.0),
-                                            egui::Sense::click(),
-                                        );
-                                        let resp = resp.on_hover_text(*name);
-                                        ui.painter().rect_filled(
-                                            rect,
-                                            egui::CornerRadius::ZERO,
-                                            hex_to_color32(hex),
-                                        );
-                                        let stroke = if i == self.color_idx {
-                                            Stroke::new(3.0_f32, bl(BL_YELLOW))
-                                        } else {
-                                            Stroke::new(1.0_f32, bl(BL_BLACK))
-                                        };
-                                        ui.painter().rect_stroke(
-                                            rect,
-                                            egui::CornerRadius::ZERO,
-                                            stroke,
-                                            egui::StrokeKind::Middle,
-                                        );
-                                        if resp.clicked() {
-                                            self.color_idx = i;
-                                        }
-                                    }
-                                });
+                            if self.tool == Tool::Recolor {
+                                ui.label(
+                                    egui::RichText::new(
+                                        "Recolorer : applique la couleur de la pièce du stock sélectionnée.",
+                                    )
+                                    .small()
+                                    .italics(),
+                                );
+                                ui.add_space(4.0);
+                            }
 
                             ui.add_space(10.0);
                             ui.label(egui::RichText::new("PIÈCES DU STOCK").strong().small());

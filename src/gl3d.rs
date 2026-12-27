@@ -19,7 +19,7 @@ use glow::HasContext;
 use crate::lego_builder::{
     axle_cross, axle_spec, color_hex, gear_geom, gear_lightening_holes, gear_outline, hole_positions,
     is_tire, piece_def, piece_dims, piece_height, piece_smooth, wheel_holes, wheel_outline, Kind,
-    Placement, GRID_H, GRID_W,
+    Placement, GRID_H, GRID_W, LAYER_IN_STUDS,
 };
 use crate::{
     hex_to_color32, slope_map, BL_LBG, ISO_B, ISO_D, SLOPE_LIP, SLOPE_MAX_DROP,
@@ -585,12 +585,16 @@ fn add_gear(mb: &mut MeshBuilder, p: &Placement, n: i32, z0: f32, z1: f32, col: 
 fn add_axle(mb: &mut MeshBuilder, p: &Placement, z0: f32, col: [f32; 3]) {
     let (w, h, _) = piece_dims(&p.piece_type, p.rot);
     let (diam, stop) = axle_spec(&p.piece_type);
-    let la = diam / 2.0; // demi-envergure des ailerons
+    let la = diam / 2.0; // demi-envergure des ailerons (studs, horizontal)
     let wa = la * 0.38; // demi-épaisseur d'un aileron
     let x = p.x as f32;
     let y = p.y as f32;
     let horizontal = w >= h;
-    let cz = z0 + la; // la tige repose sur son aileron inférieur
+    // section physiquement carrée : la composante verticale (b, en couches)
+    // est convertie depuis les studs (1 couche = 1,2 stud)
+    let zs = 1.0 / LAYER_IN_STUDS;
+    let rz = la * zs; // demi-envergure verticale (couches)
+    let cz = z0 + rz; // la tige repose sur son aileron inférieur
     let cross = axle_cross(wa, la);
     let m = cross.len();
     // centre perpendiculaire (cp) et plage axiale (t0..t1) ; le profil (a, b)
@@ -602,9 +606,9 @@ fn add_axle(mb: &mut MeshBuilder, p: &Placement, z0: f32, col: [f32; 3]) {
     };
     let map = |a: f32, b: f32, t: f32| -> [f32; 3] {
         if horizontal {
-            [t, cp + a, cz + b]
+            [t, cp + a, cz + b * zs]
         } else {
-            [cp + a, t, cz + b]
+            [cp + a, t, cz + b * zs]
         }
     };
     let nmap = |na: f32, nb: f32, nt: f32| -> [f32; 3] {
@@ -619,7 +623,7 @@ fn add_axle(mb: &mut MeshBuilder, p: &Placement, z0: f32, col: [f32; 3]) {
         let (a0, b0) = cross[i];
         let (a1, b1) = cross[(i + 1) % m];
         let da = a1 - a0;
-        let db = b1 - b0;
+        let db = (b1 - b0) * zs; // arête mise à l'échelle verticale
         let len = (da * da + db * db).sqrt().max(1e-6);
         let n = nmap(db / len, -da / len, 0.0); // normale sortante (profil CCW)
         mb.quad(
@@ -669,6 +673,9 @@ fn add_technic(mb: &mut MeshBuilder, p: &Placement, wl: i32, hl: i32, z0: f32, z
     };
     let zc = (z0 + z1) / 2.0;
     let r = 0.3 * wlf.min(hlf); // trou Technic : ⌀ 4,8 mm = 0,6 stud
+    // rayon vertical en couches : 1 couche = 1,2 stud → rz = r / 1,2 pour que
+    // le trou soit physiquement circulaire (⌀ 4,8 mm dans les deux axes)
+    let rz = r / LAYER_IN_STUDS;
     let holes = piece_def(&p.piece_type)
         .map(|d| hole_positions(&d))
         .unwrap_or_default();
@@ -742,21 +749,23 @@ fn add_technic(mb: &mut MeshBuilder, p: &Placement, wl: i32, hl: i32, z0: f32, z
             for i in 0..NR {
                 let t = i as f32 / NR as f32 * tau;
                 let (dy, dz) = (t.cos(), t.sin());
-                ring.push([hy + r * dy, zc + r * dz]);
+                // direction radiale mise à l'échelle : (r·dy en studs, rz·dz en couches)
+                let (ey, ez) = (r * dy, rz * dz);
+                ring.push([hy + ey, zc + ez]);
                 let mut tbest = f32::INFINITY;
-                if dy > 1e-6 {
-                    tbest = tbest.min((ly1 - hy) / dy);
+                if ey > 1e-6 {
+                    tbest = tbest.min((ly1 - hy) / ey);
                 }
-                if dy < -1e-6 {
-                    tbest = tbest.min((ly0 - hy) / dy);
+                if ey < -1e-6 {
+                    tbest = tbest.min((ly0 - hy) / ey);
                 }
-                if dz > 1e-6 {
-                    tbest = tbest.min((z1 - zc) / dz);
+                if ez > 1e-6 {
+                    tbest = tbest.min((z1 - zc) / ez);
                 }
-                if dz < -1e-6 {
-                    tbest = tbest.min((z0 - zc) / dz);
+                if ez < -1e-6 {
+                    tbest = tbest.min((z0 - zc) / ez);
                 }
-                bnd.push([hy + tbest * dy, zc + tbest * dz]);
+                bnd.push([hy + tbest * ey, zc + tbest * ez]);
             }
             for i in 0..NR {
                 let j = (i + 1) % NR;
@@ -780,12 +789,14 @@ fn add_technic(mb: &mut MeshBuilder, p: &Placement, wl: i32, hl: i32, z0: f32, z
             let t0 = i as f32 / NR as f32 * tau;
             let t1 = (i + 1) as f32 / NR as f32 * tau;
             let tm = (t0 + t1) / 2.0;
-            let n_in = map_n(0.0, -tm.cos(), -tm.sin());
+            // normale entrante de l'ellipse : ∝ (cos t / r, sin t / rz) en (y, z),
+            // soit (cos t, sin t · r/rz) après mise à l'échelle par r
+            let n_in = map_n(0.0, -tm.cos(), -tm.sin() * LAYER_IN_STUDS);
             mb.quad(
-                map_pt(0.0, hy + r * t0.cos(), zc + r * t0.sin()),
-                map_pt(0.0, hy + r * t1.cos(), zc + r * t1.sin()),
-                map_pt(wlf, hy + r * t1.cos(), zc + r * t1.sin()),
-                map_pt(wlf, hy + r * t0.cos(), zc + r * t0.sin()),
+                map_pt(0.0, hy + r * t0.cos(), zc + rz * t0.sin()),
+                map_pt(0.0, hy + r * t1.cos(), zc + rz * t1.sin()),
+                map_pt(wlf, hy + r * t1.cos(), zc + rz * t1.sin()),
+                map_pt(wlf, hy + r * t0.cos(), zc + rz * t0.sin()),
                 n_in,
                 col_tube,
             );
@@ -896,6 +907,7 @@ pub fn build_mesh(model: &[Placement]) -> Vec<f32> {
                 add_box(&mut mb, x, y, z0, wf, hf, z1, col);
                 let dark = [col[0] * 0.22, col[1] * 0.22, col[2] * 0.22];
                 let r = 0.2 * wf.min(hf);
+                let rz = r / LAYER_IN_STUDS; // cercle physiquement rond (z en couches)
                 let zc = (z0 + z1) / 2.0;
                 let cxh = x + wf / 2.0;
                 const NH: usize = 20;
@@ -908,8 +920,8 @@ pub fn build_mesh(model: &[Placement]) -> Vec<f32> {
                         let t1 = (i + 1) as f32 / NH as f32 * tau;
                         mb.tri(
                             cc,
-                            [cxh + r * t0.cos(), fy + off, zc + r * t0.sin()],
-                            [cxh + r * t1.cos(), fy + off, zc + r * t1.sin()],
+                            [cxh + r * t0.cos(), fy + off, zc + rz * t0.sin()],
+                            [cxh + r * t1.cos(), fy + off, zc + rz * t1.sin()],
                             [0.0, ny, 0.0],
                             dark,
                         );
@@ -1198,7 +1210,7 @@ mod tests {
                 continue;
             }
             assert!(
-                x >= 2.9 && x <= 4.1 && y >= 2.9 && y <= 13.1 && z >= -0.01 && z <= 0.56,
+                x >= 2.9 && x <= 4.1 && y >= 2.9 && y <= 13.1 && z >= -0.01 && z <= 0.47,
                 "sommet hors emprise axe vertical : ({x:.3}, {y:.3}, {z:.3})"
             );
         }

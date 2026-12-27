@@ -12,6 +12,11 @@ pub const GRID_H: i32 = 20;
 
 pub const BRICK_HEIGHT: f32 = 1.0;
 pub const PLATE_HEIGHT: f32 = 1.0 / 3.0;
+/// Ratio d'unités : 1 couche (hauteur de brique = 9,6 mm) = 1,2 stud (pas de
+/// 8 mm). Les rayons verticaux (axe z, en couches) d'un cercle physiquement
+/// rond doivent être divisés par ce ratio par rapport à son rayon horizontal
+/// (en studs) — sinon le cercle est elliptique (20 % trop haut).
+pub const LAYER_IN_STUDS: f32 = 1.2;
 /// Diamètre d'un axe Technic (⌀ 4,8 mm) en unités « hauteur de brique »
 /// (brique = 9,6 mm = 1,0) : 0,5.
 pub const AXLE_HEIGHT: f32 = 0.5;

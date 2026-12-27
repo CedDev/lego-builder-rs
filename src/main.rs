@@ -277,11 +277,16 @@ fn draw_headlight_3d(
     let r = 0.2 * wlf.min(hlf);
     const N: usize = 20;
     let tau = std::f32::consts::TAU;
+    // cercle physiquement rond : composante z (couches) divisée par 1,2
     let circle = |rad: f32, ly: f32| -> Vec<Pos2> {
         (0..N)
             .map(|i| {
                 let t = i as f32 / N as f32 * tau;
-                pt(wlf / 2.0 + rad * t.cos(), ly, zc + rad * t.sin())
+                pt(
+                    wlf / 2.0 + rad * t.cos(),
+                    ly,
+                    zc + (rad / LAYER_IN_STUDS) * t.sin(),
+                )
             })
             .collect()
     };
@@ -322,7 +327,7 @@ fn draw_headlight_3d(
     }
 
     // faces ±y avec le trou traversant
-    for (ny, lyf, dir) in [(1.0_f32, hlf, -1.0_f32), (-1.0_f32, 0.0_f32, 1.0_f32)] {
+    for (ny, lyf) in [(1.0_f32, hlf), (-1.0_f32, 0.0_f32)] {
         let rnx = -ny * s;
         let rny = ny * c;
         if rnx + rny <= 0.0 {
@@ -340,16 +345,12 @@ fn draw_headlight_3d(
             shade(color, shade_amt),
             stroke,
         ));
-        // trou : void sombre, puis ellipse plus petite décalée vers
-        // l'intérieur (profondeur factice), puis liseré
+        // trou : disque sombre + liseré — même rendu que la vue GPU (pas de
+        // faux cercle de « profondeur » décalé, qui débordait de l'ouverture
+        // et dessinait une tache parasite sur la face)
         painter.add(egui::Shape::convex_polygon(
             circle(r, lyf),
             Color32::from_rgb(30, 30, 30),
-            Stroke::NONE,
-        ));
-        painter.add(egui::Shape::convex_polygon(
-            circle(r * 0.6, lyf + dir * 0.35 * hlf),
-            Color32::from_rgb(12, 12, 12),
             Stroke::NONE,
         ));
         painter.add(egui::Shape::convex_polygon(
@@ -388,6 +389,9 @@ fn draw_technic_3d(
     let stroke = Stroke::new(1.0_f32, bl(BL_BLACK));
     let zc = (z0 + z1) / 2.0;
     let r = 0.3 * wlf.min(hlf); // trou Technic : ⌀ 4,8 mm = 0,6 stud
+    // rayon vertical en couches : 1 couche = 1,2 stud → trou physiquement
+    // circulaire (même ⌀ 4,8 mm en y et en z)
+    let rz = r / LAYER_IN_STUDS;
     let holes = piece_def(&p.piece_type)
         .map(|d| hole_positions(&d))
         .unwrap_or_default();
@@ -423,7 +427,7 @@ fn draw_technic_3d(
             let circle: Vec<Pos2> = (0..20)
                 .map(|i| {
                     let t = i as f32 / 20.0 * tau;
-                    pt(xf, hy + r * t.cos(), zc + r * t.sin())
+                    pt(xf, hy + r * t.cos(), zc + rz * t.sin())
                 })
                 .collect();
             painter.add(egui::Shape::convex_polygon(
@@ -441,7 +445,8 @@ fn draw_technic_3d(
                 let t0 = i as f32 / NW as f32 * tau;
                 let t1 = (i + 1) as f32 / NW as f32 * tau;
                 let tm = (t0 + t1) / 2.0;
-                if !vis(0.0, -tm.cos(), -tm.sin()).0 {
+                // normale entrante de l'ellipse : ∝ (cos t, sin t · r/rz)
+                if !vis(0.0, -tm.cos(), -tm.sin() * LAYER_IN_STUDS).0 {
                     continue;
                 }
                 let wall_col = shade(color, -110); // ombre portée dans le trou
@@ -450,10 +455,10 @@ fn draw_technic_3d(
                 let wd = 0.3_f32;
                 let (xa, xb) = if nx > 0.0 { (wlf - wd, wlf) } else { (0.0, wd) };
                 let quad = vec![
-                    pt(xa, hy + r * t0.cos(), zc + r * t0.sin()),
-                    pt(xa, hy + r * t1.cos(), zc + r * t1.sin()),
-                    pt(xb, hy + r * t1.cos(), zc + r * t1.sin()),
-                    pt(xb, hy + r * t0.cos(), zc + r * t0.sin()),
+                    pt(xa, hy + r * t0.cos(), zc + rz * t0.sin()),
+                    pt(xa, hy + r * t1.cos(), zc + rz * t1.sin()),
+                    pt(xb, hy + r * t1.cos(), zc + rz * t1.sin()),
+                    pt(xb, hy + r * t0.cos(), zc + rz * t0.sin()),
                 ];
                 painter.add(egui::Shape::convex_polygon(
                     quad,
@@ -474,14 +479,15 @@ fn draw_technic_3d(
             }
         }
         for &hy in &holes {
-            rects.push((hy - r, hy + r, z0, zc - r)); // sous le trou
-            rects.push((hy - r, hy + r, zc + r, z1)); // au-dessus du trou
+            rects.push((hy - r, hy + r, z0, zc - rz)); // sous le trou
+            rects.push((hy - r, hy + r, zc + rz, z1)); // au-dessus du trou
             const NS: usize = 24;
             for j in 0..NS {
-                let za = zc - r + 2.0 * r * j as f32 / NS as f32;
-                let zb = za + 2.0 * r / NS as f32;
+                let za = zc - rz + 2.0 * rz * j as f32 / NS as f32;
+                let zb = za + 2.0 * rz / NS as f32;
                 let dz = (za + zb) / 2.0 - zc;
-                let dx = (r * r - dz * dz).max(0.0).sqrt();
+                // cercle physique : (dy/r)² + (dz/rz)² = 1 → dy = r·√(1 − (dz/rz)²)
+                let dx = r * (1.0 - (dz / rz) * (dz / rz)).max(0.0).sqrt();
                 rects.push((hy - r, hy - dx, za, zb)); // à gauche du cercle
                 rects.push((hy + dx, hy + r, za, zb)); // à droite du cercle
             }
@@ -506,7 +512,7 @@ fn draw_technic_3d(
             let circle: Vec<Pos2> = (0..20)
                 .map(|i| {
                     let t = i as f32 / 20.0 * tau;
-                    pt(xf, hy + r * t.cos(), zc + r * t.sin())
+                    pt(xf, hy + r * t.cos(), zc + rz * t.sin())
                 })
                 .collect();
             painter.add(egui::Shape::convex_polygon(
@@ -2634,9 +2640,13 @@ fn draw_axle_3d(
     let x = p.x as f32;
     let y = p.y as f32;
     let horizontal = w >= h;
-    let la = diam / 2.0; // demi-envergure des ailerons
+    let la = diam / 2.0; // demi-envergure des ailerons (studs, horizontal)
     let wa = la * 0.38; // demi-épaisseur d'un aileron
-    let cz = z0 + la; // la tige repose sur son aileron inférieur
+    // section physiquement carrée : composante verticale (couches) convertie
+    // depuis les studs (1 couche = 1,2 stud)
+    let zs = 1.0 / LAYER_IN_STUDS;
+    let rz = la * zs; // demi-envergure verticale (couches)
+    let cz = z0 + rz; // la tige repose sur son aileron inférieur
     let cross = axle_cross(wa, la);
     let m = cross.len();
     // centre perpendiculaire (cp) et plage axiale (t0..t1) ; le profil (a, b)
@@ -2648,9 +2658,9 @@ fn draw_axle_3d(
     };
     let map = |a: f32, b: f32, t: f32| -> [f32; 3] {
         if horizontal {
-            [t, cp + a, cz + b]
+            [t, cp + a, cz + b * zs]
         } else {
-            [cp + a, t, cz + b]
+            [cp + a, t, cz + b * zs]
         }
     };
     // produit scalaire normale · direction de vue (plateau tourné)
@@ -2673,7 +2683,7 @@ fn draw_axle_3d(
         let (a0, b0) = cross[i];
         let (a1, b1) = cross[(i + 1) % m];
         let da = a1 - a0;
-        let db = b1 - b0;
+        let db = (b1 - b0) * zs; // arête mise à l'échelle verticale
         let len = (da * da + db * db).sqrt().max(1e-6);
         let (na, nb) = (db / len, -da / len); // normale sortante (profil CCW)
         let (nx, ny, nz) = if horizontal { (0.0, na, nb) } else { (na, 0.0, nb) };
@@ -2805,8 +2815,9 @@ fn draw_piece_front(painter: &egui::Painter, rect: egui::Rect, piece_type: &str,
         BRICK_H
     };
     let l = def.w.max(def.h) as f32; // longueur de la face visible (en pas)
-    let round = matches!(def.kind, Kind::Round | Kind::RoundPlate | Kind::Headlight);
-    let studs = !def.smooth;
+    let round = matches!(def.kind, Kind::Round | Kind::RoundPlate);
+    // le phare n'a pas de tenon (trou traversant sur les faces ±y)
+    let studs = !def.smooth && def.kind != Kind::Headlight;
     // hauteur totale dessinée : corps + tenons (ou ellipse du cylindre)
     let extra = if round {
         0.18 + if studs { STUD_H } else { 0.0 }
@@ -2925,6 +2936,20 @@ fn draw_piece_front(painter: &egui::Painter, rect: egui::Rect, piece_type: &str,
                 painter.rect_stroke(r, zero, edge_stroke, egui::StrokeKind::Middle);
             }
         }
+        return;
+    }
+
+    if def.kind == Kind::Headlight {
+        // phare vu de face : boîte + trou traversant sombre au centre de la
+        // face (cohérent avec draw_headlight_3d) — pas de tenon
+        let body =
+            egui::Rect::from_min_max(egui::pos2(x0, y_top), egui::pos2(x0 + l * s, y_bottom));
+        painter.rect_filled(body, zero, col);
+        painter.rect_stroke(body, zero, edge_stroke, egui::StrokeKind::Middle);
+        let hr = 0.2 * def.w.min(def.h) as f32 * s;
+        let hc = egui::pos2(x0 + l * s / 2.0, (y_top + y_bottom) / 2.0);
+        painter.circle_filled(hc, hr, Color32::from_rgb(30, 30, 30));
+        painter.circle_stroke(hc, hr, Stroke::new(1.2_f32, shade(col, -40)));
         return;
     }
 

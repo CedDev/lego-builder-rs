@@ -2399,8 +2399,9 @@ fn draw_gear_2d(
 }
 
 /// Vue de dessus d'une tige Technic (Kind::Axle : axe, connecteur, bague) :
-/// fine baguette le long de la grande dimension de l'emprise, sections
-/// cruciformes marquées aux extrémités, disque de butée le cas échéant.
+/// profil en croix (+) vu du dessus — trois bandes longitudinales (aileron
+/// central surélevé plus clair, ailerons latéraux plus sombres), arêtes et
+/// extrémités marquées, butée d'arrêt le cas échéant.
 /// (ox, oy) = coin haut-gauche de l'emprise en pixels (avant rotation
 /// plateau), cell = pixels par stud, (center, ang) = rotation du plateau.
 #[allow(clippy::too_many_arguments)]
@@ -2419,51 +2420,70 @@ fn draw_axle_2d(
 ) {
     let rot = |p: Pos2| rotate_pt(p, center, ang);
     let dark = shade(color, -70);
-    let d = (diam * cell).max(2.0);
+    let la = (diam / 2.0).max(1.0 / cell); // demi-envergure (min 1 px à l'écran)
+    let wa = la * 0.38; // demi-épaisseur d'un aileron
     let horizontal = w >= h;
     let cx = ox + w as f32 * cell / 2.0;
     let cy = oy + h as f32 * cell / 2.0;
-    // corps de la tige (quad convexe -> mesh explicite)
-    let (mn, mx) = if horizontal {
-        (
-            egui::pos2(ox, cy - d / 2.0),
-            egui::pos2(ox + w as f32 * cell, cy + d / 2.0),
-        )
+    // axe de la tige (t0..t1) et centre perpendiculaire (cp)
+    let (t0, t1, cp) = if horizontal {
+        (ox, ox + w as f32 * cell, cy)
     } else {
-        (
-            egui::pos2(cx - d / 2.0, oy),
-            egui::pos2(cx + d / 2.0, oy + h as f32 * cell),
-        )
+        (oy, oy + h as f32 * cell, cx)
     };
-    let quad = [
-        rot(mn),
-        rot(egui::pos2(mx.x, mn.y)),
-        rot(mx),
-        rot(egui::pos2(mn.x, mx.y)),
-    ];
-    fill_quad(painter, quad, color);
-    stroke_segments(painter, &quad, Stroke::new(1.0_f32, dark));
-    // sections cruciformes aux deux extrémités
-    let la = diam / 2.0;
-    let cross = axle_cross(la * 0.38, la);
-    let ends: [(f32, f32); 2] = if horizontal {
-        [(ox + d / 2.0, cy), (ox + w as f32 * cell - d / 2.0, cy)]
-    } else {
-        [(cx, oy + d / 2.0), (cx, oy + h as f32 * cell - d / 2.0)]
+    // bande longitudinale entre u0 et u1 (studs relatifs à cp)
+    let band = |u0: f32, u1: f32, col: Color32| {
+        let (mn, mx) = if horizontal {
+            (egui::pos2(t0, cp + u0 * cell), egui::pos2(t1, cp + u1 * cell))
+        } else {
+            (egui::pos2(cp + u0 * cell, t0), egui::pos2(cp + u1 * cell, t1))
+        };
+        let quad = [
+            rot(mn),
+            rot(egui::pos2(mx.x, mn.y)),
+            rot(mx),
+            rot(egui::pos2(mn.x, mx.y)),
+        ];
+        fill_quad(painter, quad, col);
     };
-    for (ex, ey) in ends {
-        let rim: Vec<Pos2> = cross
-            .iter()
-            .map(|(lx, ly)| rot(egui::pos2(ex + lx * cell, ey + ly * cell)))
-            .collect();
-        fill_star(painter, rot(egui::pos2(ex, ey)), &rim, dark);
+    // trois bandes : ailerons latéraux (plus bas, plus sombres) + central (plus haut)
+    band(-la, -wa, shade(color, -16));
+    band(wa, la, shade(color, -16));
+    band(-wa, wa, shade(color, 14));
+    // arêtes longitudinales et extrémités
+    let line = Stroke::new(1.0_f32, dark);
+    for u in [-la, -wa, wa, la] {
+        let (p0, p1) = if horizontal {
+            (egui::pos2(t0, cp + u * cell), egui::pos2(t1, cp + u * cell))
+        } else {
+            (egui::pos2(cp + u * cell, t0), egui::pos2(cp + u * cell, t1))
+        };
+        painter.line_segment([rot(p0), rot(p1)], line);
     }
-    // butée d'arrêt : disque à la première extrémité
+    for t in [t0, t1] {
+        let (p0, p1) = if horizontal {
+            (egui::pos2(t, cp - la * cell), egui::pos2(t, cp + la * cell))
+        } else {
+            (egui::pos2(cp - la * cell, t), egui::pos2(cp + la * cell, t))
+        };
+        painter.line_segment([rot(p0), rot(p1)], line);
+    }
+    // butée d'arrêt : bande perpendiculaire à la première extrémité
     if stop {
-        let (ex, ey) = ends[0];
-        let c = rot(egui::pos2(ex, ey));
-        painter.circle_filled(c, 0.5 * cell, shade(color, -25));
-        painter.circle_stroke(c, 0.5 * cell, Stroke::new(1.0_f32, dark));
+        let th = 0.16 * cell; // épaisseur de la butée le long de la tige
+        let (mn, mx) = if horizontal {
+            (egui::pos2(t0, cp - 0.5 * cell), egui::pos2(t0 + th, cp + 0.5 * cell))
+        } else {
+            (egui::pos2(cp - 0.5 * cell, t0), egui::pos2(cp + 0.5 * cell, t0 + th))
+        };
+        let quad = [
+            rot(mn),
+            rot(egui::pos2(mx.x, mn.y)),
+            rot(mx),
+            rot(egui::pos2(mn.x, mx.y)),
+        ];
+        fill_quad(painter, quad, shade(color, -30));
+        stroke_segments(painter, &quad, line);
     }
 }
 
@@ -2595,9 +2615,11 @@ fn draw_gear_3d(
     fill_star(painter, iso(cx, cy, hub_top + 0.002), &crim, dark);
 }
 
-/// Rendu 3D (painter iso) d'une tige Technic (Kind::Axle) : boîte allongée
-/// à section carrée le long de la grande dimension, croix d'axe sombre sur
-/// les faces d'extrémité visibles, disque de butée le cas échéant.
+/// Rendu 3D (painter iso) d'une tige Technic (Kind::Axle) : profil en croix
+/// (+) extrudé sur toute la longueur — les ailerons sont visibles tout le
+/// long comme sur un vrai axe Technic. Les faces visibles sont triées en
+/// profondeur (le profil en croix n'est pas convexe : elles peuvent se
+/// chevaucher à l'écran). Butée d'arrêt le cas échéant.
 fn draw_axle_3d(
     painter: &egui::Painter,
     p: &Placement,
@@ -2608,27 +2630,28 @@ fn draw_axle_3d(
     let (w, h, _) = piece_dims(&p.piece_type, p.rot);
     let (diam, stop) = axle_spec(&p.piece_type);
     let color = hex_to_color32(color_hex(&p.color));
-    let dark = Color32::from_rgb(30, 30, 30);
     let z0 = p.layer as f32;
-    let z1 = z0 + AXLE_HEIGHT;
     let x = p.x as f32;
     let y = p.y as f32;
     let horizontal = w >= h;
-    // tige centrée sur le petit côté de l'emprise
-    let (x0, x1, y0, y1) = if horizontal {
-        (
-            x,
-            x + w as f32,
-            y + h as f32 / 2.0 - diam / 2.0,
-            y + h as f32 / 2.0 + diam / 2.0,
-        )
+    let la = diam / 2.0; // demi-envergure des ailerons
+    let wa = la * 0.38; // demi-épaisseur d'un aileron
+    let cz = z0 + la; // la tige repose sur son aileron inférieur
+    let cross = axle_cross(wa, la);
+    let m = cross.len();
+    // centre perpendiculaire (cp) et plage axiale (t0..t1) ; le profil (a, b)
+    // est dans le plan perpendiculaire à la tige : a = horizontal, b = vertical
+    let (cp, t0, t1) = if horizontal {
+        (y + h as f32 / 2.0, x, x + w as f32)
     } else {
-        (
-            x + w as f32 / 2.0 - diam / 2.0,
-            x + w as f32 / 2.0 + diam / 2.0,
-            y,
-            y + h as f32,
-        )
+        (x + w as f32 / 2.0, y, y + h as f32)
+    };
+    let map = |a: f32, b: f32, t: f32| -> [f32; 3] {
+        if horizontal {
+            [t, cp + a, cz + b]
+        } else {
+            [cp + a, t, cz + b]
+        }
     };
     // produit scalaire normale · direction de vue (plateau tourné)
     let view = |nx: f32, ny: f32, nz: f32| -> f32 {
@@ -2636,89 +2659,92 @@ fn draw_axle_3d(
         let rny = nx * s + ny * c;
         rnx + rny + VIEW_Z * nz
     };
-    let side_col = |dot: f32| shade(color, (-25.0 + 15.0 * dot / 1.4142).round() as i32);
-    // faces du parallélépipède (dessous omis) : (dot, quad, couleur)
-    let mut faces: Vec<(f32, [Pos2; 4], Color32)> = vec![
-        (
-            view(0.0, 0.0, 1.0),
-            [iso(x0, y0, z1), iso(x1, y0, z1), iso(x1, y1, z1), iso(x0, y1, z1)],
-            color,
-        ),
-        (
-            view(0.0, -1.0, 0.0),
-            [iso(x0, y0, z0), iso(x1, y0, z0), iso(x1, y0, z1), iso(x0, y0, z1)],
-            side_col(view(0.0, -1.0, 0.0)),
-        ),
-        (
-            view(0.0, 1.0, 0.0),
-            [iso(x0, y1, z0), iso(x1, y1, z0), iso(x1, y1, z1), iso(x0, y1, z1)],
-            side_col(view(0.0, 1.0, 0.0)),
-        ),
-        (
-            view(-1.0, 0.0, 0.0),
-            [iso(x0, y0, z0), iso(x0, y1, z0), iso(x0, y1, z1), iso(x0, y0, z1)],
-            side_col(view(-1.0, 0.0, 0.0)),
-        ),
-        (
-            view(1.0, 0.0, 0.0),
-            [iso(x1, y0, z0), iso(x1, y1, z0), iso(x1, y1, z1), iso(x1, y0, z1)],
-            side_col(view(1.0, 0.0, 0.0)),
-        ),
-    ];
-    // boîte convexe : les faces visibles ne se chevauchent pas à l'écran
-    faces.retain(|(dot, _, _)| *dot > 0.0);
-    for (_, quad, col) in &faces {
-        fill_quad(painter, *quad, *col);
+    // direction de vue monde (vers la caméra) pour le tri en profondeur
+    let (vx, vy) = (c + s, c - s);
+    let depth = |pt: [f32; 3]| pt[0] * vx + pt[1] * vy + pt[2] * VIEW_Z;
+    let face_col = |dot: f32| shade(color, (-18.0 + 22.0 * dot / 1.4142).round() as i32);
+    enum Face {
+        Quad([Pos2; 4], Color32),
+        Cap(Pos2, Vec<Pos2>, Color32),
     }
-    // croix d'axe sur les faces d'extrémité visibles (perpendiculaires à
-    // la grande dimension)
-    let la = 0.45 * AXLE_HEIGHT;
-    let cross = axle_cross(la * 0.38, la);
-    let cz = (z0 + z1) / 2.0;
-    // extrémités le long de la grande dimension
-    let ends: [(f32, f32, f32, f32); 2] = if horizontal {
-        // (coord fixe x, centre y, normale x, -)
-        [(x0, (y0 + y1) / 2.0, -1.0, 0.0), (x1, (y0 + y1) / 2.0, 1.0, 0.0)]
-    } else {
-        [(x0 + (x1 - x0) / 2.0, y0, 0.0, -1.0), (x0 + (x1 - x0) / 2.0, y1, 0.0, 1.0)]
-    };
-    for (ex, ey, nx, ny) in ends {
-        if view(nx, ny, 0.0) <= 0.0 {
+    let mut faces: Vec<(f32, Face)> = Vec::new();
+    // faces latérales : chaque arête du profil extrudée le long de la tige
+    for i in 0..m {
+        let (a0, b0) = cross[i];
+        let (a1, b1) = cross[(i + 1) % m];
+        let da = a1 - a0;
+        let db = b1 - b0;
+        let len = (da * da + db * db).sqrt().max(1e-6);
+        let (na, nb) = (db / len, -da / len); // normale sortante (profil CCW)
+        let (nx, ny, nz) = if horizontal { (0.0, na, nb) } else { (na, 0.0, nb) };
+        let dot = view(nx, ny, nz);
+        if dot <= 0.0 {
             continue;
         }
-        let rim: Vec<Pos2> = if horizontal {
-            cross
-                .iter()
-                .map(|(lx, ly)| iso(ex, ey + lx, cz + ly))
-                .collect()
-        } else {
-            cross
-                .iter()
-                .map(|(lx, ly)| iso(ex + lx, ey, cz + ly))
-                .collect()
-        };
-        fill_star(painter, iso(ex, ey, cz), &rim, dark);
+        let pts = [
+            map(a0, b0, t0),
+            map(a1, b1, t0),
+            map(a1, b1, t1),
+            map(a0, b0, t1),
+        ];
+        let d = pts.iter().map(|q| depth(*q)).sum::<f32>() / 4.0;
+        let quad = [
+            iso(pts[0][0], pts[0][1], pts[0][2]),
+            iso(pts[1][0], pts[1][1], pts[1][2]),
+            iso(pts[2][0], pts[2][1], pts[2][2]),
+            iso(pts[3][0], pts[3][1], pts[3][2]),
+        ];
+        faces.push((d, Face::Quad(quad, face_col(dot))));
     }
-    // butée d'arrêt : petit cylindre à l'extrémité +grand de la tige
+    // faces d'extrémité : éventail du profil en croix (étoilé vu du centre)
+    for (t, nt) in [(t0, -1.0f32), (t1, 1.0f32)] {
+        let (nx, ny, nz) = if horizontal { (nt, 0.0, 0.0) } else { (0.0, nt, 0.0) };
+        let dot = view(nx, ny, nz);
+        if dot <= 0.0 {
+            continue;
+        }
+        let cc = map(0.0, 0.0, t);
+        let rim: Vec<Pos2> = cross
+            .iter()
+            .map(|(a, b)| {
+                let q = map(*a, *b, t);
+                iso(q[0], q[1], q[2])
+            })
+            .collect();
+        faces.push((
+            depth(cc),
+            Face::Cap(iso(cc[0], cc[1], cc[2]), rim, face_col(dot)),
+        ));
+    }
+    // tri loin -> proche puis dessin
+    faces.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+    for (_, f) in &faces {
+        match f {
+            Face::Quad(q, col) => fill_quad(painter, *q, *col),
+            Face::Cap(ctr, rim, col) => fill_star(painter, *ctr, rim, *col),
+        }
+    }
+    // butée d'arrêt : petit cylindre à l'extrémité +grande de la tige
     if stop {
-        let (sx, sy) = if horizontal { (x1, (y0 + y1) / 2.0) } else { ((x0 + x1) / 2.0, y1) };
+        let dark = Color32::from_rgb(30, 30, 30);
+        let (sx, sy) = if horizontal { (t1, cp) } else { (cp, t1) };
         let r = 0.5_f32;
         let zt = z0 + 0.75;
         const NS: usize = 16;
         let tau = std::f32::consts::TAU;
         for i in 0..NS {
-            let t0 = i as f32 / NS as f32 * tau;
-            let t1 = (i + 1) as f32 / NS as f32 * tau;
-            let tm = (t0 + t1) / 2.0;
+            let u0 = i as f32 / NS as f32 * tau;
+            let u1 = (i + 1) as f32 / NS as f32 * tau;
+            let tm = (u0 + u1) / 2.0;
             if view(tm.cos(), tm.sin(), 0.0) <= 0.0 {
                 continue;
             }
             let dot = view(tm.cos(), tm.sin(), 0.0) / 1.4142;
             let quad = [
-                iso(sx + r * t0.cos(), sy + r * t0.sin(), zt),
-                iso(sx + r * t1.cos(), sy + r * t1.sin(), zt),
-                iso(sx + r * t1.cos(), sy + r * t1.sin(), z0),
-                iso(sx + r * t0.cos(), sy + r * t0.sin(), z0),
+                iso(sx + r * u0.cos(), sy + r * u0.sin(), zt),
+                iso(sx + r * u1.cos(), sy + r * u1.sin(), zt),
+                iso(sx + r * u1.cos(), sy + r * u1.sin(), z0),
+                iso(sx + r * u0.cos(), sy + r * u0.sin(), z0),
             ];
             fill_quad(painter, quad, shade(color, (-25.0 + 15.0 * dot).round() as i32));
         }
@@ -2728,7 +2754,11 @@ fn draw_axle_3d(
                 iso(sx + r * t.cos(), sy + r * t.sin(), zt)
             })
             .collect();
-        painter.add(egui::Shape::convex_polygon(top, shade(color, 10), Stroke::new(1.0_f32, dark)));
+        painter.add(egui::Shape::convex_polygon(
+            top,
+            shade(color, 10),
+            Stroke::new(1.0_f32, dark),
+        ));
     }
 }
 
@@ -2842,28 +2872,27 @@ fn draw_piece_front(painter: &egui::Painter, rect: egui::Rect, piece_type: &str,
     }
 
     if def.kind == Kind::Axle {
-        // tige vue de face (comme la photo) : baguette horizontale, sections
-        // cruciformes aux extrémités, disque de butée le cas échéant
+        // tige vue de face : profil en croix (+) — trois bandes longitudinales
+        // (aileron horizontal face à nous, aileron vertical vu de côté en haut
+        // et en bas, plus sombres), butée d'arrêt le cas échéant
         let (diam, stop) = axle_spec(piece_type);
-        let d = (diam * s).max(3.0);
+        let la = (diam / 2.0).max(2.0 / s); // demi-envergure (min 2 px à l'écran)
+        let wa = la * 0.38;
         let cy = (y_top + y_bottom) / 2.0;
-        let bar = egui::Rect::from_min_max(
-            egui::pos2(x0, cy - d / 2.0),
-            egui::pos2(x0 + l * s, cy + d / 2.0),
-        );
-        painter.rect_filled(bar, zero, col);
-        painter.rect_stroke(bar, zero, edge_stroke, egui::StrokeKind::Middle);
-        let la = diam / 2.0;
-        let cross = axle_cross(la * 0.38, la);
-        for ex in [x0 + d / 2.0, x0 + l * s - d / 2.0] {
-            let rim: Vec<Pos2> = cross
-                .iter()
-                .map(|(lx, ly)| egui::pos2(ex + lx * s, cy + ly * s))
-                .collect();
-            fill_star(painter, egui::pos2(ex, cy), &rim, shade(col, -70));
-        }
+        let x_end = x0 + l * s;
+        let band = |zlo: f32, zhi: f32, bcol: Color32| {
+            let r = egui::Rect::from_min_max(
+                egui::pos2(x0, cy - zhi * s),
+                egui::pos2(x_end, cy - zlo * s),
+            );
+            painter.rect_filled(r, zero, bcol);
+            painter.rect_stroke(r, zero, edge_stroke, egui::StrokeKind::Middle);
+        };
+        band(wa, la, shade(col, -14)); // dessus de l'aileron vertical
+        band(-la, -wa, shade(col, -32)); // dessous (ombre)
+        band(-wa, wa, col); // aileron horizontal, face à nous
         if stop {
-            let c = egui::pos2(x0 + d / 2.0, cy);
+            let c = egui::pos2(x0 + la * s, cy);
             painter.circle_filled(c, 0.5 * s, shade(col, -25));
             painter.circle_stroke(c, 0.5 * s, edge_stroke);
         }

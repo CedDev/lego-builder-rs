@@ -19,7 +19,7 @@ use glow::HasContext;
 use crate::lego_builder::{
     axle_cross, axle_spec, color_hex, gear_geom, gear_lightening_holes, gear_outline, hole_positions,
     is_tire, piece_def, piece_dims, piece_height, piece_smooth, wheel_holes, wheel_outline, Kind,
-    Placement, AXLE_HEIGHT, GRID_H, GRID_W,
+    Placement, GRID_H, GRID_W,
 };
 use crate::{
     hex_to_color32, slope_map, BL_LBG, ISO_B, ISO_D, SLOPE_LIP, SLOPE_MAX_DROP,
@@ -579,80 +579,71 @@ fn add_gear(mb: &mut MeshBuilder, p: &Placement, n: i32, z0: f32, z1: f32, col: 
     }
 }
 
-/// Tige Technic (Kind::Axle) en GPU : boîte allongée à section carrée le long
-/// de la grande dimension, croix d'axe sombre sur les faces d'extrémité,
-/// cylindre de butée le cas échéant. Miroir de draw_axle_3d (painter).
+/// Tige Technic (Kind::Axle) en GPU : profil en croix (+) extrudé sur toute
+/// la longueur — les ailerons sont visibles tout le long comme sur un vrai
+/// axe Technic. Butée d'arrêt le cas échéant. Miroir de draw_axle_3d.
 fn add_axle(mb: &mut MeshBuilder, p: &Placement, z0: f32, col: [f32; 3]) {
     let (w, h, _) = piece_dims(&p.piece_type, p.rot);
     let (diam, stop) = axle_spec(&p.piece_type);
-    let z1 = z0 + AXLE_HEIGHT;
+    let la = diam / 2.0; // demi-envergure des ailerons
+    let wa = la * 0.38; // demi-épaisseur d'un aileron
     let x = p.x as f32;
     let y = p.y as f32;
     let horizontal = w >= h;
-    let (x0, x1, y0, y1) = if horizontal {
-        (
-            x,
-            x + w as f32,
-            y + h as f32 / 2.0 - diam / 2.0,
-            y + h as f32 / 2.0 + diam / 2.0,
-        )
-    } else {
-        (
-            x + w as f32 / 2.0 - diam / 2.0,
-            x + w as f32 / 2.0 + diam / 2.0,
-            y,
-            y + h as f32,
-        )
-    };
-    let dark = [col[0] * 0.22, col[1] * 0.22, col[2] * 0.22];
-    // dessus et côtés (dessous omis)
-    mb.quad([x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1], [0.0, 0.0, 1.0], col);
-    mb.quad([x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1], [0.0, -1.0, 0.0], col);
-    mb.quad([x0, y1, z0], [x1, y1, z0], [x1, y1, z1], [x0, y1, z1], [0.0, 1.0, 0.0], col);
-    mb.quad([x0, y0, z0], [x0, y1, z0], [x0, y1, z1], [x0, y0, z1], [-1.0, 0.0, 0.0], col);
-    mb.quad([x1, y0, z0], [x1, y1, z0], [x1, y1, z1], [x1, y0, z1], [1.0, 0.0, 0.0], col);
-    // croix d'axe sombre sur les deux faces d'extrémité (légèrement saillante)
-    let la = 0.45 * AXLE_HEIGHT;
-    let cross = axle_cross(la * 0.38, la);
+    let cz = z0 + la; // la tige repose sur son aileron inférieur
+    let cross = axle_cross(wa, la);
     let m = cross.len();
-    let cz = (z0 + z1) / 2.0;
-    // (coordonnée fixe, centre sur l'autre axe, normale, offset sortant)
-    let ends: [(f32, f32, [f32; 3], f32); 2] = if horizontal {
-        [
-            (x0, (y0 + y1) / 2.0, [-1.0, 0.0, 0.0], -0.002),
-            (x1, (y0 + y1) / 2.0, [1.0, 0.0, 0.0], 0.002),
-        ]
+    // centre perpendiculaire (cp) et plage axiale (t0..t1) ; le profil (a, b)
+    // est dans le plan perpendiculaire à la tige : a = horizontal, b = vertical
+    let (cp, t0, t1) = if horizontal {
+        (y + h as f32 / 2.0, x, x + w as f32)
     } else {
-        // (coordonnée fixe y, centre x, normale, offset sortant)
-        [
-            (y0, (x0 + x1) / 2.0, [0.0, -1.0, 0.0], -0.002),
-            (y1, (x0 + x1) / 2.0, [0.0, 1.0, 0.0], 0.002),
-        ]
+        (x + w as f32 / 2.0, y, y + h as f32)
     };
-    for (efix, ecenter, nrm, off) in ends {
-        let cc = if horizontal {
-            [efix + off, ecenter, cz]
+    let map = |a: f32, b: f32, t: f32| -> [f32; 3] {
+        if horizontal {
+            [t, cp + a, cz + b]
         } else {
-            [ecenter, efix + off, cz]
-        };
+            [cp + a, t, cz + b]
+        }
+    };
+    let nmap = |na: f32, nb: f32, nt: f32| -> [f32; 3] {
+        if horizontal {
+            [nt, na, nb]
+        } else {
+            [na, nt, nb]
+        }
+    };
+    // faces latérales : chaque arête du profil extrudée le long de la tige
+    for i in 0..m {
+        let (a0, b0) = cross[i];
+        let (a1, b1) = cross[(i + 1) % m];
+        let da = a1 - a0;
+        let db = b1 - b0;
+        let len = (da * da + db * db).sqrt().max(1e-6);
+        let n = nmap(db / len, -da / len, 0.0); // normale sortante (profil CCW)
+        mb.quad(
+            map(a0, b0, t0),
+            map(a1, b1, t0),
+            map(a1, b1, t1),
+            map(a0, b0, t1),
+            n,
+            col,
+        );
+    }
+    // faces d'extrémité : éventail du profil en croix (étoilé vu du centre)
+    for (t, nt) in [(t0, -1.0f32), (t1, 1.0f32)] {
+        let n = nmap(0.0, 0.0, nt);
+        let cc = map(0.0, 0.0, t);
         for i in 0..m {
-            let (ax, ay) = cross[i];
-            let (bx, by) = cross[(i + 1) % m];
-            let (pa, pb) = if horizontal {
-                ([efix + off, ecenter + ax, cz + ay], [efix + off, ecenter + bx, cz + by])
-            } else {
-                ([ecenter + ax, efix + off, cz + ay], [ecenter + bx, efix + off, cz + by])
-            };
-            mb.tri(cc, pa, pb, nrm, dark);
+            let (a0, b0) = cross[i];
+            let (a1, b1) = cross[(i + 1) % m];
+            mb.tri(cc, map(a0, b0, t), map(a1, b1, t), n, col);
         }
     }
     // butée d'arrêt : petit cylindre à l'extrémité +grande de la tige
     if stop {
-        let (sx, sy) = if horizontal {
-            (x1, (y0 + y1) / 2.0)
-        } else {
-            ((x0 + x1) / 2.0, y1)
-        };
+        let (sx, sy) = if horizontal { (t1, cp) } else { (cp, t1) };
         add_cylinder(mb, sx, sy, 0.5, 0.5, z0, z0 + 0.75, col);
     }
 }
@@ -1180,7 +1171,7 @@ mod tests {
                 continue;
             }
             assert!(
-                x >= 2.9 && x <= 4.1 && y >= 2.9 && y <= 13.1 && z >= -0.01 && z <= 0.51,
+                x >= 2.9 && x <= 4.1 && y >= 2.9 && y <= 13.1 && z >= -0.01 && z <= 0.56,
                 "sommet hors emprise axe vertical : ({x:.3}, {y:.3}, {z:.3})"
             );
         }

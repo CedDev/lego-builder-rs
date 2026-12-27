@@ -536,9 +536,36 @@ pub struct Placement {
     pub rot: i32,
 }
 
+/// Normalise une rotation autour de z dans {0, 90, 180, 270}.
+pub fn norm_rot(rot: i32) -> i32 {
+    rot.rem_euclid(360) / 90 * 90
+}
+
+/// Mapping local (lx, ly) → décalage plateau pour une rotation autour de z.
+/// wl × hl = emprise locale (non tournée). Vérifié cohérent avec rot_normal.
+pub fn rot_map(prot: i32, wl: f32, hl: f32, lx: f32, ly: f32) -> (f32, f32) {
+    match norm_rot(prot) {
+        90 => (ly, wl - lx),
+        180 => (wl - lx, hl - ly),
+        270 => (hl - ly, lx),
+        _ => (lx, ly),
+    }
+}
+
+/// Rotation d'une normale locale (nx, ny) vers le plateau (composante z
+/// inchangée). Cohérent avec rot_map (même rotation).
+pub fn rot_normal(prot: i32, nx: f32, ny: f32) -> (f32, f32) {
+    match norm_rot(prot) {
+        90 => (ny, -nx),
+        180 => (-nx, -ny),
+        270 => (-ny, nx),
+        _ => (nx, ny),
+    }
+}
+
 pub fn piece_dims(piece_type: &str, rot: i32) -> (i32, i32, Kind) {
     let d = piece_def(piece_type).expect("type de pièce inconnu");
-    if rot == 90 && d.w != d.h {
+    if matches!(norm_rot(rot), 90 | 270) && d.w != d.h {
         (d.h, d.w, d.kind)
     } else {
         (d.w, d.h, d.kind)
@@ -698,6 +725,52 @@ pub fn remove_at(model: &mut Vec<Placement>, x: i32, y: i32, layer: i32) -> Opti
         .iter()
         .position(|p| p.layer == layer && contains(p, x, y))?;
     Some(model.remove(idx))
+}
+
+/// Pivote de +90° autour de z la pièce posée contenant la case (x, y) :
+/// couche active d'abord, puis couches du dessous (comme Recolor).
+/// Retourne Some((index, nouvelle_rotation)) si la nouvelle emprise tient
+/// (dans la grille, sans chevauchement interdit avec les autres pièces),
+/// None sinon (pièce absente ou rotation impossible).
+pub fn rotate_at(
+    model: &mut Vec<Placement>,
+    x: i32,
+    y: i32,
+    layer: i32,
+    grid_w: i32,
+    grid_h: i32,
+) -> Option<(usize, i32)> {
+    let mut target: Option<usize> = None;
+    for l in (0..=layer).rev() {
+        if let Some(idx) = model.iter().position(|p| p.layer == l && contains(p, x, y)) {
+            target = Some(idx);
+            break;
+        }
+    }
+    let idx = target?;
+    let new_rot = norm_rot(model[idx].rot + 90);
+    let (w, h, kind) = piece_dims(&model[idx].piece_type, new_rot);
+    let (px, py, player) = (model[idx].x, model[idx].y, model[idx].layer);
+    if px < 0 || py < 0 || px + w > grid_w || py + h > grid_h {
+        return None; // nouvelle emprise hors grille
+    }
+    // chevauchement avec les autres pièces de la même couche (hors elle-même) ;
+    // même exception pin <-> barre Technic que fits
+    let ok = model.iter().enumerate().all(|(i, q)| {
+        if i == idx || q.layer != player {
+            return true;
+        }
+        let (qw, qh, qkind) = piece_dims(&q.piece_type, q.rot);
+        if !rects_overlap(px, py, w, h, q.x, q.y, qw, qh) {
+            return true;
+        }
+        matches!((kind, qkind), (Kind::Pin, Kind::Technic) | (Kind::Technic, Kind::Pin))
+    });
+    if !ok {
+        return None;
+    }
+    model[idx].rot = new_rot;
+    Some((idx, new_rot))
 }
 
 #[derive(Serialize)]
@@ -1403,5 +1476,100 @@ mod tests {
         assert!(piece_smooth("Plaque ronde lisse 1x1"));
         // piece_dims ne change pas avec le lisse
         assert_eq!(piece_dims("Plaque lisse 2x4", 0), piece_dims("Plaque 2x4", 0));
+    }
+
+    #[test]
+    fn test_rotation_z() {
+        // norm_rot
+        assert_eq!(norm_rot(0), 0);
+        assert_eq!(norm_rot(90), 90);
+        assert_eq!(norm_rot(180), 180);
+        assert_eq!(norm_rot(270), 270);
+        assert_eq!(norm_rot(360), 0);
+        assert_eq!(norm_rot(-90), 270);
+        assert_eq!(norm_rot(450), 90);
+        // piece_dims : 90/270 échangent, 0/180 non
+        assert_eq!(piece_dims("Brique 2x4", 0), (2, 4, Kind::Brick));
+        assert_eq!(piece_dims("Brique 2x4", 90), (4, 2, Kind::Brick));
+        assert_eq!(piece_dims("Brique 2x4", 180), (2, 4, Kind::Brick));
+        assert_eq!(piece_dims("Brique 2x4", 270), (4, 2, Kind::Brick));
+        // rot_map : coins de l'emprise 2x4 (wl=2, hl=4)
+        assert_eq!(rot_map(0, 2.0, 4.0, 0.0, 0.0), (0.0, 0.0));
+        assert_eq!(rot_map(90, 2.0, 4.0, 0.0, 0.0), (0.0, 2.0));
+        assert_eq!(rot_map(90, 2.0, 4.0, 2.0, 4.0), (4.0, 0.0));
+        assert_eq!(rot_map(180, 2.0, 4.0, 0.0, 0.0), (2.0, 4.0));
+        assert_eq!(rot_map(270, 2.0, 4.0, 0.0, 0.0), (4.0, 0.0));
+        assert_eq!(rot_map(270, 2.0, 4.0, 2.0, 4.0), (0.0, 2.0));
+        // rot_normal cohérent avec rot_map (dérivées)
+        assert_eq!(rot_normal(90, 1.0, 0.0), (0.0, -1.0));
+        assert_eq!(rot_normal(90, 0.0, 1.0), (1.0, 0.0));
+        assert_eq!(rot_normal(180, 1.0, 0.0), (-1.0, 0.0));
+        assert_eq!(rot_normal(270, 0.0, 1.0), (-1.0, 0.0));
+        // rotate_at : cycle complet 0→90→180→270→0 sur un pin 1x2
+        let mut model = vec![Placement {
+            id: "p".to_string(),
+            piece_type: "Pin à friction 1x2".to_string(),
+            color: "Rouge".to_string(),
+            x: 5,
+            y: 5,
+            layer: 0,
+            rot: 0,
+        }];
+        for expected in [90, 180, 270, 0] {
+            let (idx, r) = rotate_at(&mut model, 5, 5, 0, GRID_W, GRID_H).unwrap();
+            assert_eq!(idx, 0);
+            assert_eq!(r, expected);
+            assert_eq!(model[0].rot, expected);
+        }
+        // emprise tournée : 1x2 rot 90 → 2x1
+        assert_eq!(piece_dims(&model[0].piece_type, 90), (2, 1, Kind::Pin));
+        // rotation bloquée par un obstacle : barre 1x2 en (0,0) rot 0,
+        // brique en (1,0) → passage à 90° (emprise 2x1) chevaucherait
+        let mut model2 = vec![
+            Placement {
+                id: "a".to_string(),
+                piece_type: "Technic Bar 1x2".to_string(),
+                color: "Rouge".to_string(),
+                x: 0,
+                y: 0,
+                layer: 0,
+                rot: 0,
+            },
+            Placement {
+                id: "b".to_string(),
+                piece_type: "Brique 1x1".to_string(),
+                color: "Bleu".to_string(),
+                x: 1,
+                y: 0,
+                layer: 0,
+                rot: 0,
+            },
+        ];
+        assert!(rotate_at(&mut model2, 0, 0, 0, GRID_W, GRID_H).is_none());
+        assert_eq!(model2[0].rot, 0, "rotation refusée : rot inchangé");
+        // case vide : None
+        assert!(rotate_at(&mut model2, 10, 10, 0, GRID_W, GRID_H).is_none());
+        // pin dans le trou d'une barre : la rotation reste autorisée
+        let mut model3 = vec![
+            Placement {
+                id: "bar".to_string(),
+                piece_type: "Technic Bar 1x4".to_string(),
+                color: "Gris clair".to_string(),
+                x: 0,
+                y: 0,
+                layer: 0,
+                rot: 0,
+            },
+            Placement {
+                id: "pin".to_string(),
+                piece_type: "Pin à friction 1x1".to_string(),
+                color: "Jaune".to_string(),
+                x: 0,
+                y: 1,
+                layer: 0,
+                rot: 90,
+            },
+        ];
+        assert!(rotate_at(&mut model3, 0, 1, 0, GRID_W, GRID_H).is_some());
     }
 }

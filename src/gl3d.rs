@@ -19,7 +19,7 @@ use glow::HasContext;
 use crate::lego_builder::{
     axle_cross, axle_spec, color_hex, gear_geom, gear_lightening_holes, gear_outline, hole_positions,
     is_tire, piece_def, piece_dims, piece_height, piece_smooth, pin_profile, rack_teeth, wheel_holes,
-    wheel_outline, Kind, Placement, GRID_H, GRID_W, LAYER_IN_STUDS, PIN_HEAD_R, PIN_TIP_R,
+    norm_rot, rot_normal, wheel_outline, Kind, Placement, GRID_H, GRID_W, LAYER_IN_STUDS, PIN_HEAD_R, PIN_TIP_R,
     RACK_TOOTH_H, RACK_TOOTH_LEAN, RACK_TOOTH_T,
 };
 use crate::{
@@ -354,16 +354,13 @@ fn add_slope(mb: &mut MeshBuilder, p: &Placement, wl: i32, hl: i32, z0: f32, z1:
     let hlf = hl as f32;
     let prot = p.rot;
     let map_pt = |lx: f32, ly: f32, z: f32| -> [f32; 3] {
-        let (bx, by) = slope_map(p.x, p.y, prot, wl, lx, ly);
+        let (bx, by) = slope_map(p.x, p.y, prot, wl, hl, lx, ly);
         [bx, by, z]
     };
     // les normales locales subissent la même rotation que les positions
     let map_n = |nx: f32, ny: f32, nz: f32| -> [f32; 3] {
-        if prot == 90 {
-            [ny, -nx, nz]
-        } else {
-            [nx, ny, nz]
-        }
+        let (rx, ry) = rot_normal(prot, nx, ny);
+        [rx, ry, nz]
     };
     // dos vertical (normale locale -y)
     mb.quad(
@@ -421,7 +418,7 @@ fn add_slope(mb: &mut MeshBuilder, p: &Placement, wl: i32, hl: i32, z0: f32, z1:
     mb.poly(&right, map_n(1.0, 0.0, 0.0), col);
     // tenons sur le dessus plat
     for sx in 0..wl {
-        let (bx, by) = slope_map(p.x, p.y, prot, wl, sx as f32 + 0.5, 0.5);
+        let (bx, by) = slope_map(p.x, p.y, prot, wl, hl, sx as f32 + 0.5, 0.5);
         add_stud(mb, bx, by, z1, col);
     }
 }
@@ -648,7 +645,9 @@ fn add_axle(mb: &mut MeshBuilder, p: &Placement, z0: f32, col: [f32; 3]) {
     }
     // butée d'arrêt : petit cylindre à l'extrémité +grande de la tige
     if stop {
-        let (sx, sy) = if horizontal { (t1, cp) } else { (cp, t1) };
+        // extrémité basse pour 180/270 (cohérent avec rot_map)
+        let te = if matches!(norm_rot(p.rot), 180 | 270) { t0 } else { t1 };
+        let (sx, sy) = if horizontal { (te, cp) } else { (cp, te) };
         add_cylinder(mb, sx, sy, 0.5, 0.5, z0, z0 + 0.75, col);
     }
 }
@@ -662,15 +661,12 @@ fn add_technic(mb: &mut MeshBuilder, p: &Placement, wl: i32, hl: i32, z0: f32, z
     let hlf = hl as f32;
     let prot = p.rot;
     let map_pt = |lx: f32, ly: f32, z: f32| -> [f32; 3] {
-        let (bx, by) = slope_map(p.x, p.y, prot, wl, lx, ly);
+        let (bx, by) = slope_map(p.x, p.y, prot, wl, hl, lx, ly);
         [bx, by, z]
     };
     let map_n = |nx: f32, ny: f32, nz: f32| -> [f32; 3] {
-        if prot == 90 {
-            [ny, -nx, nz]
-        } else {
-            [nx, ny, nz]
-        }
+        let (rx, ry) = rot_normal(prot, nx, ny);
+        [rx, ry, nz]
     };
     let zc = (z0 + z1) / 2.0;
     let r = 0.3 * wlf.min(hlf); // trou Technic : ⌀ 4,8 mm = 0,6 stud
@@ -811,7 +807,7 @@ fn add_technic(mb: &mut MeshBuilder, p: &Placement, wl: i32, hl: i32, z0: f32, z
     let dark = [col[0] * 0.22, col[1] * 0.22, col[2] * 0.22];
     for sx in 0..wl {
         for sy in 0..hl {
-            let (cx, cy) = slope_map(p.x, p.y, prot, wl, sx as f32 + 0.5, sy as f32 + 0.5);
+            let (cx, cy) = slope_map(p.x, p.y, prot, wl, hl, sx as f32 + 0.5, sy as f32 + 0.5);
             add_hollow_stud(mb, cx, cy, z1, zs, rs, ri, col, dark);
         }
     }
@@ -829,15 +825,12 @@ fn add_pin(mb: &mut MeshBuilder, p: &Placement, wl: i32, hl: i32, z0: f32, col: 
     let zc = z0 + 0.5;
     let prot = p.rot;
     let map_pt = |lx: f32, ly: f32, z: f32| -> [f32; 3] {
-        let (bx, by) = slope_map(p.x, p.y, prot, wl, lx, ly);
+        let (bx, by) = slope_map(p.x, p.y, prot, wl, hl, lx, ly);
         [bx, by, z]
     };
     let map_n = |nx: f32, ny: f32, nz: f32| -> [f32; 3] {
-        if prot == 90 {
-            [ny, -nx, nz]
-        } else {
-            [nx, ny, nz]
-        }
+        let (rx, ry) = rot_normal(prot, nx, ny);
+        [rx, ry, nz]
     };
     let surf = |t: f32, r: f32, th: f32| -> [f32; 3] {
         map_pt(lxc + r * th.cos(), t, zc + (r / LAYER_IN_STUDS) * th.sin())
@@ -891,15 +884,12 @@ fn add_rack(mb: &mut MeshBuilder, p: &Placement, wl: i32, hl: i32, z0: f32, z1: 
     let hlf = hl as f32;
     let prot = p.rot;
     let map_pt = |lx: f32, ly: f32, z: f32| -> [f32; 3] {
-        let (bx, by) = slope_map(p.x, p.y, prot, wl, lx, ly);
+        let (bx, by) = slope_map(p.x, p.y, prot, wl, hl, lx, ly);
         [bx, by, z]
     };
     let map_n = |nx: f32, ny: f32, nz: f32| -> [f32; 3] {
-        if prot == 90 {
-            [ny, -nx, nz]
-        } else {
-            [nx, ny, nz]
-        }
+        let (rx, ry) = rot_normal(prot, nx, ny);
+        [rx, ry, nz]
     };
     // barre : 6 faces
     mb.quad(map_pt(0.0, 0.0, z1), map_pt(wlf, 0.0, z1), map_pt(wlf, hlf, z1), map_pt(0.0, hlf, z1), map_n(0.0, 0.0, 1.0), col);
@@ -1334,6 +1324,7 @@ mod tests {
         }
     }
 }
+
 
 
 

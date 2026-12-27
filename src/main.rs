@@ -107,15 +107,12 @@ fn category_label(kind: Kind) -> &'static str {
     }
 }
 
-/// Mappe des coordonnées locales de pente (descendant vers +y, origine au coin
-/// haut-gauche de l'emprise) vers les coordonnées du plateau.
-/// rot=90 tourne la pente : elle descend alors vers +x.
-fn slope_map(x: i32, y: i32, prot: i32, wl: i32, lx: f32, ly: f32) -> (f32, f32) {
-    if prot == 90 {
-        (x as f32 + ly, y as f32 + wl as f32 - lx)
-    } else {
-        (x as f32 + lx, y as f32 + ly)
-    }
+/// Mappe des coordonnées locales (origine au coin haut-gauche de l'emprise
+/// locale wl × hl) vers les coordonnées du plateau, pour une rotation
+/// autour de z quelconque dans {0, 90, 180, 270} (via rot_map).
+fn slope_map(x: i32, y: i32, prot: i32, wl: i32, hl: i32, lx: f32, ly: f32) -> (f32, f32) {
+    let (ox, oy) = rot_map(prot, wl as f32, hl as f32, lx, ly);
+    (x as f32 + ox, y as f32 + oy)
 }
 
 /// Lèvre avant d'une pente : 1,6 mm / 9,6 mm (1 couche = 1 brique) = 1/6,
@@ -147,7 +144,7 @@ fn slope_faces_3d(
     let wlf = wl as f32;
     let hlf = hl as f32;
     let pt = |lx: f32, ly: f32, z: f32| {
-        let (bx, by) = slope_map(p.x, p.y, p.rot, wl, lx, ly);
+        let (bx, by) = slope_map(p.x, p.y, p.rot, wl, hl, lx, ly);
         iso(bx, by, z)
     };
     vec![
@@ -227,7 +224,7 @@ fn draw_slope_texture_3d(
         return;
     }
     let pt = |lx: f32, ly: f32, z: f32| {
-        let (bx, by) = slope_map(p.x, p.y, p.rot, wl, lx, ly);
+        let (bx, by) = slope_map(p.x, p.y, p.rot, wl, hl, lx, ly);
         iso(bx, by, z)
     };
     // ne texturer que si la rampe est assez grande à l'écran
@@ -271,7 +268,7 @@ fn draw_headlight_3d(
     let wlf = wl as f32;
     let hlf = hl as f32;
     let pt = |lx: f32, ly: f32, z: f32| {
-        let (bx, by) = slope_map(p.x, p.y, p.rot, wl, lx, ly);
+        let (bx, by) = slope_map(p.x, p.y, p.rot, wl, hl, lx, ly);
         iso(bx, by, z)
     };
     let stroke = Stroke::new(1.0_f32, bl(BL_BLACK));
@@ -385,7 +382,7 @@ fn draw_technic_3d(
     let wlf = wl as f32;
     let hlf = hl as f32;
     let pt = |lx: f32, ly: f32, z: f32| {
-        let (bx, by) = slope_map(p.x, p.y, p.rot, wl, lx, ly);
+        let (bx, by) = slope_map(p.x, p.y, p.rot, wl, hl, lx, ly);
         iso(bx, by, z)
     };
     let stroke = Stroke::new(1.0_f32, bl(BL_BLACK));
@@ -401,7 +398,7 @@ fn draw_technic_3d(
 
     // visibilité d'une normale locale : rotation pièce (rot) puis plateau
     let vis = |nx: f32, ny: f32, nz: f32| -> (bool, f32, f32) {
-        let (bx, by) = if p.rot == 90 { (ny, -nx) } else { (nx, ny) };
+        let (bx, by) = rot_normal(p.rot, nx, ny);
         let rnx = bx * c - by * s;
         let rny = bx * s + by * c;
         (rnx + rny + VIEW_Z * nz > 0.0, rnx, rny)
@@ -560,7 +557,7 @@ fn draw_technic_3d(
     for sx in 0..wl {
         for sy in 0..hl {
             let (bx, by) =
-                slope_map(p.x, p.y, p.rot, wl, sx as f32 + 0.5, sy as f32 + 0.5);
+                slope_map(p.x, p.y, p.rot, wl, hl, sx as f32 + 0.5, sy as f32 + 0.5);
             draw_stud_3d(painter, iso, bx, by, z1, color, c, s, true);
         }
     }
@@ -711,7 +708,7 @@ fn draw_piece_preview(
     smooth: bool,
     name: &str,
 ) {
-    let (dw, dh) = if rot == 90 && w != h { (h, w) } else { (w, h) };
+    let (dw, dh) = if matches!(norm_rot(rot), 90 | 270) && w != h { (h, w) } else { (w, h) };
     let max_w = (rect.width() - 16.0).max(10.0);
     let max_h = (rect.height() - 16.0).max(10.0);
     let scale = (max_w / dw as f32).min(max_h / dh as f32).min(22.0_f32);
@@ -755,17 +752,18 @@ fn draw_piece_preview(
             color,
             rect.center(),
             0.0,
+            rot,
         );
         return;
     }
     if kind == Kind::Pin {
         // pin à friction vu de dessus
-        draw_pin_2d(ui.painter(), pr.min.x, pr.min.y, dw, dh, scale, color, rect.center(), 0.0);
+        draw_pin_2d(ui.painter(), pr.min.x, pr.min.y, dw, dh, scale, color, rect.center(), 0.0, rot);
         return;
     }
     if kind == Kind::Rack {
         // crémaillière vue de dessus : barre + dents traversantes
-        draw_rack_2d(ui.painter(), pr.min.x, pr.min.y, dw, dh, scale, color, rect.center(), 0.0);
+        draw_rack_2d(ui.painter(), pr.min.x, pr.min.y, dw, dh, scale, color, rect.center(), 0.0, rot);
         return;
     }
     if kind == Kind::Slope {
@@ -861,10 +859,10 @@ fn draw_piece_preview(
         ));
     } else if kind == Kind::Pin {
         // aperçu pin à friction : emprise + corps (bandes du profil)
-        draw_pin_2d(ui.painter(), pr.min.x, pr.min.y, dw, dh, scale, color, pr.center(), 0.0);
+        draw_pin_2d(ui.painter(), pr.min.x, pr.min.y, dw, dh, scale, color, pr.center(), 0.0, rot);
     } else if kind == Kind::Rack {
         // aperçu crémaillière : rectangle + dents traversantes
-        draw_rack_2d(ui.painter(), pr.min.x, pr.min.y, dw, dh, scale, color, pr.center(), 0.0);
+        draw_rack_2d(ui.painter(), pr.min.x, pr.min.y, dw, dh, scale, color, pr.center(), 0.0, rot);
     } else if kind == Kind::Technic {
         // aperçu brique Technic : rectangle + tenons creux (anneau + trou sombre)
         ui.painter().rect_filled(pr, zero, color);
@@ -973,6 +971,7 @@ enum Tool {
     Add,
     Remove,
     Recolor,
+    Rotate,
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -1349,6 +1348,24 @@ impl LegoApp {
                     ),
                 }
             }
+            Tool::Rotate => {
+                match rotate_at(&mut self.model, x, y, self.layer, GRID_W, GRID_H) {
+                    Some((idx, new_rot)) => {
+                        let name = self.model[idx].piece_type.clone();
+                        self.set_status(
+                            format!("{} pivotée à {}° autour de z", name, new_rot),
+                            false,
+                        );
+                    }
+                    None => {
+                        self.set_status(
+                            "Rotation impossible ici (pièce absente, hors grille ou chevauchement)."
+                                .to_string(),
+                            true,
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -1501,7 +1518,7 @@ impl LegoApp {
                 ]
                 .iter()
                 .map(|(lx, ly)| {
-                    let (bx, by) = slope_map(p.x, p.y, p.rot, wl, *lx, *ly);
+                    let (bx, by) = slope_map(p.x, p.y, p.rot, wl, hl, *lx, *ly);
                     rotate_pt(origin + egui::vec2(bx * cell, by * cell), center, ang)
                 })
                 .collect();
@@ -1526,7 +1543,7 @@ impl LegoApp {
                         for j in 0..nv {
                             let lx = (i as f32 + 0.5) / nu as f32 * wl as f32;
                             let ly = t + (j as f32 + 0.5) / nv as f32 * (hl as f32 - t);
-                            let (bx, by) = slope_map(p.x, p.y, p.rot, wl, lx, ly);
+                            let (bx, by) = slope_map(p.x, p.y, p.rot, wl, hl, lx, ly);
                             let cc =
                                 rotate_pt(origin + egui::vec2(bx * cell, by * cell), center, ang);
                             painter.circle_filled(cc, 1.0, dot_col);
@@ -1536,7 +1553,7 @@ impl LegoApp {
                 // tenons sur le dessus plat (seulement sur la couche active)
                 if is_active {
                     for sx in 0..wl {
-                        let (bx, by) = slope_map(p.x, p.y, p.rot, wl, sx as f32 + 0.5, 0.5);
+                        let (bx, by) = slope_map(p.x, p.y, p.rot, wl, hl, sx as f32 + 0.5, 0.5);
                         let cc = rotate_pt(origin + egui::vec2(bx * cell, by * cell), center, ang);
                         painter.circle(
                             cc,
@@ -1701,14 +1718,14 @@ impl LegoApp {
                 );
             } else if kind == Kind::Pin {
                 // pin à friction vu de dessus
-                draw_pin_2d(&painter, x0, y0, w, h, cell, color, center, ang);
+                draw_pin_2d(&painter, x0, y0, w, h, cell, color, center, ang, p.rot);
             } else if kind == Kind::Rack {
                 // crémaillière vue de dessus : barre + dents traversantes
-                draw_rack_2d(&painter, x0, y0, w, h, cell, color, center, ang);
+                draw_rack_2d(&painter, x0, y0, w, h, cell, color, center, ang, p.rot);
             } else if kind == Kind::Axle {
                 // tige Technic vue de dessus
                 let (diam, stop) = axle_spec(&p.piece_type);
-                draw_axle_2d(&painter, x0, y0, w, h, cell, diam, stop, color, center, ang);
+                draw_axle_2d(&painter, x0, y0, w, h, cell, diam, stop, color, center, ang, p.rot);
             } else {
                 painter.add(egui::Shape::convex_polygon(
                     piece_corners(x0, y0, w, h, cell, center, ang),
@@ -1822,6 +1839,30 @@ impl LegoApp {
                                 piece_corners(x0, y0, w, h, cell, center, ang),
                                 Color32::TRANSPARENT,
                                 Stroke::new(3.0_f32, preview_color),
+                            ));
+                        }
+                    }
+                    Tool::Rotate => {
+                        // aperçu de la future emprise (+90°) de la pièce survolée
+                        let mut found: Option<&Placement> = None;
+                        for l in (0..=self.layer).rev() {
+                            if let Some(p) = self
+                                .model
+                                .iter()
+                                .find(|p| p.layer == l && contains(p, gx, gy))
+                            {
+                                found = Some(p);
+                                break;
+                            }
+                        }
+                        if let Some(p) = found {
+                            let (w, h, _) = piece_dims(&p.piece_type, norm_rot(p.rot + 90));
+                            let x0 = origin.x + p.x as f32 * cell;
+                            let y0 = origin.y + p.y as f32 * cell;
+                            painter.add(egui::Shape::convex_polygon(
+                                piece_corners(x0, y0, w, h, cell, center, ang),
+                                Color32::TRANSPARENT,
+                                Stroke::new(3.0_f32, bl(BL_GREEN)),
                             ));
                         }
                     }
@@ -2442,8 +2483,11 @@ fn draw_pin_2d(
     color: Color32,
     center: Pos2,
     ang: f32,
+    prot: i32,
 ) {
     let rot = |p: Pos2| rotate_pt(p, center, ang);
+    // 180/270 : l'axe est mirroré (tête à l'autre extrémité)
+    let flip = matches!(norm_rot(prot), 180 | 270);
     painter.add(egui::Shape::convex_polygon(
         piece_corners(ox, oy, w, h, cell, center, ang),
         color,
@@ -2457,6 +2501,7 @@ fn draw_pin_2d(
     for win in prof.windows(2) {
         let (t1, r1) = win[0];
         let (t2, r2) = win[1];
+        let (t1, t2) = if flip { (len - t2, len - t1) } else { (t1, t2) };
         let r = r1.max(r2) * cell;
         let (a, b) = if axis_y {
             (
@@ -2500,11 +2545,11 @@ fn draw_pin_3d(
     let lxc = wlf / 2.0;
     let zc = z0 + 0.5; // mi-hauteur de couche = axe des trous Technic
     let map3 = |lx: f32, ly: f32, z: f32| -> [f32; 3] {
-        let (bx, by) = slope_map(p.x, p.y, p.rot, wl, lx, ly);
+        let (bx, by) = slope_map(p.x, p.y, p.rot, wl, hl, lx, ly);
         [bx, by, z]
     };
     let view = |nx: f32, ny: f32, nz: f32| -> f32 {
-        let (nx, ny, nz) = if p.rot == 90 { (ny, -nx, nz) } else { (nx, ny, nz) };
+        let (nx, ny) = rot_normal(p.rot, nx, ny);
         let rnx = nx * c - ny * s;
         let rny = nx * s + ny * c;
         rnx + rny + VIEW_Z * nz
@@ -2605,8 +2650,10 @@ fn draw_rack_2d(
     color: Color32,
     center: Pos2,
     ang: f32,
+    prot: i32,
 ) {
     let rot = |p: Pos2| rotate_pt(p, center, ang);
+    let flip = matches!(norm_rot(prot), 180 | 270);
     painter.add(egui::Shape::convex_polygon(
         piece_corners(ox, oy, w, h, cell, center, ang),
         color,
@@ -2617,15 +2664,20 @@ fn draw_rack_2d(
     let len = if horizontal { w } else { h } as f32;
     let band = shade(color, -45);
     for y in rack_teeth(len) {
+        let (y0, y1) = if flip {
+            (len - y - RACK_TOOTH_T, len - y)
+        } else {
+            (y, y + RACK_TOOTH_T)
+        };
         let (a, b) = if horizontal {
             (
-                egui::pos2(ox + y * cell, oy),
-                egui::pos2(ox + (y + RACK_TOOTH_T) * cell, oy + h as f32 * cell),
+                egui::pos2(ox + y0 * cell, oy),
+                egui::pos2(ox + y1 * cell, oy + h as f32 * cell),
             )
         } else {
             (
-                egui::pos2(ox, oy + y * cell),
-                egui::pos2(ox + w as f32 * cell, oy + (y + RACK_TOOTH_T) * cell),
+                egui::pos2(ox, oy + y0 * cell),
+                egui::pos2(ox + w as f32 * cell, oy + y1 * cell),
             )
         };
         let quad = [
@@ -2657,8 +2709,10 @@ fn draw_axle_2d(
     color: Color32,
     center: Pos2,
     ang: f32,
+    prot: i32,
 ) {
     let rot = |p: Pos2| rotate_pt(p, center, ang);
+    let flip = matches!(norm_rot(prot), 180 | 270);
     let dark = shade(color, -70);
     let la = (diam / 2.0).max(1.0 / cell); // demi-envergure (min 1 px à l'écran)
     let wa = la * 0.38; // demi-épaisseur d'un aileron
@@ -2711,10 +2765,11 @@ fn draw_axle_2d(
     // butée d'arrêt : bande perpendiculaire à la première extrémité
     if stop {
         let th = 0.16 * cell; // épaisseur de la butée le long de la tige
+        let ts = if flip { t1 - th } else { t0 }; // 180/270 : butée à l'autre bout
         let (mn, mx) = if horizontal {
-            (egui::pos2(t0, cp - 0.5 * cell), egui::pos2(t0 + th, cp + 0.5 * cell))
+            (egui::pos2(ts, cp - 0.5 * cell), egui::pos2(ts + th, cp + 0.5 * cell))
         } else {
-            (egui::pos2(cp - 0.5 * cell, t0), egui::pos2(cp + 0.5 * cell, t0 + th))
+            (egui::pos2(cp - 0.5 * cell, ts), egui::pos2(cp + 0.5 * cell, ts + th))
         };
         let quad = [
             rot(mn),
@@ -2874,12 +2929,12 @@ fn draw_rack_3d(
     let wlf = wl as f32;
     let hlf = hl as f32;
     let map3 = |lx: f32, ly: f32, z: f32| -> [f32; 3] {
-        let (bx, by) = slope_map(p.x, p.y, p.rot, wl, lx, ly);
+        let (bx, by) = slope_map(p.x, p.y, p.rot, wl, hl, lx, ly);
         [bx, by, z]
     };
     // normale locale → plateau (rotation pièce) puis caméra
     let view = |nx: f32, ny: f32, nz: f32| -> f32 {
-        let (nx, ny, nz) = if p.rot == 90 { (ny, -nx, nz) } else { (nx, ny, nz) };
+        let (nx, ny) = rot_normal(p.rot, nx, ny);
         let rnx = nx * c - ny * s;
         let rny = nx * s + ny * c;
         rnx + rny + VIEW_Z * nz
@@ -3047,9 +3102,11 @@ fn draw_axle_3d(
         }
     }
     // butée d'arrêt : petit cylindre à l'extrémité +grande de la tige
+    // (extrémité basse pour 180/270, cohérent avec rot_map)
     if stop {
         let dark = Color32::from_rgb(30, 30, 30);
-        let (sx, sy) = if horizontal { (t1, cp) } else { (cp, t1) };
+        let te = if matches!(norm_rot(p.rot), 180 | 270) { t0 } else { t1 };
+        let (sx, sy) = if horizontal { (te, cp) } else { (cp, te) };
         let r = 0.5_f32;
         let zt = z0 + 0.75;
         const NS: usize = 16;
@@ -3382,7 +3439,7 @@ fn draw_piece_front(painter: &egui::Painter, rect: egui::Rect, piece_type: &str,
 impl eframe::App for LegoApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // l'outil recolorer n'existe qu'en vue 2D
-        if self.view_3d && self.tool == Tool::Recolor {
+        if self.view_3d && matches!(self.tool, Tool::Recolor | Tool::Rotate) {
             self.tool = Tool::Add;
         }
         // ----- Barre du haut : titre, vue, rotation, onglets, panneaux repliables -----
@@ -3569,6 +3626,14 @@ impl eframe::App for LegoApp {
                                     {
                                         self.tool = Tool::Recolor;
                                     }
+                                    let rot_fill = if self.tool == Tool::Rotate { bl(BL_GREEN) } else { idle };
+                                    if ui
+                                        .add_sized([105.0, 34.0], egui::Button::new("🔄 Pivoter").fill(rot_fill))
+                                        .on_hover_text("Clic sur une pièce posée : +90° autour de z (0→90→180→270→0)")
+                                        .clicked()
+                                    {
+                                        self.tool = Tool::Rotate;
+                                    }
                                 }
                             });
                             // Pas de choix de couleur dans le menu Design : la couleur
@@ -3579,6 +3644,16 @@ impl eframe::App for LegoApp {
                                 ui.label(
                                     egui::RichText::new(
                                         "Recolorer : applique la couleur de la pièce du stock sélectionnée.",
+                                    )
+                                    .small()
+                                    .italics(),
+                                );
+                                ui.add_space(4.0);
+                            }
+                            if self.tool == Tool::Rotate {
+                                ui.label(
+                                    egui::RichText::new(
+                                        "Pivoter : clic sur une pièce posée → +90° autour de z (0→90→180→270→0).",
                                     )
                                     .small()
                                     .italics(),
@@ -4276,7 +4351,7 @@ fn draw_piece_3d(
         // surface texturée de la rampe (pointillés)
         draw_slope_texture_3d(painter, p, d.w, d.h, z0, z1, color, iso, c, s, cell);
         for sx in 0..d.w {
-            let (bx, by) = slope_map(p.x, p.y, p.rot, d.w, sx as f32 + 0.5, 0.5);
+            let (bx, by) = slope_map(p.x, p.y, p.rot, d.w, d.h, sx as f32 + 0.5, 0.5);
             draw_stud_3d(painter, iso, bx, by, z1, color, c, s, false);
         }
     } else if !smooth {

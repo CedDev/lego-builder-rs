@@ -889,8 +889,35 @@ pub fn build_mesh(model: &[Placement]) -> Vec<f32> {
             Kind::Axle => {
                 add_axle(&mut mb, p, z0, col);
             }
+            Kind::Headlight => {
+                // phare : boîte + trou traversant simulé par un disque sombre sur
+                // les faces ±y (miroir de draw_headlight_3d) — pas de tenon,
+                // comme les autres vues
+                add_box(&mut mb, x, y, z0, wf, hf, z1, col);
+                let dark = [col[0] * 0.22, col[1] * 0.22, col[2] * 0.22];
+                let r = 0.2 * wf.min(hf);
+                let zc = (z0 + z1) / 2.0;
+                let cxh = x + wf / 2.0;
+                const NH: usize = 20;
+                let tau = std::f32::consts::TAU;
+                for (fy, ny) in [(y, -1.0f32), (y + hf, 1.0f32)] {
+                    let off = if ny > 0.0 { 0.002 } else { -0.002 };
+                    let cc = [cxh, fy + off, zc];
+                    for i in 0..NH {
+                        let t0 = i as f32 / NH as f32 * tau;
+                        let t1 = (i + 1) as f32 / NH as f32 * tau;
+                        mb.tri(
+                            cc,
+                            [cxh + r * t0.cos(), fy + off, zc + r * t0.sin()],
+                            [cxh + r * t1.cos(), fy + off, zc + r * t1.sin()],
+                            [0.0, ny, 0.0],
+                            dark,
+                        );
+                    }
+                }
+            }
             _ => {
-                // Briques, plaques, phares : boîte + tenons pleins
+                // Briques et plaques : boîte + tenons pleins
                 add_box(&mut mb, x, y, z0, wf, hf, z1, col);
                 if !smooth {
     for sx in 0..w {
@@ -1177,3 +1204,5 @@ mod tests {
         }
     }
 }
+
+

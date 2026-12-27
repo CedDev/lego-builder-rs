@@ -2781,7 +2781,7 @@ fn ellipse_pts(c: Pos2, rx: f32, ry: f32, n: usize) -> Vec<Pos2> {
 /// cylindre (ellipse du dessus + tenon central), pentes de profil.
 fn draw_piece_front(painter: &egui::Painter, rect: egui::Rect, piece_type: &str, color_name: &str) {
     const STUD_D: f32 = 0.6; // diamètre tenon (en pas)
-    const STUD_H: f32 = 0.22; // hauteur du tenon vue de face
+    const STUD_H: f32 = 0.225; // hauteur du tenon vue de face : 1,8 mm / 8 mm
     const BRICK_H: f32 = 1.2;
     const PLATE_H: f32 = 0.4;
     const HOLE_D: f32 = 0.6;

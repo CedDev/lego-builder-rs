@@ -33,6 +33,10 @@ pub enum Kind {
     Gear,
     /// Axe / connecteur Technic : tige horizontale à section cruciforme
     Axle,
+    /// Crémaillière Technic (gear rack) : barre 1 stud de large avec une
+    /// rangée de dents inclinées sur le dessus (pas 0,4 stud = module LEGO,
+    /// s'engrène avec les engrenages)
+    Rack,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -120,6 +124,11 @@ pub const PIECES: &[(&str, PieceDef)] = &[
     ("Bague Technic", PieceDef { w: 1, h: 1, kind: Kind::Axle, smooth: false, stud_holes: false }),
     ("Pneu Technic", PieceDef { w: 2, h: 2, kind: Kind::RoundPlate, smooth: true, stud_holes: false }),
     ("Roue Technic", PieceDef { w: 3, h: 3, kind: Kind::Gear, smooth: true, stud_holes: false }),
+    // crémaillères Technic (gear racks) : dents au pas de 0,4 stud (10 dents / 4 studs)
+    ("Crémaillière 1x4", PieceDef { w: 1, h: 4, kind: Kind::Rack, smooth: true, stud_holes: false }),
+    ("Crémaillière 1x8", PieceDef { w: 1, h: 8, kind: Kind::Rack, smooth: true, stud_holes: false }),
+    ("Crémaillière 1x10", PieceDef { w: 1, h: 10, kind: Kind::Rack, smooth: true, stud_holes: false }),
+    ("Crémaillière 1x16", PieceDef { w: 1, h: 16, kind: Kind::Rack, smooth: true, stud_holes: false }),
 ];
 
 pub fn color_hex(name: &str) -> &'static str {
@@ -138,11 +147,13 @@ pub fn piece_def(piece_type: &str) -> Option<PieceDef> {
         .or_else(|| parse_piece_name(piece_type))?;
     // les règles de catégorie s'appliquent partout (ex. largeur Technic = 1)
     let (w, h) = apply_category_rules(d.kind, d.w, d.h);
+    // une crémaillière n'a jamais de tenons (le dessus porte les dents)
+    let smooth = d.smooth || d.kind == Kind::Rack;
     Some(PieceDef {
         w,
         h,
         kind: d.kind,
-        smooth: d.smooth,
+        smooth,
         stud_holes: d.stud_holes,
     })
 }
@@ -159,6 +170,7 @@ pub fn kind_prefix(kind: Kind) -> &'static str {
         Kind::Technic => "Technic Bar",
         Kind::Gear => "Engrenage",
         Kind::Axle => "Axe Technic",
+        Kind::Rack => "Crémaillière",
     }
 }
 
@@ -201,6 +213,7 @@ fn parse_piece_name(name: &str) -> Option<PieceDef> {
         "Phare" => Kind::Headlight,
         "Technic" | "Technic Bar" => Kind::Technic,
         "Engrenage" => Kind::Gear,
+        "Crémaillière" => Kind::Rack,
         "Axe" | "Axe Technic" | "Connecteur" | "Connecteur Technic" | "Bague" | "Bague Technic" => {
             Kind::Axle
         }
@@ -242,6 +255,13 @@ pub fn category_rules(kind: Kind) -> CategoryRules {
         },
         // axes et connecteurs : largeur bloquée à 1 stud (tige)
         Kind::Axle => CategoryRules {
+            lock_width: Some(1),
+            lock_length: None,
+            side_holes: false,
+            hollow_studs: false,
+        },
+        // crémaillères : largeur bloquée à 1 stud (barre), longueur libre
+        Kind::Rack => CategoryRules {
             lock_width: Some(1),
             lock_length: None,
             side_holes: false,
@@ -395,6 +415,29 @@ pub fn axle_spec(name: &str) -> (f32, bool) {
     } else {
         (0.55, false)
     }
+}
+
+/// Pas des dents d'une crémaillière Technic : 0,4 stud (3,2 mm) — 10 dents
+/// sur 4 studs (rack 3743), soit le module des engrenages LEGO (rayon
+/// primitif = dents/16 studs → pas circulaire ≈ π/8 stud).
+pub const RACK_PITCH: f32 = 0.4;
+/// Épaisseur d'une dent à la base (studs, le long de la barre).
+pub const RACK_TOOTH_T: f32 = 0.16;
+/// Hauteur d'une dent au-dessus du dessus de la barre (couches).
+pub const RACK_TOOTH_H: f32 = 0.45;
+/// Inclinaison d'une dent : décalage du sommet vers +y (studs).
+pub const RACK_TOOTH_LEAN: f32 = 0.12;
+
+/// Bords avant (y local) des dents d'une crémaillière de longueur `len`
+/// studs. Le bloc de dents est centré sur la barre en tenant compte de
+/// l'inclinaison (le sommet de la dernière dent ne doit pas déborder).
+/// Profil d'une dent (plan y-z, extrudé sur toute la largeur) :
+/// base (y, z1) → (y+T, z1), sommet (y+lean, z1+H) → (y+T+lean, z1+H).
+pub fn rack_teeth(len: f32) -> Vec<f32> {
+    let count = (len / RACK_PITCH).floor().max(1.0) as usize;
+    let block = (count - 1) as f32 * RACK_PITCH + RACK_TOOTH_T + RACK_TOOTH_LEAN;
+    let start = (len - block) / 2.0;
+    (0..count).map(|k| start + k as f32 * RACK_PITCH).collect()
 }
 
 /// Vrai pour un pneu (anneau avec trou central) — nom commençant par « Pneu ».
@@ -962,6 +1005,22 @@ mod tests {
         assert_eq!(axle_spec("Bague Technic"), (1.0, false));
         assert_eq!(axle_spec("Axe avec butée"), (0.55, true));
         assert_eq!(kind_prefix(Kind::Axle), "Axe Technic");
+        assert_eq!(kind_prefix(Kind::Rack), "Crémaillière");
+        // crémaillière : presets, parsing taille libre, largeur bloquée à 1
+        assert_eq!(piece_dims("Crémaillière 1x8", 0), (1, 8, Kind::Rack));
+        assert_eq!(piece_dims("Crémaillière 1x8", 90), (8, 1, Kind::Rack));
+        let d = piece_def("Crémaillière 3x5").unwrap(); // largeur bloquée → 1x5
+        assert_eq!((d.w, d.h, d.kind), (1, 5, Kind::Rack));
+        assert!(d.smooth, "une crémaillière n'a jamais de tenons");
+        assert_eq!(piece_height(Kind::Rack), BRICK_HEIGHT);
+        // dents : pas de 0,4 stud → 10 dents sur 4 studs (rack 3743)
+        let teeth = rack_teeth(4.0);
+        assert_eq!(teeth.len(), 10);
+        assert!((teeth[1] - teeth[0] - RACK_PITCH).abs() < 1e-6);
+        // le bloc de dents (inclinaison comprise) reste dans l'emprise
+        let last_top_back = teeth[teeth.len() - 1] + RACK_TOOTH_T + RACK_TOOTH_LEAN;
+        assert!(teeth[0] >= 0.0 && last_top_back <= 4.0);
+        assert_eq!(rack_teeth(8.0).len(), 20);
         // pneu : plaque ronde lisse 2x2 avec trou central
         let d = piece_def("Pneu Technic").unwrap();
         assert_eq!((d.w, d.h, d.kind), (2, 2, Kind::RoundPlate));

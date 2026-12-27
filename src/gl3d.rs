@@ -18,8 +18,8 @@ use glow::HasContext;
 
 use crate::lego_builder::{
     axle_cross, axle_spec, color_hex, gear_geom, gear_lightening_holes, gear_outline, hole_positions,
-    is_tire, piece_def, piece_dims, piece_height, piece_smooth, wheel_holes, wheel_outline, Kind,
-    Placement, GRID_H, GRID_W, LAYER_IN_STUDS,
+    is_tire, piece_def, piece_dims, piece_height, piece_smooth, rack_teeth, wheel_holes, wheel_outline,
+    Kind, Placement, GRID_H, GRID_W, LAYER_IN_STUDS, RACK_TOOTH_H, RACK_TOOTH_LEAN, RACK_TOOTH_T,
 };
 use crate::{
     hex_to_color32, slope_map, BL_LBG, ISO_B, ISO_D, SLOPE_LIP, SLOPE_MAX_DROP,
@@ -816,6 +816,47 @@ fn add_technic(mb: &mut MeshBuilder, p: &Placement, wl: i32, hl: i32, z0: f32, z
     }
 }
 
+/// Crémaillière (Kind::Rack) en GPU : barre + dents inclinées sur le dessus
+/// (même géométrie que draw_rack_3d ; enroulement des quads calqué sur
+/// add_box pour rester cohérent avec front_face CW).
+fn add_rack(mb: &mut MeshBuilder, p: &Placement, wl: i32, hl: i32, z0: f32, z1: f32, col: [f32; 3]) {
+    let wlf = wl as f32;
+    let hlf = hl as f32;
+    let prot = p.rot;
+    let map_pt = |lx: f32, ly: f32, z: f32| -> [f32; 3] {
+        let (bx, by) = slope_map(p.x, p.y, prot, wl, lx, ly);
+        [bx, by, z]
+    };
+    let map_n = |nx: f32, ny: f32, nz: f32| -> [f32; 3] {
+        if prot == 90 {
+            [ny, -nx, nz]
+        } else {
+            [nx, ny, nz]
+        }
+    };
+    // barre : 6 faces
+    mb.quad(map_pt(0.0, 0.0, z1), map_pt(wlf, 0.0, z1), map_pt(wlf, hlf, z1), map_pt(0.0, hlf, z1), map_n(0.0, 0.0, 1.0), col);
+    mb.quad(map_pt(0.0, 0.0, z0), map_pt(wlf, 0.0, z0), map_pt(wlf, hlf, z0), map_pt(0.0, hlf, z0), map_n(0.0, 0.0, -1.0), col);
+    mb.quad(map_pt(wlf, 0.0, z0), map_pt(wlf, hlf, z0), map_pt(wlf, hlf, z1), map_pt(wlf, 0.0, z1), map_n(1.0, 0.0, 0.0), col);
+    mb.quad(map_pt(0.0, 0.0, z0), map_pt(0.0, hlf, z0), map_pt(0.0, hlf, z1), map_pt(0.0, 0.0, z1), map_n(-1.0, 0.0, 0.0), col);
+    mb.quad(map_pt(0.0, hlf, z0), map_pt(wlf, hlf, z0), map_pt(wlf, hlf, z1), map_pt(0.0, hlf, z1), map_n(0.0, 1.0, 0.0), col);
+    mb.quad(map_pt(0.0, 0.0, z0), map_pt(wlf, 0.0, z0), map_pt(wlf, 0.0, z1), map_pt(0.0, 0.0, z1), map_n(0.0, -1.0, 0.0), col);
+    // dents : prisme au profil paraléllogramme incliné vers +y local
+    let (t, h, lean) = (RACK_TOOTH_T, RACK_TOOTH_H, RACK_TOOTH_LEAN);
+    let nl = (h * h + lean * lean).sqrt();
+    let (nfy, nfz) = (-h / nl, lean / nl); // face avant (vers −y, inclinée haut)
+    let (nby, nbz) = (h / nl, -lean / nl); // face arrière (vers +y, inclinée bas)
+    for y in rack_teeth(hlf) {
+        let (ya, yb, yc, yd) = (y, y + t, y + lean, y + t + lean);
+        let (zt, zb) = (z1 + h, z1);
+        mb.quad(map_pt(0.0, ya, zb), map_pt(wlf, ya, zb), map_pt(wlf, yc, zt), map_pt(0.0, yc, zt), map_n(0.0, nfy, nfz), col);
+        mb.quad(map_pt(0.0, yb, zb), map_pt(wlf, yb, zb), map_pt(wlf, yd, zt), map_pt(0.0, yd, zt), map_n(0.0, nby, nbz), col);
+        mb.quad(map_pt(0.0, yc, zt), map_pt(wlf, yc, zt), map_pt(wlf, yd, zt), map_pt(0.0, yd, zt), map_n(0.0, 0.0, 1.0), col);
+        mb.quad(map_pt(0.0, ya, zb), map_pt(0.0, yb, zb), map_pt(0.0, yd, zt), map_pt(0.0, yc, zt), map_n(-1.0, 0.0, 0.0), col);
+        mb.quad(map_pt(wlf, ya, zb), map_pt(wlf, yb, zb), map_pt(wlf, yd, zt), map_pt(wlf, yc, zt), map_n(1.0, 0.0, 0.0), col);
+    }
+}
+
 /// Maillage complet de la scène (plateau + modèle), en coordonnées plateau :
 /// x/y en studs, z en hauteurs de brique (comme la vue painter).
 pub fn build_mesh(model: &[Placement]) -> Vec<f32> {
@@ -892,6 +933,11 @@ pub fn build_mesh(model: &[Placement]) -> Vec<f32> {
             Kind::Technic => {
                 if let Some(d) = piece_def(&p.piece_type) {
                     add_technic(&mut mb, p, d.w, d.h, z0, z1, col);
+                }
+            }
+            Kind::Rack => {
+                if let Some(d) = piece_def(&p.piece_type) {
+                    add_rack(&mut mb, p, d.w, d.h, z0, z1, col);
                 }
             }
             Kind::Gear => {
@@ -1216,5 +1262,6 @@ mod tests {
         }
     }
 }
+
 
 

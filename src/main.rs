@@ -102,6 +102,7 @@ fn category_label(kind: Kind) -> &'static str {
         Kind::Technic => "Technic Bar",
         Kind::Gear => "⚙ Engrenages",
         Kind::Axle => "🔧 Axes & Connecteurs",
+        Kind::Rack => "📐 Crémaillères",
     }
 }
 
@@ -756,6 +757,11 @@ fn draw_piece_preview(
         );
         return;
     }
+    if kind == Kind::Rack {
+        // crémaillière vue de dessus : barre + dents traversantes
+        draw_rack_2d(ui.painter(), pr.min.x, pr.min.y, dw, dh, scale, color, rect.center(), 0.0);
+        return;
+    }
     if kind == Kind::Slope {
         // aperçu en coin : côté haut à gauche, rampe vers la droite
         let (ta, tb, tc) = (
@@ -847,6 +853,9 @@ fn draw_piece_preview(
             Color32::from_rgb(30, 30, 30),
             Stroke::new(1.0_f32, shade(color, -40)),
         ));
+    } else if kind == Kind::Rack {
+        // aperçu crémaillière : rectangle + dents traversantes
+        draw_rack_2d(ui.painter(), pr.min.x, pr.min.y, dw, dh, scale, color, pr.center(), 0.0);
     } else if kind == Kind::Technic {
         // aperçu brique Technic : rectangle + tenons creux (anneau + trou sombre)
         ui.painter().rect_filled(pr, zero, color);
@@ -1681,6 +1690,9 @@ impl LegoApp {
                     is_active,
                     smooth,
                 );
+            } else if kind == Kind::Rack {
+                // crémaillière vue de dessus : barre + dents traversantes
+                draw_rack_2d(&painter, x0, y0, w, h, cell, color, center, ang);
             } else if kind == Kind::Axle {
                 // tige Technic vue de dessus
                 let (diam, stop) = axle_spec(&p.piece_type);
@@ -2404,6 +2416,54 @@ fn draw_gear_2d(
     fill_star(painter, rot(0.0, 0.0), &crim, dark);
 }
 
+/// Vue de dessus d'une crémaillière (Kind::Rack) : barre + dents
+/// traversantes (bandes sombres au pas de 0,4 stud le long du grand axe).
+/// (ox, oy) = coin haut-gauche de l'emprise en pixels, cell = pixels par
+/// stud, (center, ang) = rotation du plateau.
+#[allow(clippy::too_many_arguments)]
+fn draw_rack_2d(
+    painter: &egui::Painter,
+    ox: f32,
+    oy: f32,
+    w: i32,
+    h: i32,
+    cell: f32,
+    color: Color32,
+    center: Pos2,
+    ang: f32,
+) {
+    let rot = |p: Pos2| rotate_pt(p, center, ang);
+    painter.add(egui::Shape::convex_polygon(
+        piece_corners(ox, oy, w, h, cell, center, ang),
+        color,
+        Stroke::new(1.0_f32, bl(BL_BLACK)),
+    ));
+    // dents : bandes traversantes sombres au pas de 0,4 stud
+    let horizontal = w >= h;
+    let len = if horizontal { w } else { h } as f32;
+    let band = shade(color, -45);
+    for y in rack_teeth(len) {
+        let (a, b) = if horizontal {
+            (
+                egui::pos2(ox + y * cell, oy),
+                egui::pos2(ox + (y + RACK_TOOTH_T) * cell, oy + h as f32 * cell),
+            )
+        } else {
+            (
+                egui::pos2(ox, oy + y * cell),
+                egui::pos2(ox + w as f32 * cell, oy + (y + RACK_TOOTH_T) * cell),
+            )
+        };
+        let quad = [
+            rot(a),
+            rot(egui::pos2(b.x, a.y)),
+            rot(b),
+            rot(egui::pos2(a.x, b.y)),
+        ];
+        painter.add(egui::Shape::convex_polygon(quad.to_vec(), band, Stroke::NONE));
+    }
+}
+
 /// Vue de dessus d'une tige Technic (Kind::Axle : axe, connecteur, bague) :
 /// profil en croix (+) vu du dessus — trois bandes longitudinales (aileron
 /// central surélevé plus clair, ailerons latéraux plus sombres), arêtes et
@@ -2621,6 +2681,84 @@ fn draw_gear_3d(
     fill_star(painter, iso(cx, cy, hub_top + 0.002), &crim, dark);
 }
 
+/// Rendu 3D (painter iso) d'une crémaillière (Kind::Rack) : barre + rangée
+/// de dents inclinées sur le dessus (pas 0,4 stud — module des engrenages,
+/// s'engrène avec eux). Faces triées en profondeur comme draw_axle_3d.
+#[allow(clippy::too_many_arguments)]
+fn draw_rack_3d(
+    painter: &egui::Painter,
+    p: &Placement,
+    wl: i32,
+    hl: i32,
+    z0: f32,
+    z1: f32,
+    color: Color32,
+    iso: &impl Fn(f32, f32, f32) -> Pos2,
+    c: f32,
+    s: f32,
+) {
+    let wlf = wl as f32;
+    let hlf = hl as f32;
+    let map3 = |lx: f32, ly: f32, z: f32| -> [f32; 3] {
+        let (bx, by) = slope_map(p.x, p.y, p.rot, wl, lx, ly);
+        [bx, by, z]
+    };
+    // normale locale → plateau (rotation pièce) puis caméra
+    let view = |nx: f32, ny: f32, nz: f32| -> f32 {
+        let (nx, ny, nz) = if p.rot == 90 { (ny, -nx, nz) } else { (nx, ny, nz) };
+        let rnx = nx * c - ny * s;
+        let rny = nx * s + ny * c;
+        rnx + rny + VIEW_Z * nz
+    };
+    let (vx, vy) = (c + s, c - s);
+    let depth = |q: [f32; 3]| q[0] * vx + q[1] * vy + q[2] * VIEW_Z;
+    let face_col = |dot: f32| shade(color, (-18.0 + 22.0 * dot / 1.4142).round() as i32);
+    let mut faces: Vec<(f32, [Pos2; 4], Color32)> = Vec::new();
+    {
+        let mut add = |nx: f32, ny: f32, nz: f32, quad: [[f32; 3]; 4]| {
+            let dot = view(nx, ny, nz);
+            if dot <= 0.0 {
+                return;
+            }
+            let pts = quad.map(|q| {
+                let m = map3(q[0], q[1], q[2]);
+                iso(m[0], m[1], m[2])
+            });
+            let d = quad.iter().map(|q| depth(map3(q[0], q[1], q[2]))).sum::<f32>() / 4.0;
+            faces.push((d, pts, face_col(dot)));
+        };
+        // barre : dessus + 4 côtés (dessous jamais visible)
+        add(0.0, 0.0, 1.0, [[0.0, 0.0, z1], [wlf, 0.0, z1], [wlf, hlf, z1], [0.0, hlf, z1]]);
+        add(0.0, -1.0, 0.0, [[0.0, 0.0, z0], [wlf, 0.0, z0], [wlf, 0.0, z1], [0.0, 0.0, z1]]);
+        add(0.0, 1.0, 0.0, [[0.0, hlf, z0], [wlf, hlf, z0], [wlf, hlf, z1], [0.0, hlf, z1]]);
+        add(-1.0, 0.0, 0.0, [[0.0, 0.0, z0], [0.0, hlf, z0], [0.0, hlf, z1], [0.0, 0.0, z1]]);
+        add(1.0, 0.0, 0.0, [[wlf, 0.0, z0], [wlf, hlf, z0], [wlf, hlf, z1], [wlf, 0.0, z1]]);
+        // dents : prisme au profil paraléllogramme incliné vers +y
+        let (t, h, lean) = (RACK_TOOTH_T, RACK_TOOTH_H, RACK_TOOTH_LEAN);
+        let nl = (h * h + lean * lean).sqrt();
+        let (nfy, nfz) = (-h / nl, lean / nl); // normale face avant (vers −y, inclinée haut)
+        let (nby, nbz) = (h / nl, -lean / nl); // normale face arrière (vers +y, inclinée bas)
+        for y in rack_teeth(hlf) {
+            let (ya, yb) = (y, y + t); // bases avant/arrière
+            let (yc, yd) = (y + lean, y + t + lean); // sommets avant/arrière
+            let (zt, zb) = (z1 + h, z1);
+            // face avant inclinée
+            add(0.0, nfy, nfz, [[0.0, ya, zb], [wlf, ya, zb], [wlf, yc, zt], [0.0, yc, zt]]);
+            // face arrière inclinée
+            add(0.0, nby, nbz, [[0.0, yb, zb], [wlf, yb, zb], [wlf, yd, zt], [0.0, yd, zt]]);
+            // dessus de la dent
+            add(0.0, 0.0, 1.0, [[0.0, yc, zt], [wlf, yc, zt], [wlf, yd, zt], [0.0, yd, zt]]);
+            // joues d'extrémité (±x)
+            add(-1.0, 0.0, 0.0, [[0.0, ya, zb], [0.0, yb, zb], [0.0, yd, zt], [0.0, yc, zt]]);
+            add(1.0, 0.0, 0.0, [[wlf, ya, zb], [wlf, yb, zb], [wlf, yd, zt], [wlf, yc, zt]]);
+        }
+    }
+    faces.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+    for (_, q, col) in &faces {
+        fill_quad(painter, *q, *col);
+    }
+}
+
 /// Rendu 3D (painter iso) d'une tige Technic (Kind::Axle) : profil en croix
 /// (+) extrudé sur toute la longueur — les ailerons sont visibles tout le
 /// long comme sur un vrai axe Technic. Les faces visibles sont triées en
@@ -2821,6 +2959,8 @@ fn draw_piece_front(painter: &egui::Painter, rect: egui::Rect, piece_type: &str,
     // hauteur totale dessinée : corps + tenons (ou ellipse du cylindre)
     let extra = if round {
         0.18 + if studs { STUD_H } else { 0.0 }
+    } else if def.kind == Kind::Rack {
+        RACK_TOOTH_H * 1.2 // hauteur des dents : couches → pas (1 couche = 1,2 pas)
     } else if studs {
         STUD_H
     } else {
@@ -2879,6 +3019,25 @@ fn draw_piece_front(painter: &egui::Painter, rect: egui::Rect, piece_type: &str,
         let cross = axle_cross(0.09, 0.30);
         let crim: Vec<Pos2> = cross.iter().map(|(lx, ly)| p_at(*lx, *ly)).collect();
         fill_star(painter, p_at(0.0, 0.0), &crim, dark);
+        return;
+    }
+
+    if def.kind == Kind::Rack {
+        // crémaillière vue de face : barre + dents inclinées sur le bord supérieur
+        let body =
+            egui::Rect::from_min_max(egui::pos2(x0, y_top), egui::pos2(x0 + l * s, y_bottom));
+        painter.rect_filled(body, zero, col);
+        painter.rect_stroke(body, zero, edge_stroke, egui::StrokeKind::Middle);
+        let (t, h, lean) = (RACK_TOOTH_T, RACK_TOOTH_H * 1.2, RACK_TOOTH_LEAN); // h converti en pas
+        for y in rack_teeth(l) {
+            let quad = vec![
+                egui::pos2(x0 + y * s, y_top),
+                egui::pos2(x0 + (y + t) * s, y_top),
+                egui::pos2(x0 + (y + t + lean) * s, y_top - h * s),
+                egui::pos2(x0 + (y + lean) * s, y_top - h * s),
+            ];
+            painter.add(egui::Shape::convex_polygon(quad, shade(col, 12), edge_stroke));
+        }
         return;
     }
 
@@ -3287,6 +3446,7 @@ impl eframe::App for LegoApp {
                                 ui.selectable_value(&mut self.category, Kind::Technic, "🔧 Technic Bar");
                                 ui.selectable_value(&mut self.category, Kind::Gear, "⚙ Engrenages");
                                 ui.selectable_value(&mut self.category, Kind::Axle, "🔧 Axes & Connecteurs");
+                                ui.selectable_value(&mut self.category, Kind::Rack, "📐 Crémaillères");
                             });
                             // garder la pièce preset sélectionnée dans la catégorie active
                             let indices = category_indices(self.category);
@@ -3803,6 +3963,12 @@ fn draw_piece_3d(
     if kind == Kind::Headlight {
         let d = piece_def(&p.piece_type).expect("pièce inconnue");
         draw_headlight_3d(painter, p, d.w, d.h, z0, z1, color, iso, c, s);
+        return;
+    }
+
+    if kind == Kind::Rack {
+        let d = piece_def(&p.piece_type).expect("pièce inconnue");
+        draw_rack_3d(painter, p, d.w, d.h, z0, z1, color, iso, c, s);
         return;
     }
 

@@ -18,8 +18,9 @@ use glow::HasContext;
 
 use crate::lego_builder::{
     axle_cross, axle_spec, color_hex, gear_geom, gear_lightening_holes, gear_outline, hole_positions,
-    is_tire, piece_def, piece_dims, piece_height, piece_smooth, rack_teeth, wheel_holes, wheel_outline,
-    Kind, Placement, GRID_H, GRID_W, LAYER_IN_STUDS, RACK_TOOTH_H, RACK_TOOTH_LEAN, RACK_TOOTH_T,
+    is_tire, piece_def, piece_dims, piece_height, piece_smooth, pin_profile, rack_teeth, wheel_holes,
+    wheel_outline, Kind, Placement, GRID_H, GRID_W, LAYER_IN_STUDS, PIN_HEAD_R, PIN_TIP_R,
+    RACK_TOOTH_H, RACK_TOOTH_LEAN, RACK_TOOTH_T,
 };
 use crate::{
     hex_to_color32, slope_map, BL_LBG, ISO_B, ISO_D, SLOPE_LIP, SLOPE_MAX_DROP,
@@ -816,6 +817,72 @@ fn add_technic(mb: &mut MeshBuilder, p: &Placement, wl: i32, hl: i32, z0: f32, z
     }
 }
 
+/// Pin à friction (Kind::Pin) en GPU : surface de révolution du profil autour
+/// de l'axe horizontal (y local) à mi-hauteur de couche (axe des trous
+/// Technic). Les quads et triangles sont émis dans les DEUX enroulements :
+/// avec le backface culling actif, exactement un des deux est dessiné —
+/// robustesse garantie quel que soit le sens de winding.
+fn add_pin(mb: &mut MeshBuilder, p: &Placement, wl: i32, hl: i32, z0: f32, col: [f32; 3]) {
+    let wlf = wl as f32;
+    let len = hl as f32;
+    let lxc = wlf / 2.0;
+    let zc = z0 + 0.5;
+    let prot = p.rot;
+    let map_pt = |lx: f32, ly: f32, z: f32| -> [f32; 3] {
+        let (bx, by) = slope_map(p.x, p.y, prot, wl, lx, ly);
+        [bx, by, z]
+    };
+    let map_n = |nx: f32, ny: f32, nz: f32| -> [f32; 3] {
+        if prot == 90 {
+            [ny, -nx, nz]
+        } else {
+            [nx, ny, nz]
+        }
+    };
+    let surf = |t: f32, r: f32, th: f32| -> [f32; 3] {
+        map_pt(lxc + r * th.cos(), t, zc + (r / LAYER_IN_STUDS) * th.sin())
+    };
+    const N: usize = 16;
+    let tau = std::f32::consts::TAU;
+    let prof = pin_profile(len);
+    for win in prof.windows(2) {
+        let (t1, r1) = win[0];
+        let (t2, r2) = win[1];
+        let dr = (r2 - r1) / (t2 - t1).max(1e-6);
+        for i in 0..N {
+            let th0 = i as f32 / N as f32 * tau;
+            let th1 = (i + 1) as f32 / N as f32 * tau;
+            let thm = (th0 + th1) / 2.0;
+            let nx = thm.cos();
+            let ny = -dr;
+            let nz = thm.sin() / LAYER_IN_STUDS;
+            let nl = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-6);
+            let n = map_n(nx / nl, ny / nl, nz / nl);
+            let q = [
+                surf(t1, r1, th0),
+                surf(t1, r1, th1),
+                surf(t2, r2, th1),
+                surf(t2, r2, th0),
+            ];
+            mb.quad(q[0], q[1], q[2], q[3], n, col);
+            mb.quad(q[3], q[2], q[1], q[0], n, col); // enroulement inverse
+        }
+    }
+    // calottes : disque arrière de la tête et disque de bout (éventails)
+    for (t, r, ny) in [(0.0f32, PIN_HEAD_R, -1.0f32), (len, PIN_TIP_R, 1.0f32)] {
+        let n = map_n(0.0, ny, 0.0);
+        let c3 = map_pt(lxc, t, zc);
+        for i in 0..N {
+            let th0 = i as f32 / N as f32 * tau;
+            let th1 = (i + 1) as f32 / N as f32 * tau;
+            let a = surf(t, r, th0);
+            let b = surf(t, r, th1);
+            mb.tri(c3, a, b, n, col);
+            mb.tri(c3, b, a, n, col); // enroulement inverse
+        }
+    }
+}
+
 /// Crémaillière (Kind::Rack) en GPU : barre + dents inclinées sur le dessus
 /// (même géométrie que draw_rack_3d ; enroulement des quads calqué sur
 /// add_box pour rester cohérent avec front_face CW).
@@ -938,6 +1005,11 @@ pub fn build_mesh(model: &[Placement]) -> Vec<f32> {
             Kind::Rack => {
                 if let Some(d) = piece_def(&p.piece_type) {
                     add_rack(&mut mb, p, d.w, d.h, z0, z1, col);
+                }
+            }
+            Kind::Pin => {
+                if let Some(d) = piece_def(&p.piece_type) {
+                    add_pin(&mut mb, p, d.w, d.h, z0, col);
                 }
             }
             Kind::Gear => {
@@ -1262,6 +1334,7 @@ mod tests {
         }
     }
 }
+
 
 
 

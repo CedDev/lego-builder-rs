@@ -103,6 +103,7 @@ fn category_label(kind: Kind) -> &'static str {
         Kind::Gear => "⚙ Engrenages",
         Kind::Axle => "🔧 Axes & Connecteurs",
         Kind::Rack => "📐 Crémaillères",
+        Kind::Pin => "📌 Pins",
     }
 }
 
@@ -757,6 +758,11 @@ fn draw_piece_preview(
         );
         return;
     }
+    if kind == Kind::Pin {
+        // pin à friction vu de dessus
+        draw_pin_2d(ui.painter(), pr.min.x, pr.min.y, dw, dh, scale, color, rect.center(), 0.0);
+        return;
+    }
     if kind == Kind::Rack {
         // crémaillière vue de dessus : barre + dents traversantes
         draw_rack_2d(ui.painter(), pr.min.x, pr.min.y, dw, dh, scale, color, rect.center(), 0.0);
@@ -853,6 +859,9 @@ fn draw_piece_preview(
             Color32::from_rgb(30, 30, 30),
             Stroke::new(1.0_f32, shade(color, -40)),
         ));
+    } else if kind == Kind::Pin {
+        // aperçu pin à friction : emprise + corps (bandes du profil)
+        draw_pin_2d(ui.painter(), pr.min.x, pr.min.y, dw, dh, scale, color, pr.center(), 0.0);
     } else if kind == Kind::Rack {
         // aperçu crémaillière : rectangle + dents traversantes
         draw_rack_2d(ui.painter(), pr.min.x, pr.min.y, dw, dh, scale, color, pr.center(), 0.0);
@@ -1690,6 +1699,9 @@ impl LegoApp {
                     is_active,
                     smooth,
                 );
+            } else if kind == Kind::Pin {
+                // pin à friction vu de dessus
+                draw_pin_2d(&painter, x0, y0, w, h, cell, color, center, ang);
             } else if kind == Kind::Rack {
                 // crémaillière vue de dessus : barre + dents traversantes
                 draw_rack_2d(&painter, x0, y0, w, h, cell, color, center, ang);
@@ -2416,6 +2428,168 @@ fn draw_gear_2d(
     fill_star(painter, rot(0.0, 0.0), &crim, dark);
 }
 
+/// Vue de dessus d'un pin à friction (Kind::Pin) : emprise + corps du pin
+/// (bandes transversales selon le profil : tête large, tige, épaulement).
+/// L'axe suit le grand côté de l'emprise.
+#[allow(clippy::too_many_arguments)]
+fn draw_pin_2d(
+    painter: &egui::Painter,
+    ox: f32,
+    oy: f32,
+    w: i32,
+    h: i32,
+    cell: f32,
+    color: Color32,
+    center: Pos2,
+    ang: f32,
+) {
+    let rot = |p: Pos2| rotate_pt(p, center, ang);
+    painter.add(egui::Shape::convex_polygon(
+        piece_corners(ox, oy, w, h, cell, center, ang),
+        color,
+        Stroke::new(1.0_f32, bl(BL_BLACK)),
+    ));
+    let axis_y = h >= w;
+    let len = if axis_y { h } else { w } as f32;
+    let (cx, cy) = (ox + w as f32 * cell / 2.0, oy + h as f32 * cell / 2.0);
+    let dark = shade(color, -70); // contraste marqué pour lire le profil vu de dessus
+    let prof = pin_profile(len);
+    for win in prof.windows(2) {
+        let (t1, r1) = win[0];
+        let (t2, r2) = win[1];
+        let r = r1.max(r2) * cell;
+        let (a, b) = if axis_y {
+            (
+                egui::pos2(cx - r, oy + t1 * cell),
+                egui::pos2(cx + r, oy + t2 * cell),
+            )
+        } else {
+            (
+                egui::pos2(ox + t1 * cell, cy - r),
+                egui::pos2(ox + t2 * cell, cy + r),
+            )
+        };
+        let quad = [
+            rot(a),
+            rot(egui::pos2(b.x, a.y)),
+            rot(b),
+            rot(egui::pos2(a.x, b.y)),
+        ];
+        painter.add(egui::Shape::convex_polygon(quad.to_vec(), dark, Stroke::NONE));
+    }
+}
+
+/// Rendu 3D (painter iso) d'un pin à friction (Kind::Pin) : surface de
+/// révolution du profil autour de l'axe horizontal (y local), à mi-hauteur
+/// de couche — même axe que les trous des barres Technic. Faces triées en
+/// profondeur comme draw_rack_3d.
+#[allow(clippy::too_many_arguments)]
+fn draw_pin_3d(
+    painter: &egui::Painter,
+    p: &Placement,
+    wl: i32,
+    hl: i32,
+    z0: f32,
+    color: Color32,
+    iso: &impl Fn(f32, f32, f32) -> Pos2,
+    c: f32,
+    s: f32,
+) {
+    let wlf = wl as f32;
+    let len = hl as f32;
+    let lxc = wlf / 2.0;
+    let zc = z0 + 0.5; // mi-hauteur de couche = axe des trous Technic
+    let map3 = |lx: f32, ly: f32, z: f32| -> [f32; 3] {
+        let (bx, by) = slope_map(p.x, p.y, p.rot, wl, lx, ly);
+        [bx, by, z]
+    };
+    let view = |nx: f32, ny: f32, nz: f32| -> f32 {
+        let (nx, ny, nz) = if p.rot == 90 { (ny, -nx, nz) } else { (nx, ny, nz) };
+        let rnx = nx * c - ny * s;
+        let rny = nx * s + ny * c;
+        rnx + rny + VIEW_Z * nz
+    };
+    let (vx, vy) = (c + s, c - s);
+    let depth = |q: [f32; 3]| q[0] * vx + q[1] * vy + q[2] * VIEW_Z;
+    let face_col = |dot: f32| shade(color, (-18.0 + 22.0 * dot / 1.4142).round() as i32);
+    // point de la surface de révolution : t axial (y local), th autour de l'axe
+    let surf = |t: f32, r: f32, th: f32| -> [f32; 3] {
+        map3(
+            lxc + r * th.cos(),
+            t,
+            zc + (r / LAYER_IN_STUDS) * th.sin(),
+        )
+    };
+    enum Face {
+        Quad([Pos2; 4], Color32),
+        Disc(Pos2, Vec<Pos2>, Color32),
+    }
+    let mut faces: Vec<(f32, Face)> = Vec::new();
+    const N: usize = 16;
+    let tau = std::f32::consts::TAU;
+    let prof = pin_profile(len);
+    {
+        let mut add_quad = |n: [f32; 3], q: [[f32; 3]; 4]| {
+            let dot = view(n[0], n[1], n[2]);
+            if dot <= 0.0 {
+                return;
+            }
+            let pts = q.map(|q| {
+                let m = map3(q[0], q[1], q[2]);
+                iso(m[0], m[1], m[2])
+            });
+            let d = q.iter().map(|q| depth(map3(q[0], q[1], q[2]))).sum::<f32>() / 4.0;
+            faces.push((d, Face::Quad(pts, face_col(dot))));
+        };
+        for win in prof.windows(2) {
+            let (t1, r1) = win[0];
+            let (t2, r2) = win[1];
+            let dr = (r2 - r1) / (t2 - t1).max(1e-6); // pente axiale du profil
+            for i in 0..N {
+                let th0 = i as f32 / N as f32 * tau;
+                let th1 = (i + 1) as f32 / N as f32 * tau;
+                let thm = (th0 + th1) / 2.0;
+                // normale locale : radiale (x, z) + axiale (−pente sur y)
+                let nx = thm.cos();
+                let ny = -dr;
+                let nz = thm.sin() / LAYER_IN_STUDS;
+                let nl = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-6);
+                let q = [
+                    surf(t1, r1, th0),
+                    surf(t1, r1, th1),
+                    surf(t2, r2, th1),
+                    surf(t2, r2, th0),
+                ];
+                add_quad([nx / nl, ny / nl, nz / nl], q);
+            }
+        }
+    }
+    // calottes : disque arrière de la tête (t=0, normale −y) et disque de bout
+    for (t, r, ny) in [(0.0f32, PIN_HEAD_R, -1.0f32), (len, PIN_TIP_R, 1.0f32)] {
+        let dot = view(0.0, ny, 0.0);
+        if dot <= 0.0 {
+            continue;
+        }
+        let c3 = map3(lxc, t, zc);
+        let ctr = iso(c3[0], c3[1], c3[2]);
+        let rim: Vec<Pos2> = (0..N)
+            .map(|i| {
+                let th = i as f32 / N as f32 * tau;
+                let m = surf(t, r, th);
+                iso(m[0], m[1], m[2])
+            })
+            .collect();
+        faces.push((depth(c3), Face::Disc(ctr, rim, face_col(dot))));
+    }
+    faces.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+    for (_, f) in &faces {
+        match f {
+            Face::Quad(q, col) => fill_quad(painter, *q, *col),
+            Face::Disc(ctr, rim, col) => fill_star(painter, *ctr, rim, *col),
+        }
+    }
+}
+
 /// Vue de dessus d'une crémaillière (Kind::Rack) : barre + dents
 /// traversantes (bandes sombres au pas de 0,4 stud le long du grand axe).
 /// (ox, oy) = coin haut-gauche de l'emprise en pixels, cell = pixels par
@@ -3022,6 +3196,41 @@ fn draw_piece_front(painter: &egui::Painter, rect: egui::Rect, piece_type: &str,
         return;
     }
 
+    if def.kind == Kind::Pin {
+        // pin vu de côté : silhouette du profil (tête, tige, épaulement, bout)
+        let len = l; // longueur = grand côté (en pas)
+        let prof = pin_profile(len);
+        let sc = ((rect.width() - 16.0) / len)
+            .min((rect.height() - 16.0) / (2.0 * PIN_HEAD_R))
+            .min(MAX_S)
+            .max(4.0);
+        let cx0 = rect.center().x - len * sc / 2.0;
+        let cy = rect.center().y;
+        for win in prof.windows(2) {
+            let (t1, r1) = win[0];
+            let (t2, r2) = win[1];
+            let quad = vec![
+                egui::pos2(cx0 + t1 * sc, cy - r1 * sc),
+                egui::pos2(cx0 + t2 * sc, cy - r2 * sc),
+                egui::pos2(cx0 + t2 * sc, cy + r2 * sc),
+                egui::pos2(cx0 + t1 * sc, cy + r1 * sc),
+            ];
+            painter.add(egui::Shape::convex_polygon(quad, col, Stroke::NONE));
+        }
+        // contour : arêtes supérieure et inférieure du profil
+        let top: Vec<Pos2> = prof
+            .iter()
+            .map(|(t, r)| egui::pos2(cx0 + t * sc, cy - r * sc))
+            .collect();
+        let bot: Vec<Pos2> = prof
+            .iter()
+            .map(|(t, r)| egui::pos2(cx0 + t * sc, cy + r * sc))
+            .collect();
+        stroke_segments(painter, &top, edge_stroke);
+        stroke_segments(painter, &bot, edge_stroke);
+        return;
+    }
+
     if def.kind == Kind::Rack {
         // crémaillière vue de face : barre + dents inclinées sur le bord supérieur
         let body =
@@ -3447,6 +3656,7 @@ impl eframe::App for LegoApp {
                                 ui.selectable_value(&mut self.category, Kind::Gear, "⚙ Engrenages");
                                 ui.selectable_value(&mut self.category, Kind::Axle, "🔧 Axes & Connecteurs");
                                 ui.selectable_value(&mut self.category, Kind::Rack, "📐 Crémaillères");
+                                ui.selectable_value(&mut self.category, Kind::Pin, "📌 Pins");
                             });
                             // garder la pièce preset sélectionnée dans la catégorie active
                             let indices = category_indices(self.category);
@@ -3963,6 +4173,12 @@ fn draw_piece_3d(
     if kind == Kind::Headlight {
         let d = piece_def(&p.piece_type).expect("pièce inconnue");
         draw_headlight_3d(painter, p, d.w, d.h, z0, z1, color, iso, c, s);
+        return;
+    }
+
+    if kind == Kind::Pin {
+        let d = piece_def(&p.piece_type).expect("pièce inconnue");
+        draw_pin_3d(painter, p, d.w, d.h, z0, color, iso, c, s);
         return;
     }
 

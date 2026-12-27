@@ -37,6 +37,9 @@ pub enum Kind {
     /// rangée de dents inclinées sur le dessus (pas 0,4 stud = module LEGO,
     /// s'engrène avec les engrenages)
     Rack,
+    /// Pin à friction Technic : cheville horizontale avec tête, tige qui
+    /// traverse les trous ⌀ 4,8 mm, épaulement de friction et bout chanfreiné
+    Pin,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -129,6 +132,9 @@ pub const PIECES: &[(&str, PieceDef)] = &[
     ("Crémaillière 1x8", PieceDef { w: 1, h: 8, kind: Kind::Rack, smooth: true, stud_holes: false }),
     ("Crémaillière 1x10", PieceDef { w: 1, h: 10, kind: Kind::Rack, smooth: true, stud_holes: false }),
     ("Crémaillière 1x16", PieceDef { w: 1, h: 16, kind: Kind::Rack, smooth: true, stud_holes: false }),
+    // pins à friction Technic (chevilles) : axe horizontal, longueur = h
+    ("Pin à friction 1x1", PieceDef { w: 1, h: 1, kind: Kind::Pin, smooth: true, stud_holes: false }),
+    ("Pin à friction 1x2", PieceDef { w: 1, h: 2, kind: Kind::Pin, smooth: true, stud_holes: false }),
 ];
 
 pub fn color_hex(name: &str) -> &'static str {
@@ -147,8 +153,8 @@ pub fn piece_def(piece_type: &str) -> Option<PieceDef> {
         .or_else(|| parse_piece_name(piece_type))?;
     // les règles de catégorie s'appliquent partout (ex. largeur Technic = 1)
     let (w, h) = apply_category_rules(d.kind, d.w, d.h);
-    // une crémaillière n'a jamais de tenons (le dessus porte les dents)
-    let smooth = d.smooth || d.kind == Kind::Rack;
+    // une crémaillière ou un pin n'a jamais de tenons
+    let smooth = d.smooth || matches!(d.kind, Kind::Rack | Kind::Pin);
     Some(PieceDef {
         w,
         h,
@@ -171,6 +177,7 @@ pub fn kind_prefix(kind: Kind) -> &'static str {
         Kind::Gear => "Engrenage",
         Kind::Axle => "Axe Technic",
         Kind::Rack => "Crémaillière",
+        Kind::Pin => "Pin à friction",
     }
 }
 
@@ -214,6 +221,7 @@ fn parse_piece_name(name: &str) -> Option<PieceDef> {
         "Technic" | "Technic Bar" => Kind::Technic,
         "Engrenage" => Kind::Gear,
         "Crémaillière" => Kind::Rack,
+        "Pin" | "Pin à friction" => Kind::Pin,
         "Axe" | "Axe Technic" | "Connecteur" | "Connecteur Technic" | "Bague" | "Bague Technic" => {
             Kind::Axle
         }
@@ -262,6 +270,13 @@ pub fn category_rules(kind: Kind) -> CategoryRules {
         },
         // crémaillères : largeur bloquée à 1 stud (barre), longueur libre
         Kind::Rack => CategoryRules {
+            lock_width: Some(1),
+            lock_length: None,
+            side_holes: false,
+            hollow_studs: false,
+        },
+        // pins à friction : largeur bloquée à 1 stud (diamètre), longueur libre
+        Kind::Pin => CategoryRules {
             lock_width: Some(1),
             lock_length: None,
             side_holes: false,
@@ -440,6 +455,41 @@ pub fn rack_teeth(len: f32) -> Vec<f32> {
     (0..count).map(|k| start + k as f32 * RACK_PITCH).collect()
 }
 
+/// Rayon de la tête d'un pin à friction (studs) : ⌀ 0,8 stud ≈ 6,4 mm.
+pub const PIN_HEAD_R: f32 = 0.40;
+/// Épaisseur de la tête le long de l'axe (studs).
+pub const PIN_HEAD_T: f32 = 0.18;
+/// Rayon de la tige : ⌀ 0,55 stud — rentre dans les trous Technic ⌀ 0,6 stud
+/// (4,8 mm) avec le même jeu que les axes.
+pub const PIN_SHAFT_R: f32 = 0.275;
+/// Rayon de l'épaulement de friction : ⌀ 0,64 stud (léger serrage dans le trou).
+pub const PIN_RIDGE_R: f32 = 0.32;
+/// Rayon du bout chanfreiné.
+pub const PIN_TIP_R: f32 = 0.18;
+
+/// Profil d'un pin à friction de longueur `len` studs : liste de points
+/// (position axiale t le long de l'axe local y, rayon en studs), de la tête
+/// (t=0) au bout chanfreiné (t=len). La surface est obtenue par révolution
+/// autour de l'axe ; les disques d'extrémité sont les calottes t=0 (rayon
+/// tête) et t=len (rayon du bout).
+pub fn pin_profile(len: f32) -> Vec<(f32, f32)> {
+    let head_t = PIN_HEAD_T.min(len * 0.35);
+    let tip = 0.10f32.min(len * 0.2);
+    let ridge_w = 0.12f32.min(len * 0.25);
+    let ridge_at = (len - tip - ridge_w - 0.08).max(head_t + 0.05);
+    vec![
+        (0.0, PIN_HEAD_R),
+        (head_t, PIN_HEAD_R),
+        (head_t, PIN_SHAFT_R),
+        (ridge_at, PIN_SHAFT_R),
+        (ridge_at, PIN_RIDGE_R),
+        (ridge_at + ridge_w, PIN_RIDGE_R),
+        (ridge_at + ridge_w, PIN_SHAFT_R),
+        (len - tip, PIN_SHAFT_R),
+        (len, PIN_TIP_R),
+    ]
+}
+
 /// Vrai pour un pneu (anneau avec trou central) — nom commençant par « Pneu ».
 pub fn is_tire(name: &str) -> bool {
     name.starts_with("Pneu")
@@ -558,11 +608,21 @@ pub fn fits(
     grid_w: i32,
     grid_h: i32,
 ) -> bool {
-    let (w, h, _) = piece_dims(piece_type, rot);
+    let (w, h, kind) = piece_dims(piece_type, rot);
     if x < 0 || y < 0 || x + w > grid_w || y + h > grid_h {
         return false;
     }
-    overlapping(model, x, y, w, h, layer).is_empty()
+    let ov = overlapping(model, x, y, w, h, layer);
+    if ov.is_empty() {
+        return true;
+    }
+    // exception : un pin à friction traverse le trou d'une barre Technic
+    // (même case, même couche) — et réciproquement la barre se pose sur un
+    // pin déjà présent. Tout autre chevauchement reste refusé.
+    ov.iter().all(|p| {
+        let other = piece_dims(&p.piece_type, p.rot).2;
+        matches!((kind, other), (Kind::Pin, Kind::Technic) | (Kind::Technic, Kind::Pin))
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1021,6 +1081,42 @@ mod tests {
         let last_top_back = teeth[teeth.len() - 1] + RACK_TOOTH_T + RACK_TOOTH_LEAN;
         assert!(teeth[0] >= 0.0 && last_top_back <= 4.0);
         assert_eq!(rack_teeth(8.0).len(), 20);
+        // pin à friction : presets, parsing, largeur bloquée, profil
+        assert_eq!(kind_prefix(Kind::Pin), "Pin à friction");
+        assert_eq!(piece_dims("Pin à friction 1x2", 0), (1, 2, Kind::Pin));
+        assert_eq!(piece_dims("Pin à friction 1x2", 90), (2, 1, Kind::Pin));
+        let d = piece_def("Pin à friction 1x3").unwrap();
+        assert_eq!((d.w, d.h, d.kind), (1, 3, Kind::Pin));
+        assert!(d.smooth, "un pin n'a jamais de tenons");
+        let prof = pin_profile(1.0);
+        assert_eq!(prof[0], (0.0, PIN_HEAD_R));
+        assert_eq!(prof[prof.len() - 1], (1.0, PIN_TIP_R));
+        // la tige rentre dans les trous Technic ⌀ 0,6 stud
+        assert!(PIN_SHAFT_R < 0.3 && PIN_RIDGE_R > PIN_SHAFT_R);
+        // exception de placement : pin dans le trou d'une barre Technic
+        let bar = Placement {
+            id: "b".to_string(),
+            piece_type: "Technic Bar 1x4".to_string(),
+            color: "Rouge".to_string(),
+            x: 0,
+            y: 0,
+            layer: 0,
+            rot: 0,
+        };
+        let model = vec![bar];
+        assert!(fits(&model, "Pin à friction 1x1", 90, 0, 1, 0, GRID_W, GRID_H));
+        assert!(!fits(&model, "Brique 1x1", 0, 0, 1, 0, GRID_W, GRID_H));
+        // mais pas dans une brique pleine (pas de trou)
+        let brick_model = vec![Placement {
+            id: "b2".to_string(),
+            piece_type: "Brique 1x1".to_string(),
+            color: "Rouge".to_string(),
+            x: 0,
+            y: 1,
+            layer: 0,
+            rot: 0,
+        }];
+        assert!(!fits(&brick_model, "Pin à friction 1x1", 90, 0, 1, 0, GRID_W, GRID_H));
         // pneu : plaque ronde lisse 2x2 avec trou central
         let d = piece_def("Pneu Technic").unwrap();
         assert_eq!((d.w, d.h, d.kind), (2, 2, Kind::RoundPlate));

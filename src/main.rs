@@ -37,7 +37,6 @@ const BL_WHITE: &str = "#F3F4EF"; // White
 const BL_BLACK: &str = "#2E2E2E"; // Black
 const BL_LBG: &str = "#B9B9B9"; // Light Bluish Gray
 const BL_DBG: &str = "#7D7C78"; // Dark Bluish Gray
-const BL_ORANGE: &str = "#FF8D34"; // Orange
 
 fn hex_to_color32(hex: &str) -> Color32 {
     let h = hex.trim_start_matches('#');
@@ -89,6 +88,16 @@ fn category_indices(kind: Kind) -> Vec<usize> {
         })
         .map(|(i, _)| i)
         .collect()
+}
+
+/// Catégorie de regroupement du stock (catégories fusionnées, comme
+/// category_indices : Plaque→Brique, Plaque ronde→Rond).
+fn stock_cat(kind: Kind) -> Kind {
+    match kind {
+        Kind::Plate => Kind::Brick,
+        Kind::RoundPlate => Kind::Round,
+        k => k,
+    }
 }
 
 fn category_label(kind: Kind) -> &'static str {
@@ -970,7 +979,6 @@ fn apply_flat_theme(ctx: &egui::Context) {
 enum Tool {
     Add,
     Remove,
-    Recolor,
     Rotate,
 }
 
@@ -1052,6 +1060,8 @@ struct LegoApp {
     stock_page: usize,
     /// Index de l'entrée de stock sélectionnée dans le menu Design.
     design_sel: Option<usize>,
+    /// Recherche texte du panneau stock de la vue Design.
+    design_search: String,
     status: String,
     status_error: bool,
     /// Prototype de rendu 3D GPU (OpenGL via callback egui_glow).
@@ -1105,6 +1115,7 @@ impl LegoApp {
             stock_sort: StockSort::Name,
             stock_page: 0,
             design_sel: None,
+            design_search: String::new(),
             status: String::new(),
             status_error: false,
             gl_gpu: false,
@@ -1319,33 +1330,6 @@ impl LegoApp {
                         format!("{} {} retirée de ({}, {})", p.piece_type, p.color, x, y),
                         false,
                     );
-                }
-            }
-            Tool::Recolor => {
-                let color = self.selected_color().to_string();
-                // couche active d'abord, puis les couches du dessous (fantômes)
-                let mut target: Option<usize> = None;
-                for l in (0..=self.layer).rev() {
-                    if let Some(idx) = self
-                        .model
-                        .iter()
-                        .position(|p| p.layer == l && contains(p, x, y))
-                    {
-                        target = Some(idx);
-                        break;
-                    }
-                }
-                match target {
-                    Some(idx) => {
-                        let old = self.model[idx].color.clone();
-                        self.model[idx].color = color.clone();
-                        let name = self.model[idx].piece_type.clone();
-                        self.set_status(format!("{} recolorée : {} ➡ {}", name, old, color), false);
-                    }
-                    None => self.set_status(
-                        format!("Aucune pièce en ({}, {}) à recolorer.", x, y),
-                        true,
-                    ),
                 }
             }
             Tool::Rotate => {
@@ -1815,30 +1799,6 @@ impl LegoApp {
                                 piece_corners(x0, y0, w, h, cell, center, ang),
                                 Color32::TRANSPARENT,
                                 Stroke::new(3.0_f32, bl(BL_RED)),
-                            ));
-                        }
-                    }
-                    Tool::Recolor => {
-                        let preview_color = hex_to_color32(color_hex(self.selected_color()));
-                        let mut found: Option<&Placement> = None;
-                        for l in (0..=self.layer).rev() {
-                            if let Some(p) = self
-                                .model
-                                .iter()
-                                .find(|p| p.layer == l && contains(p, gx, gy))
-                            {
-                                found = Some(p);
-                                break;
-                            }
-                        }
-                        if let Some(p) = found {
-                            let (w, h, _) = piece_dims(&p.piece_type, p.rot);
-                            let x0 = origin.x + p.x as f32 * cell;
-                            let y0 = origin.y + p.y as f32 * cell;
-                            painter.add(egui::Shape::convex_polygon(
-                                piece_corners(x0, y0, w, h, cell, center, ang),
-                                Color32::TRANSPARENT,
-                                Stroke::new(3.0_f32, preview_color),
                             ));
                         }
                     }
@@ -3439,7 +3399,7 @@ fn draw_piece_front(painter: &egui::Painter, rect: egui::Rect, piece_type: &str,
 impl eframe::App for LegoApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // l'outil recolorer n'existe qu'en vue 2D
-        if self.view_3d && matches!(self.tool, Tool::Recolor | Tool::Rotate) {
+        if self.view_3d && self.tool == Tool::Rotate {
             self.tool = Tool::Add;
         }
         // ----- Barre du haut : titre, vue, rotation, onglets, panneaux repliables -----
@@ -3619,13 +3579,6 @@ impl eframe::App for LegoApp {
                                     self.tool = Tool::Remove;
                                 }
                                 if !self.view_3d {
-                                    let rec_fill = if self.tool == Tool::Recolor { bl(BL_ORANGE) } else { idle };
-                                    if ui
-                                        .add_sized([105.0, 34.0], egui::Button::new("🎨 Recolorer").fill(rec_fill))
-                                        .clicked()
-                                    {
-                                        self.tool = Tool::Recolor;
-                                    }
                                     let rot_fill = if self.tool == Tool::Rotate { bl(BL_GREEN) } else { idle };
                                     if ui
                                         .add_sized([105.0, 34.0], egui::Button::new("🔄 Pivoter").fill(rot_fill))
@@ -3638,18 +3591,7 @@ impl eframe::App for LegoApp {
                             });
                             // Pas de choix de couleur dans le menu Design : la couleur
                             // vient de l'entrée de stock sélectionnée (selected_color).
-                            // L'outil Recolorer applique cette même couleur.
                             ui.add_space(6.0);
-                            if self.tool == Tool::Recolor {
-                                ui.label(
-                                    egui::RichText::new(
-                                        "Recolorer : applique la couleur de la pièce du stock sélectionnée.",
-                                    )
-                                    .small()
-                                    .italics(),
-                                );
-                                ui.add_space(4.0);
-                            }
                             if self.tool == Tool::Rotate {
                                 ui.label(
                                     egui::RichText::new(
@@ -3679,22 +3621,110 @@ impl eframe::App for LegoApp {
                             if self.show_stock_list {
                                 ui.add_space(10.0);
                                 ui.label(egui::RichText::new("PIÈCES DU STOCK").strong().small());
+                                // zone de recherche
+                                ui.add_space(2.0);
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.design_search)
+                                        .hint_text("🔍 Rechercher (nom, couleur)…")
+                                        .desired_width(f32::INFINITY),
+                                );
+                                ui.add_space(4.0);
+                                let searching = !self.design_search.trim().is_empty();
+                                let needle = self.design_search.trim().to_lowercase();
+                                let matches = |t: &str, c: &str| {
+                                    !searching
+                                        || t.to_lowercase().contains(&needle)
+                                        || c.to_lowercase().contains(&needle)
+                                };
                                 let mut clicked: Option<usize> = None;
-                                egui::ScrollArea::vertical()
-                                    .max_height(230.0)
-                                    .show(ui, |ui| {
-                                        for (i, (t, c, _q, _u, dispo)) in avail.iter().enumerate() {
-                                            let selected = self.design_sel == Some(i);
-                                            let label = format!("{} — {}  (dispo {})", t, c, dispo);
-                                            let resp = ui.add_enabled(
-                                                *dispo > 0,
-                                                egui::Button::new(label).selected(selected),
-                                            );
-                                            if resp.clicked() {
-                                                clicked = Some(i);
+                                if searching {
+                                    // recherche active : liste plate des correspondances
+                                    let mut any = false;
+                                    egui::ScrollArea::vertical()
+                                        .max_height(230.0)
+                                        .show(ui, |ui| {
+                                            for (i, (t, c, _q, _u, dispo)) in avail.iter().enumerate() {
+                                                if !matches(t, c) {
+                                                    continue;
+                                                }
+                                                any = true;
+                                                let selected = self.design_sel == Some(i);
+                                                let label =
+                                                    format!("{} — {}  (dispo {})", t, c, dispo);
+                                                let resp = ui.add_enabled(
+                                                    *dispo > 0,
+                                                    egui::Button::new(label).selected(selected),
+                                                );
+                                                if resp.clicked() {
+                                                    clicked = Some(i);
+                                                }
                                             }
+                                        });
+                                    if !any {
+                                        ui.label("Aucune pièce ne correspond à la recherche.");
+                                    }
+                                } else {
+                                    // menus déroulants par catégorie
+                                    let cat_order = [
+                                        Kind::Brick,
+                                        Kind::Round,
+                                        Kind::Slope,
+                                        Kind::Headlight,
+                                        Kind::Technic,
+                                        Kind::Gear,
+                                        Kind::Axle,
+                                        Kind::Rack,
+                                        Kind::Pin,
+                                    ];
+                                    for cat in cat_order {
+                                        let idxs: Vec<usize> = avail
+                                            .iter()
+                                            .enumerate()
+                                            .filter(|(_, (t, _, ..))| {
+                                                stock_cat(piece_dims(t, 0).2) == cat
+                                            })
+                                            .map(|(i, _)| i)
+                                            .collect();
+                                        if idxs.is_empty() {
+                                            continue;
                                         }
-                                    });
+                                        let sel_in_cat = self.design_sel.filter(|i| idxs.contains(i));
+                                        let label = match sel_in_cat {
+                                            Some(i) => {
+                                                let (t, c, ..) = &avail[i];
+                                                format!("{} — {}", t, c)
+                                            }
+                                            None => {
+                                                format!("{}  ({})", category_label(cat), idxs.len())
+                                            }
+                                        };
+                                        egui::ComboBox::from_id_salt(format!("stock_cat_{:?}", cat))
+                                            .selected_text(label)
+                                            .show_ui(ui, |ui| {
+                                                egui::ScrollArea::vertical()
+                                                    .max_height(220.0)
+                                                    .show(ui, |ui| {
+                                                        for i in idxs {
+                                                            let (t, c, _q, _u, dispo) = &avail[i];
+                                                            let selected = self.design_sel == Some(i);
+                                                            let lbl = format!(
+                                                                "{} — {}  (dispo {})",
+                                                                t, c, dispo
+                                                            );
+                                                            let resp = ui.add_enabled(
+                                                                *dispo > 0,
+                                                                egui::Button::new(lbl).selected(selected),
+                                                            );
+                                                            if resp.clicked() {
+                                                                clicked = Some(i);
+                                                                ui.close();
+                                                            }
+                                                        }
+                                                    });
+                                            });
+                                        ui.add_space(2.0);
+                                    }
+                                }
                                 if let Some(i) = clicked {
                                     self.design_sel = Some(i);
                                 }

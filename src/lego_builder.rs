@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-pub const GRID_W: i32 = 20;
-pub const GRID_H: i32 = 20;
+pub const GRID_W: i32 = 32;
+pub const GRID_H: i32 = 32;
 
 pub const BRICK_HEIGHT: f32 = 1.0;
 pub const PLATE_HEIGHT: f32 = 1.0 / 3.0;

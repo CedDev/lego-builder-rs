@@ -1106,6 +1106,7 @@ enum Tool {
     Add,
     Remove,
     Rotate,
+    Move,
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -1170,6 +1171,9 @@ struct LegoApp {
     color_idx: usize,
     rot: i32,
     layer: i32,
+    /// Pièce en cours de déplacement : (id, décalage x, décalage y du clic
+    /// de saisie par rapport à l'origine de la pièce).
+    moving: Option<(String, i32, i32)>,
     view_3d: bool,
     board_angle: f32,
     zoom_3d: f32,
@@ -1232,6 +1236,7 @@ impl LegoApp {
             color_idx: 0, // Rouge
             rot: 0,
             layer: 0,
+            moving: None,
             view_3d: false,
             board_angle: 0.0,
             zoom_3d: 1.0,
@@ -1483,20 +1488,118 @@ impl LegoApp {
                 }
             }
             Tool::Rotate => {
-                match rotate_at(&mut self.model, x, y, self.layer, GRID_W, GRID_H) {
-                    Some((idx, new_rot)) => {
-                        let name = self.model[idx].piece_type.clone();
-                        self.set_status(
-                            format!("{} pivotée à {}° autour de z", name, new_rot),
-                            false,
-                        );
+                // une pièce occupe-t-elle la case cliquée (couche active ou
+                // en dessous, comme rotate_at) ?
+                let piece_here = self
+                    .model
+                    .iter()
+                    .any(|p| p.z3() <= self.layer && contains(p, x, y));
+                if !piece_here {
+                    // case vide : clic « avant de poser » → on fait pivoter
+                    // l'orientation de la PROCHAINE pièce à poser
+                    self.rot = norm_rot(self.rot + 90);
+                    self.set_status(
+                        format!(
+                            "Orientation de la prochaine pièce : {}° — passe en ➕ Ajouter pour la poser",
+                            self.rot
+                        ),
+                        false,
+                    );
+                } else {
+                    match rotate_at(&mut self.model, x, y, self.layer, GRID_W, GRID_H) {
+                        Some((idx, new_rot)) => {
+                            let name = self.model[idx].piece_type.clone();
+                            self.set_status(
+                                format!("{} pivotée à {}° autour de z", name, new_rot),
+                                false,
+                            );
+                        }
+                        None => {
+                            self.set_status(
+                                "Rotation impossible ici (hors grille ou chevauchement)."
+                                    .to_string(),
+                                true,
+                            );
+                        }
                     }
+                }
+            }
+            Tool::Move => {
+                match self.moving.clone() {
                     None => {
-                        self.set_status(
-                            "Rotation impossible ici (pièce absente, hors grille ou chevauchement)."
-                                .to_string(),
-                            true,
-                        );
+                        // saisir la pièce sous le clic (couche active ou dessous)
+                        let mut target: Option<usize> = None;
+                        for l in (0..=self.layer).rev() {
+                            if let Some(idx) = self
+                                .model
+                                .iter()
+                                .position(|p| p.z3() == l && contains(p, x, y))
+                            {
+                                target = Some(idx);
+                                break;
+                            }
+                        }
+                        match target {
+                            Some(idx) => {
+                                let (id, px, py, name) = {
+                                    let p = &self.model[idx];
+                                    (p.id.clone(), p.x, p.y, p.piece_type.clone())
+                                };
+                                self.moving = Some((id, x - px, y - py));
+                                self.set_status(
+                                    format!(
+                                        "{} saisie — clique sur la case de destination (reclique sur la pièce pour annuler)",
+                                        name
+                                    ),
+                                    false,
+                                );
+                            }
+                            None => {
+                                self.set_status(
+                                    "Aucune pièce ici — clique sur une pièce posée pour la déplacer."
+                                        .to_string(),
+                                    true,
+                                );
+                            }
+                        }
+                    }
+                    Some((id, dx, dy)) => {
+                        let grabbed = self.model.iter().find(|p| p.id == id).map(|p| {
+                            (p.x, p.y, p.rot, p.piece_type.clone())
+                        });
+                        match grabbed {
+                            None => {
+                                self.moving = None;
+                            }
+                            Some((px, py, prot, name)) => {
+                                let (w, h, _) = piece_dims(&name, prot);
+                                let on_piece =
+                                    x >= px && x < px + w && y >= py && y < py + h;
+                                if on_piece {
+                                    // reclic sur la pièce saisie → annuler
+                                    self.moving = None;
+                                    self.set_status("Déplacement annulé.".to_string(), false);
+                                } else {
+                                    let nx = x - dx;
+                                    let ny = y - dy;
+                                    match move_piece(&mut self.model, &id, nx, ny, GRID_W, GRID_H) {
+                                        Ok(()) => {
+                                            self.moving = None;
+                                            self.set_status(
+                                                format!("{} déplacée en ({}, {})", name, nx, ny),
+                                                false,
+                                            );
+                                        }
+                                        Err(reason) => {
+                                            self.set_status(
+                                                format!("Déplacement impossible : {}.", reason),
+                                                true,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1629,7 +1732,14 @@ impl LegoApp {
             let (w, h, kind) = piece_dims(&p.piece_type, p.rot);
             let smooth = piece_smooth(&p.piece_type);
             let base = hex_to_color32(color_hex(&p.color));
-            let (color, piece_stroke) = if is_active {
+            let is_moving = self.tool == Tool::Move
+                && self
+                    .moving
+                    .as_ref()
+                    .map_or(false, |(id, _, _)| id == &p.id);
+            let (color, piece_stroke) = if is_moving {
+                (base, Stroke::new(2.5_f32, bl(BL_GREEN)))
+            } else if is_active {
                 (base, Stroke::new(2.0_f32, bl(BL_BLACK)))
             } else {
                 // couche du dessous en transparence
@@ -2197,6 +2307,54 @@ impl LegoApp {
                                 Color32::TRANSPARENT,
                                 Stroke::new(3.0_f32, bl(BL_GREEN)),
                             ));
+                        }
+                    }
+                    Tool::Move => {
+                        match self.moving.clone() {
+                            Some((id, dx, dy)) => {
+                                // aperçu de la pièce saisie à la destination
+                                if let Some(p) = self.model.iter().find(|p| p.id == id) {
+                                    let (w, h, _) = piece_dims(&p.piece_type, p.rot);
+                                    let nx = gx - dx;
+                                    let ny = gy - dy;
+                                    let in_bounds = nx >= 0
+                                        && ny >= 0
+                                        && nx + w <= GRID_W
+                                        && ny + h <= GRID_H;
+                                    let col = if in_bounds { bl(BL_GREEN) } else { bl(BL_RED) };
+                                    let x0 = origin.x + nx as f32 * cell;
+                                    let y0 = origin.y + ny as f32 * cell;
+                                    painter.add(egui::Shape::convex_polygon(
+                                        piece_corners(x0, y0, w, h, cell, center, ang),
+                                        Color32::TRANSPARENT,
+                                        Stroke::new(3.0_f32, col),
+                                    ));
+                                }
+                            }
+                            None => {
+                                // surbrillance de la pièce survolée
+                                let mut found: Option<&Placement> = None;
+                                for l in (0..=self.layer).rev() {
+                                    if let Some(p) = self
+                                        .model
+                                        .iter()
+                                        .find(|p| p.z3() == l && contains(p, gx, gy))
+                                    {
+                                        found = Some(p);
+                                        break;
+                                    }
+                                }
+                                if let Some(p) = found {
+                                    let (w, h, _) = piece_dims(&p.piece_type, p.rot);
+                                    let x0 = origin.x + p.x as f32 * cell;
+                                    let y0 = origin.y + p.y as f32 * cell;
+                                    painter.add(egui::Shape::convex_polygon(
+                                        piece_corners(x0, y0, w, h, cell, center, ang),
+                                        Color32::TRANSPARENT,
+                                        Stroke::new(3.0_f32, bl(BL_YELLOW)),
+                                    ));
+                                }
+                            }
                         }
                     }
                 }
@@ -3984,9 +4142,10 @@ fn draw_piece_front(painter: &egui::Painter, rect: egui::Rect, piece_type: &str,
 
 impl eframe::App for LegoApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // l'outil recolorer n'existe qu'en vue 2D
-        if self.view_3d && self.tool == Tool::Rotate {
+        // les outils Pivoter/Déplacer n'existent qu'en vue 2D
+        if self.view_3d && matches!(self.tool, Tool::Rotate | Tool::Move) {
             self.tool = Tool::Add;
+            self.moving = None;
         }
         // ----- Barre du haut : titre, vue, rotation, onglets, panneaux repliables -----
         // variables locales pour les fermetures imbriquées (évite les doubles
@@ -4161,6 +4320,7 @@ impl eframe::App for LegoApp {
                                     .clicked()
                                 {
                                     self.tool = Tool::Add;
+                                    self.moving = None;
                                 }
                                 let rem_fill = if self.tool == Tool::Remove { bl(BL_RED) } else { idle };
                                 if ui
@@ -4168,15 +4328,33 @@ impl eframe::App for LegoApp {
                                     .clicked()
                                 {
                                     self.tool = Tool::Remove;
+                                    self.moving = None;
                                 }
                                 if !self.view_3d {
                                     let rot_fill = if self.tool == Tool::Rotate { bl(BL_GREEN) } else { idle };
                                     if ui
                                         .add_sized([105.0, 34.0], egui::Button::new("🔄 Pivoter").fill(rot_fill))
-                                        .on_hover_text("Clic sur une pièce posée : +90° autour de z (0→90→180→270→0)")
+                                        .on_hover_text("Clic sur une pièce posée : +90° (0→90→180→270→0) · clic sur une case vide : +90° sur l'orientation de la prochaine pièce à poser")
                                         .clicked()
                                     {
                                         self.tool = Tool::Rotate;
+                                        self.moving = None;
+                                    }
+                                }
+                                if !self.view_3d {
+                                    let mov_fill = if self.tool == Tool::Move { bl(BL_YELLOW) } else { idle };
+                                    if ui
+                                        .add_sized([105.0, 34.0], egui::Button::new("✥ Déplacer").fill(mov_fill))
+                                        .on_hover_text("Clic sur une pièce posée pour la saisir, puis clic sur la case de destination · reclic sur la pièce saisie pour annuler")
+                                        .clicked()
+                                    {
+                                        if self.tool == Tool::Move && self.moving.is_some() {
+                                            self.moving = None;
+                                            self.set_status("Déplacement annulé.".to_string(), false);
+                                        } else {
+                                            self.tool = Tool::Move;
+                                            self.moving = None;
+                                        }
                                     }
                                 }
                             });
@@ -4186,7 +4364,17 @@ impl eframe::App for LegoApp {
                             if self.tool == Tool::Rotate {
                                 ui.label(
                                     egui::RichText::new(
-                                        "Pivoter : clic sur une pièce posée → +90° autour de z (0→90→180→270→0).",
+                                        "Pivoter : clic sur une pièce posée → +90° ; clic sur une case vide → +90° sur l'orientation de la prochaine pièce à poser.",
+                                    )
+                                    .small()
+                                    .italics(),
+                                );
+                                ui.add_space(4.0);
+                            }
+                            if self.tool == Tool::Move {
+                                ui.label(
+                                    egui::RichText::new(
+                                        "Déplacer : clic sur une pièce posée pour la saisir, puis clic sur la case de destination (reclic sur la pièce saisie pour annuler).",
                                     )
                                     .small()
                                     .italics(),
@@ -4330,16 +4518,6 @@ impl eframe::App for LegoApp {
                                 }
                             }
 
-                            ui.add_space(10.0);
-                            ui.label(egui::RichText::new("ROTATION PIÈCE").strong().small());
-                            ui.horizontal(|ui| {
-                                ui.selectable_value(&mut self.rot, 0, "↻ 0°");
-                                ui.selectable_value(&mut self.rot, 90, "↻ 90°");
-                            });
-                            ui.horizontal(|ui| {
-                                ui.selectable_value(&mut self.rot, 180, "↻ 180°");
-                                ui.selectable_value(&mut self.rot, 270, "↻ 270°");
-                            });
 
                             ui.add_space(8.0);
                             if !self.status.is_empty() {
@@ -4596,16 +4774,6 @@ impl eframe::App for LegoApp {
                                 &height_label(piece_height_of(&piece_name))
                             ));
 
-                            ui.add_space(10.0);
-                            ui.label(egui::RichText::new("ROTATION PIÈCE").strong().small());
-                            ui.horizontal(|ui| {
-                                ui.selectable_value(&mut self.rot, 0, "↻ 0°");
-                                ui.selectable_value(&mut self.rot, 90, "↻ 90°");
-                            });
-                            ui.horizontal(|ui| {
-                                ui.selectable_value(&mut self.rot, 180, "↻ 180°");
-                                ui.selectable_value(&mut self.rot, 270, "↻ 270°");
-                            });
 
                             ui.add_space(8.0);
                             if !self.status.is_empty() {

@@ -903,6 +903,52 @@ pub fn stack_target_layer(
     None
 }
 
+/// Déplace une pièce (repérée par son `id`) vers une nouvelle origine
+/// (new_x, new_y), en conservant rotation et couche. Vérifie les limites de
+/// la grille et les chevauchements (empreinte + plage verticale) avec les
+/// autres pièces — même exception pin <-> barre Technic que fits/rotate_at.
+/// Renvoie Ok(()) ou Err(raison).
+pub fn move_piece(
+    model: &mut Vec<Placement>,
+    id: &str,
+    new_x: i32,
+    new_y: i32,
+    grid_w: i32,
+    grid_h: i32,
+) -> Result<(), String> {
+    let idx = model
+        .iter()
+        .position(|p| p.id == id)
+        .ok_or_else(|| "pièce introuvable".to_string())?;
+    let (w, h, kind) = piece_dims(&model[idx].piece_type, model[idx].rot);
+    if new_x < 0 || new_y < 0 || new_x + w > grid_w || new_y + h > grid_h {
+        return Err("hors grille".to_string());
+    }
+    let pz0 = model[idx].z0();
+    let pz1 = pz0 + piece_height_of(&model[idx].piece_type);
+    let ok = model.iter().enumerate().all(|(i, q)| {
+        if i == idx {
+            return true;
+        }
+        let qz0 = q.z0();
+        let qz1 = qz0 + piece_height_of(&q.piece_type);
+        if pz1 <= qz0 || qz1 <= pz0 {
+            return true;
+        }
+        let (qw, qh, qkind) = piece_dims(&q.piece_type, q.rot);
+        if !rects_overlap(new_x, new_y, w, h, q.x, q.y, qw, qh) {
+            return true;
+        }
+        matches!((kind, qkind), (Kind::Pin, Kind::Technic) | (Kind::Technic, Kind::Pin))
+    });
+    if !ok {
+        return Err("chevauchement avec une autre pièce".to_string());
+    }
+    model[idx].x = new_x;
+    model[idx].y = new_y;
+    Ok(())
+}
+
 pub fn remove_at(model: &mut Vec<Placement>, x: i32, y: i32, layer: i32) -> Option<Placement> {
     // `layer` en tiers de brique ; correspondance exacte sur la couche
     let idx = model
@@ -1569,6 +1615,30 @@ mod tests {
         assert!(add_piece(&mut model, "Brique 1x1", "Rouge", 0, 0, 0, 0, false).is_none());
         assert!(add_piece(&mut model, "Brique 1x1", "Rouge", 0, 2, 0, 0, false).is_none());
         assert_eq!(piece_dims("Charnière à tige 1x2", 90), (2, 1, Kind::HingeMale));
+    }
+
+    #[test]
+    fn test_deplacer() {
+        let mut model = vec![];
+        add_piece(&mut model, "Brique 1x2", "Rouge", 0, 0, 0, 0, false).unwrap();
+        add_piece(&mut model, "Brique 1x1", "Bleu", 5, 5, 0, 0, false).unwrap();
+        let id = model[0].id.clone();
+        // déplacement libre
+        assert!(move_piece(&mut model, &id, 3, 3, GRID_W, GRID_H).is_ok());
+        assert_eq!((model[0].x, model[0].y), (3, 3));
+        // hors grille (1x2 en y=31 déborderait)
+        assert!(move_piece(&mut model, &id, 0, GRID_H - 1, GRID_W, GRID_H).is_err());
+        assert!(move_piece(&mut model, &id, -1, 0, GRID_W, GRID_H).is_err());
+        // chevauchement avec la brique 1x1 en (5,5) : 1x2 en (5,4) couvre (5,5)
+        assert!(move_piece(&mut model, &id, 5, 4, GRID_W, GRID_H).is_err());
+        // à côté sans chevauchement : ok
+        assert!(move_piece(&mut model, &id, 4, 5, GRID_W, GRID_H).is_ok());
+        assert_eq!((model[0].x, model[0].y), (4, 5));
+        // id inconnu
+        assert!(move_piece(&mut model, "nope", 0, 0, GRID_W, GRID_H).is_err());
+        // la rotation et la couche sont conservées
+        assert_eq!(model[0].rot, 0);
+        assert_eq!(model[0].z3(), 0);
     }
 
     #[test]

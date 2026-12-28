@@ -344,7 +344,7 @@ fn add_cylinder(mb: &mut MeshBuilder, cx: f32, cy: f32, ra: f32, rb: f32, z0: f3
 
 /// Pente : dos vertical, dessus plat (1 stud) avec tenons, rampe descendante,
 /// lèvre avant, côtés en pentagone — même géométrie que slope_faces_3d.
-fn add_slope(mb: &mut MeshBuilder, p: &Placement, wl: i32, hl: i32, z0: f32, z1: f32, col: [f32; 3]) {
+fn add_slope(mb: &mut MeshBuilder, p: &Placement, wl: i32, hl: i32, z0: f32, z1: f32, col: [f32; 3], inv: bool) {
     let t = 1.0_f32.min(hl as f32);
     let bh = z1 - z0;
     let run = (hl as f32 - t).max(0.0);
@@ -354,11 +354,14 @@ fn add_slope(mb: &mut MeshBuilder, p: &Placement, wl: i32, hl: i32, z0: f32, z1:
     let hlf = hl as f32;
     let prot = p.rot;
     let map_pt = |lx: f32, ly: f32, z: f32| -> [f32; 3] {
+        let ly = if inv { hl as f32 - ly } else { ly };
         let (bx, by) = slope_map(p.x, p.y, prot, wl, hl, lx, ly);
         [bx, by, z]
     };
     // les normales locales subissent la même rotation que les positions
+    // (miroir sur y pour la pente inversée)
     let map_n = |nx: f32, ny: f32, nz: f32| -> [f32; 3] {
+        let ny = if inv { -ny } else { ny };
         let (rx, ry) = rot_normal(prot, nx, ny);
         [rx, ry, nz]
     };
@@ -418,7 +421,8 @@ fn add_slope(mb: &mut MeshBuilder, p: &Placement, wl: i32, hl: i32, z0: f32, z1:
     mb.poly(&right, map_n(1.0, 0.0, 0.0), col);
     // tenons sur le dessus plat
     for sx in 0..wl {
-        let (bx, by) = slope_map(p.x, p.y, prot, wl, hl, sx as f32 + 0.5, 0.5);
+        let ly = if inv { hl as f32 - 0.5 } else { 0.5 };
+        let (bx, by) = slope_map(p.x, p.y, prot, wl, hl, sx as f32 + 0.5, ly);
         add_stud(mb, bx, by, z1, col);
     }
 }
@@ -982,9 +986,9 @@ pub fn build_mesh(model: &[Placement]) -> Vec<f32> {
                     }
                 }
             }
-            Kind::Slope => {
+            Kind::Slope | Kind::SlopeInv => {
                 if let Some(d) = piece_def(&p.piece_type) {
-                    add_slope(&mut mb, p, d.w, d.h, z0, z1, col);
+                    add_slope(&mut mb, p, d.w, d.h, z0, z1, col, kind == Kind::SlopeInv);
                 }
             }
             Kind::Technic => {
@@ -1035,6 +1039,98 @@ pub fn build_mesh(model: &[Placement]) -> Vec<f32> {
                         );
                     }
                 }
+            }
+            Kind::Arch | Kind::ArchTall => {
+                add_box(&mut mb, x, y, z0, wf, hf, z1, col);
+                if !smooth {
+                    for sx in 0..w {
+                        for sy in 0..h {
+                            add_stud(&mut mb, x + sx as f32 + 0.5, y + sy as f32 + 0.5, z1, col);
+                        }
+                    }
+                }
+                // ouverture en arc sombre sur les faces ±x (tunnel traversant)
+                let dark = [col[0] * 0.15, col[1] * 0.15, col[2] * 0.15];
+                let rx = ((hf - 2.0) / 2.0).max(0.3);
+                let rz = (rx / LAYER_IN_STUDS).min((z1 - z0) * 0.75);
+                let cy = y + hf / 2.0;
+                for (fx, nx) in [(x, -1.0f32), (x + wf, 1.0f32)] {
+                    let off = if nx > 0.0 { 0.002 } else { -0.002 };
+                    const NH: usize = 20;
+                    for i in 0..NH {
+                        let a0 = i as f32 / NH as f32 * std::f32::consts::PI;
+                        let a1 = (i + 1) as f32 / NH as f32 * std::f32::consts::PI;
+                        mb.tri(
+                            [fx + off, cy, z0],
+                            [fx + off, cy + rx * a0.cos(), z0 + rz * a0.sin()],
+                            [fx + off, cy + rx * a1.cos(), z0 + rz * a1.sin()],
+                            [nx, 0.0, 0.0],
+                            dark,
+                        );
+                    }
+                }
+            }
+            Kind::Window => {
+                add_box(&mut mb, x, y, z0, wf, hf, z1, col);
+                // ouvertures carrées sombres sur les 4 faces latérales
+                let dark = [col[0] * 0.15, col[1] * 0.15, col[2] * 0.15];
+                let zc = (z0 + z1) / 2.0;
+                let half = 0.25_f32;
+                let zh = (z1 - z0) * 0.3;
+                for (fx, fy, nx, ny) in [
+                    (x, y + hf / 2.0, -1.0f32, 0.0f32),
+                    (x + wf, y + hf / 2.0, 1.0, 0.0),
+                    (x + wf / 2.0, y, 0.0, -1.0),
+                    (x + wf / 2.0, y + hf, 0.0, 1.0),
+                ] {
+                    let (ux, uy) = if nx != 0.0 { (0.0f32, 1.0f32) } else { (1.0, 0.0) };
+                    let ox = fx + nx * 0.002;
+                    let oy = fy + ny * 0.002;
+                    mb.quad(
+                        [ox - ux * half, oy - uy * half, zc - zh],
+                        [ox + ux * half, oy + uy * half, zc - zh],
+                        [ox + ux * half, oy + uy * half, zc + zh],
+                        [ox - ux * half, oy - uy * half, zc + zh],
+                        [nx, ny, 0.0],
+                        dark,
+                    );
+                }
+                // tenon creux sur le dessus
+                add_hollow_stud(
+                    &mut mb,
+                    x + wf / 2.0,
+                    y + hf / 2.0,
+                    z1,
+                    z1 + STUD_HEIGHT_LAYERS,
+                    STUD_RADIUS_STUDS,
+                    STUD_RADIUS_STUDS * 0.5,
+                    col,
+                    dark,
+                );
+            }
+            Kind::Door => {
+                add_box(&mut mb, x, y, z0, wf, hf, z1, col);
+                // rainures verticales sombres sur les grandes faces ±x
+                let dark = [col[0] * 0.6, col[1] * 0.6, col[2] * 0.6];
+                for (fx, nx) in [(x, -1.0f32), (x + wf, 1.0f32)] {
+                    let off = if nx > 0.0 { 0.002 } else { -0.002 };
+                    let mut k = 1;
+                    while (k as f32) * 0.5 < hf {
+                        let ly = y + k as f32 * 0.5;
+                        mb.quad(
+                            [fx + off, ly - 0.02, z0 + 0.05],
+                            [fx + off, ly + 0.02, z0 + 0.05],
+                            [fx + off, ly + 0.02, z1 - 0.05],
+                            [fx + off, ly - 0.02, z1 - 0.05],
+                            [nx, 0.0, 0.0],
+                            dark,
+                        );
+                        k += 1;
+                    }
+                }
+                // gond : petit bloc qui dépasse sur le bord -y à mi-hauteur
+                let zc = (z0 + z1) / 2.0;
+                add_box(&mut mb, x + wf / 2.0 - 0.1, y - 0.25, zc - 0.15, 0.2, 0.25, zc + 0.15, col);
             }
             _ => {
                 // Briques et plaques : boîte + tenons pleins

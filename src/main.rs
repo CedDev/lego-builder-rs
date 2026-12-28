@@ -85,6 +85,7 @@ fn category_indices(kind: Kind) -> Vec<usize> {
             d.kind == kind
                 || (kind == Kind::Brick && d.kind == Kind::Plate)
                 || (kind == Kind::Round && d.kind == Kind::RoundPlate)
+                || (kind == Kind::Arch && d.kind == Kind::ArchTall)
         })
         .map(|(i, _)| i)
         .collect()
@@ -96,6 +97,7 @@ fn stock_cat(kind: Kind) -> Kind {
     match kind {
         Kind::Plate => Kind::Brick,
         Kind::RoundPlate => Kind::Round,
+        Kind::ArchTall => Kind::Arch,
         k => k,
     }
 }
@@ -113,6 +115,21 @@ fn category_label(kind: Kind) -> &'static str {
         Kind::Axle => "🔧 Axes & Connecteurs",
         Kind::Rack => "📐 Crémaillères",
         Kind::Pin => "📌 Pins",
+        Kind::SlopeInv => "🔻 Pentes inversées",
+        Kind::Arch | Kind::ArchTall => "🏛 Arches",
+        Kind::Window => "🪟 Fenêtres",
+        Kind::Door => "🚪 Portes",
+    }
+}
+
+/// Label de hauteur d'une pièce (« 1/3 », « 1 », « 2 », « 6 » briques).
+fn height_label(h: f32) -> String {
+    if h < 1.0 {
+        "1/3".to_string()
+    } else if (h - h.round()).abs() < 0.01 {
+        format!("{}", h.round() as i32)
+    } else {
+        format!("{:.1}", h)
     }
 }
 
@@ -142,6 +159,7 @@ fn slope_faces_3d(
     z0: f32,
     z1: f32,
     iso: &impl Fn(f32, f32, f32) -> Pos2,
+    inv: bool,
 ) -> Vec<((f32, f32, f32), Vec<Pos2>)> {
     let t = 1.0_f32.min(hl as f32);
     let bh = z1 - z0;
@@ -153,10 +171,11 @@ fn slope_faces_3d(
     let wlf = wl as f32;
     let hlf = hl as f32;
     let pt = |lx: f32, ly: f32, z: f32| {
+        let ly = if inv { hlf - ly } else { ly };
         let (bx, by) = slope_map(p.x, p.y, p.rot, wl, hl, lx, ly);
         iso(bx, by, z)
     };
-    vec![
+    let faces = vec![
         // dos vertical (normale -y)
         (
             (0.0, -1.0, 0.0),
@@ -199,7 +218,16 @@ fn slope_faces_3d(
                 pt(wlf, hlf, z0),
             ],
         ),
-    ]
+    ];
+    if inv {
+        // miroir sur l'axe y local : les normales suivent le même miroir
+        faces
+            .into_iter()
+            .map(|((nx, ny, nz), poly)| ((nx, -ny, nz), poly))
+            .collect()
+    } else {
+        faces
+    }
 }
 
 /// Texture pointillée de la rampe (surface texturée du plan « Sloped Bricks ») :
@@ -217,6 +245,7 @@ fn draw_slope_texture_3d(
     c: f32,
     s: f32,
     cell: f32,
+    inv: bool,
 ) {
     let t = 1.0_f32.min(hl as f32);
     let run = hl as f32 - t;
@@ -227,12 +256,17 @@ fn draw_slope_texture_3d(
     let drop = (bh * (1.0 - SLOPE_LIP)).min(run * SLOPE_MAX_DROP);
     let z_lip = z1 - drop;
     // rampe visible ? normale (0, drop, run) tournée du même angle que le plateau
-    let rnx = -drop * s;
-    let rny = drop * c;
+    // (miroir sur y pour la pente inversée)
+    let (rnx, rny) = if inv {
+        (drop * s, -drop * c)
+    } else {
+        (-drop * s, drop * c)
+    };
     if rnx + rny + VIEW_Z * run <= 0.0 {
         return;
     }
     let pt = |lx: f32, ly: f32, z: f32| {
+        let ly = if inv { hl as f32 - ly } else { ly };
         let (bx, by) = slope_map(p.x, p.y, p.rot, wl, hl, lx, ly);
         iso(bx, by, z)
     };
@@ -775,13 +809,23 @@ fn draw_piece_preview(
         draw_rack_2d(ui.painter(), pr.min.x, pr.min.y, dw, dh, scale, color, rect.center(), 0.0, rot);
         return;
     }
-    if kind == Kind::Slope {
+    if kind == Kind::Slope || kind == Kind::SlopeInv {
         // aperçu en coin : côté haut à gauche, rampe vers la droite
-        let (ta, tb, tc) = (
-            egui::pos2(pr.min.x, pr.max.y),
-            egui::pos2(pr.min.x, pr.min.y),
-            egui::pos2(pr.max.x, pr.max.y),
-        );
+        // (miroir horizontal pour la pente inversée)
+        let inv = kind == Kind::SlopeInv;
+        let (ta, tb, tc) = if inv {
+            (
+                egui::pos2(pr.max.x, pr.max.y),
+                egui::pos2(pr.max.x, pr.min.y),
+                egui::pos2(pr.min.x, pr.max.y),
+            )
+        } else {
+            (
+                egui::pos2(pr.min.x, pr.max.y),
+                egui::pos2(pr.min.x, pr.min.y),
+                egui::pos2(pr.max.x, pr.max.y),
+            )
+        };
         let tri = vec![ta, tb, tc];
         ui.painter().add(egui::Shape::convex_polygon(tri, color, stroke));
         // texture pointillée (surface texturée de la rampe)
@@ -797,7 +841,11 @@ fn draw_piece_preview(
                 ui.painter().circle_filled(dp, 1.0, dot_col);
             }
         }
-        let sc = egui::pos2(pr.min.x + scale * 0.5, pr.min.y + scale * 0.5);
+        let sc = if inv {
+            egui::pos2(pr.max.x - scale * 0.5, pr.min.y + scale * 0.5)
+        } else {
+            egui::pos2(pr.min.x + scale * 0.5, pr.min.y + scale * 0.5)
+        };
         ui.painter().circle_stroke(
             sc,
             (scale * 0.3).max(2.0),
@@ -1483,9 +1531,18 @@ impl LegoApp {
             };
             let x0 = origin.x + p.x as f32 * cell;
             let y0 = origin.y + p.y as f32 * cell;
-            if kind == Kind::Slope {
+            if kind == Kind::Slope || kind == Kind::SlopeInv {
                 let d = piece_def(&p.piece_type).expect("pièce inconnue");
                 let (wl, hl) = (d.w, d.h);
+                let inv = kind == Kind::SlopeInv;
+                // mapping local -> plateau, miroir sur y pour la pente inversée
+                let sm = |lx: f32, ly: f32| {
+                    if inv {
+                        slope_map(p.x, p.y, p.rot, wl, hl, lx, hl as f32 - ly)
+                    } else {
+                        slope_map(p.x, p.y, p.rot, wl, hl, lx, ly)
+                    }
+                };
                 let t = 1.0_f32.min(hl as f32);
                 // emprise complète
                 painter.add(egui::Shape::convex_polygon(
@@ -1502,7 +1559,7 @@ impl LegoApp {
                 ]
                 .iter()
                 .map(|(lx, ly)| {
-                    let (bx, by) = slope_map(p.x, p.y, p.rot, wl, hl, *lx, *ly);
+                    let (bx, by) = sm(*lx, *ly);
                     rotate_pt(origin + egui::vec2(bx * cell, by * cell), center, ang)
                 })
                 .collect();
@@ -1527,7 +1584,7 @@ impl LegoApp {
                         for j in 0..nv {
                             let lx = (i as f32 + 0.5) / nu as f32 * wl as f32;
                             let ly = t + (j as f32 + 0.5) / nv as f32 * (hl as f32 - t);
-                            let (bx, by) = slope_map(p.x, p.y, p.rot, wl, hl, lx, ly);
+                            let (bx, by) = sm(lx, ly);
                             let cc =
                                 rotate_pt(origin + egui::vec2(bx * cell, by * cell), center, ang);
                             painter.circle_filled(cc, 1.0, dot_col);
@@ -1537,7 +1594,7 @@ impl LegoApp {
                 // tenons sur le dessus plat (seulement sur la couche active)
                 if is_active {
                     for sx in 0..wl {
-                        let (bx, by) = slope_map(p.x, p.y, p.rot, wl, hl, sx as f32 + 0.5, 0.5);
+                        let (bx, by) = sm(sx as f32 + 0.5, 0.5);
                         let cc = rotate_pt(origin + egui::vec2(bx * cell, by * cell), center, ang);
                         painter.circle(
                             cc,
@@ -1710,6 +1767,106 @@ impl LegoApp {
                 // tige Technic vue de dessus
                 let (diam, stop) = axle_spec(&p.piece_type);
                 draw_axle_2d(&painter, x0, y0, w, h, cell, diam, stop, color, center, ang, p.rot);
+            } else if kind == Kind::Arch || kind == Kind::ArchTall {
+                // arche vue de dessus : empreinte + tenons + bande sombre
+                // marquant le tunnel sous le dessous (entre les pieds)
+                let d = piece_def(&p.piece_type).expect("pièce inconnue");
+                painter.add(egui::Shape::convex_polygon(
+                    piece_corners(x0, y0, w, h, cell, center, ang),
+                    color,
+                    piece_stroke,
+                ));
+                if is_active {
+                    let band: Vec<Pos2> = [(0.0, 1.0), (d.w as f32, 1.0), (d.w as f32, d.h as f32 - 1.0), (0.0, d.h as f32 - 1.0)]
+                        .iter()
+                        .map(|(lx, ly)| {
+                            let (bx, by) = rot_map(p.rot, d.w as f32, d.h as f32, *lx, *ly);
+                            rotate_pt(
+                                origin + egui::vec2((p.x as f32 + bx) * cell, (p.y as f32 + by) * cell),
+                                center,
+                                ang,
+                            )
+                        })
+                        .collect();
+                    painter.add(egui::Shape::convex_polygon(
+                        band,
+                        color.linear_multiply(0.55),
+                        Stroke::NONE,
+                    ));
+                    for sx in 0..w {
+                        for sy in 0..h {
+                            let cc = rotate_pt(
+                                egui::pos2(x0 + (sx as f32 + 0.5) * cell, y0 + (sy as f32 + 0.5) * cell),
+                                center,
+                                ang,
+                            );
+                            painter.circle(
+                                cc,
+                                stud_r,
+                                shade(color, 10),
+                                Stroke::new(1.0_f32, Color32::from_black_alpha(80)),
+                            );
+                        }
+                    }
+                }
+            } else if kind == Kind::Window {
+                // fenêtre vue de dessus : empreinte + tenon creux
+                painter.add(egui::Shape::convex_polygon(
+                    piece_corners(x0, y0, w, h, cell, center, ang),
+                    color,
+                    piece_stroke,
+                ));
+                if is_active {
+                    let cc = rotate_pt(
+                        egui::pos2(x0 + w as f32 * cell / 2.0, y0 + h as f32 * cell / 2.0),
+                        center,
+                        ang,
+                    );
+                    painter.circle(
+                        cc,
+                        stud_r,
+                        shade(color, 10),
+                        Stroke::new(1.0_f32, Color32::from_black_alpha(80)),
+                    );
+                    painter.circle_filled(cc, stud_r * 0.5, Color32::from_rgb(30, 30, 30));
+                }
+            } else if kind == Kind::Door {
+                // porte vue de dessus : panneau lisse + rainures + gond
+                let d = piece_def(&p.piece_type).expect("pièce inconnue");
+                painter.add(egui::Shape::convex_polygon(
+                    piece_corners(x0, y0, w, h, cell, center, ang),
+                    color,
+                    piece_stroke,
+                ));
+                if is_active {
+                    for k in 1..d.h {
+                        let (bx0, by0) = rot_map(p.rot, d.w as f32, d.h as f32, 0.0, k as f32);
+                        let (bx1, by1) =
+                            rot_map(p.rot, d.w as f32, d.h as f32, d.w as f32, k as f32);
+                        painter.line_segment(
+                            [
+                                rotate_pt(
+                                    origin + egui::vec2((p.x as f32 + bx0) * cell, (p.y as f32 + by0) * cell),
+                                    center,
+                                    ang,
+                                ),
+                                rotate_pt(
+                                    origin + egui::vec2((p.x as f32 + bx1) * cell, (p.y as f32 + by1) * cell),
+                                    center,
+                                    ang,
+                                ),
+                            ],
+                            Stroke::new(1.0_f32, shade(color, -45)),
+                        );
+                    }
+                    let (bx, by) = rot_map(p.rot, d.w as f32, d.h as f32, d.w as f32 / 2.0, 0.0);
+                    let cc = rotate_pt(
+                        origin + egui::vec2((p.x as f32 + bx) * cell, (p.y as f32 + by) * cell),
+                        center,
+                        ang,
+                    );
+                    painter.circle_filled(cc, (0.15 * cell).max(2.0), shade(color, -60));
+                }
             } else {
                 painter.add(egui::Shape::convex_polygon(
                     piece_corners(x0, y0, w, h, cell, center, ang),
@@ -2033,7 +2190,7 @@ impl LegoApp {
             piece_name,
             pw,
             ph,
-            if piece_height(pkind) < 1.0 { "1/3" } else { "1" }
+            &height_label(piece_height(pkind))
         ));
         ui.add_space(6.0);
         ui.horizontal(|ui| {
@@ -3138,10 +3295,11 @@ fn draw_piece_front(painter: &egui::Painter, rect: egui::Rect, piece_type: &str,
         );
         return;
     };
-    let body_h = if matches!(def.kind, Kind::Plate | Kind::RoundPlate) {
-        PLATE_H
-    } else {
-        BRICK_H
+    let body_h = match def.kind {
+        Kind::Plate | Kind::RoundPlate => PLATE_H,
+        Kind::ArchTall => 2.0 * BRICK_H,
+        Kind::Door => 6.0 * BRICK_H,
+        _ => BRICK_H,
     };
     let l = def.w.max(def.h) as f32; // longueur de la face visible (en pas)
     let round = matches!(def.kind, Kind::Round | Kind::RoundPlate);
@@ -3295,8 +3453,10 @@ fn draw_piece_front(painter: &egui::Painter, rect: egui::Rect, piece_type: &str,
         return;
     }
 
-    if def.kind == Kind::Slope {
+    if def.kind == Kind::Slope || def.kind == Kind::SlopeInv {
         // profil de pente : face haute à gauche, rampe 26,565° vers la droite
+        // (miroir horizontal pour la pente inversée)
+        let inv = def.kind == Kind::SlopeInv;
         let high = BRICK_H;
         let low = PLATE_H;
         let run = 2.0 * (high - low); // tan 26,565° = 1/2
@@ -3308,11 +3468,19 @@ fn draw_piece_front(painter: &egui::Painter, rect: egui::Rect, piece_type: &str,
             egui::pos2(x0 + flat * s, y_bottom - high * s),
             egui::pos2(x0, y_bottom - high * s),
         ];
+        let pts = if inv {
+            pts.iter()
+                .map(|p| egui::pos2(x0 + l * s - (p.x - x0), p.y))
+                .collect::<Vec<_>>()
+        } else {
+            pts
+        };
         painter.add(egui::Shape::convex_polygon(pts, col, edge_stroke));
         if studs {
             let n = (flat.round() as usize).max(1);
             for i in 0..n {
-                let cx = x0 + ((i as f32 + 0.5) / n as f32) * flat * s;
+                let fx = ((i as f32 + 0.5) / n as f32) * flat * s;
+                let cx = if inv { x0 + l * s - fx } else { x0 + fx };
                 let r = egui::Rect::from_min_size(
                     egui::pos2(cx - STUD_D * s / 2.0, y_bottom - (high + STUD_H) * s),
                     egui::vec2(STUD_D * s, STUD_H * s + 1.0),
@@ -3367,6 +3535,86 @@ fn draw_piece_front(painter: &egui::Painter, rect: egui::Rect, piece_type: &str,
             painter.rect_filled(r, zero, shade(col, 35));
             painter.rect_stroke(r, zero, edge_stroke, egui::StrokeKind::Middle);
         }
+        return;
+    }
+
+    if def.kind == Kind::Arch || def.kind == Kind::ArchTall {
+        // arche vue de face : grande face + ouverture en arc sombre en bas
+        let body =
+            egui::Rect::from_min_max(egui::pos2(x0, y_top), egui::pos2(x0 + l * s, y_bottom));
+        painter.rect_filled(body, zero, col);
+        painter.rect_stroke(body, zero, edge_stroke, egui::StrokeKind::Middle);
+        let rx = ((l - 2.0) / 2.0).max(0.3) * s;
+        let rz = (rx / s).min(body_h * 0.75) * s;
+        let cc = egui::pos2(x0 + l * s / 2.0, y_bottom);
+        let arc: Vec<Pos2> = (0..=20)
+            .map(|i| {
+                let a = i as f32 / 20.0 * std::f32::consts::PI;
+                egui::pos2(cc.x + rx * a.cos(), cc.y - rz * a.sin())
+            })
+            .collect();
+        painter.add(egui::Shape::convex_polygon(
+            arc,
+            Color32::from_rgb(30, 30, 30),
+            edge_stroke,
+        ));
+        if studs {
+            let n = l.round() as usize;
+            for i in 0..n {
+                let cx = x0 + (i as f32 + 0.5) * s;
+                let r = egui::Rect::from_min_size(
+                    egui::pos2(cx - STUD_D * s / 2.0, y_top - STUD_H * s),
+                    egui::vec2(STUD_D * s, STUD_H * s + 1.0),
+                );
+                painter.rect_filled(r, zero, shade(col, 35));
+                painter.rect_stroke(r, zero, edge_stroke, egui::StrokeKind::Middle);
+            }
+        }
+        return;
+    }
+
+    if def.kind == Kind::Window {
+        // fenêtre 1x1 vue de face : ouverture carrée sombre + tenon creux
+        let body =
+            egui::Rect::from_min_max(egui::pos2(x0, y_top), egui::pos2(x0 + l * s, y_bottom));
+        painter.rect_filled(body, zero, col);
+        painter.rect_stroke(body, zero, edge_stroke, egui::StrokeKind::Middle);
+        let wc = egui::pos2(x0 + l * s / 2.0, (y_top + y_bottom) / 2.0);
+        let wr = egui::Rect::from_center_size(wc, egui::vec2(0.5 * s, 0.4 * s));
+        painter.rect_filled(wr, zero, Color32::from_rgb(30, 30, 30));
+        painter.rect_stroke(wr, zero, edge_stroke, egui::StrokeKind::Middle);
+        // tenon creux (anneau)
+        let r = egui::Rect::from_min_size(
+            egui::pos2(wc.x - STUD_D * s / 2.0, y_top - STUD_H * s),
+            egui::vec2(STUD_D * s, STUD_H * s + 1.0),
+        );
+        painter.rect_filled(r, zero, shade(col, 35));
+        painter.rect_stroke(r, zero, edge_stroke, egui::StrokeKind::Middle);
+        let inner = egui::Rect::from_center_size(
+            egui::pos2(wc.x, y_top - STUD_H * s / 2.0),
+            egui::vec2(STUD_D * s * 0.5, STUD_H * s * 0.6),
+        );
+        painter.rect_filled(inner, zero, Color32::from_rgb(30, 30, 30));
+        return;
+    }
+
+    if def.kind == Kind::Door {
+        // porte vue de face : panneau rainuré + gond sur le bord gauche
+        let body =
+            egui::Rect::from_min_max(egui::pos2(x0, y_top), egui::pos2(x0 + l * s, y_bottom));
+        painter.rect_filled(body, zero, col);
+        painter.rect_stroke(body, zero, edge_stroke, egui::StrokeKind::Middle);
+        let nribs = (l * 2.0).round() as usize;
+        for i in 1..nribs {
+            let rx = x0 + i as f32 * 0.5 * s;
+            painter.line_segment(
+                [egui::pos2(rx, y_top + 2.0), egui::pos2(rx, y_bottom - 2.0)],
+                Stroke::new(1.0_f32, shade(col, -45)),
+            );
+        }
+        let hc = egui::pos2(x0 - 0.10 * s, (y_top + y_bottom) / 2.0);
+        painter.circle_filled(hc, (0.13 * s).max(2.0), shade(col, -25));
+        painter.circle_stroke(hc, (0.13 * s).max(2.0), edge_stroke);
         return;
     }
 
@@ -3669,7 +3917,11 @@ impl eframe::App for LegoApp {
                                         Kind::Brick,
                                         Kind::Round,
                                         Kind::Slope,
+                                        Kind::SlopeInv,
+                                        Kind::Arch,
                                         Kind::Headlight,
+                                        Kind::Window,
+                                        Kind::Door,
                                         Kind::Technic,
                                         Kind::Gear,
                                         Kind::Axle,
@@ -3762,6 +4014,10 @@ impl eframe::App for LegoApp {
                                 ui.selectable_value(&mut self.category, Kind::Axle, "🔧 Axes & Connecteurs");
                                 ui.selectable_value(&mut self.category, Kind::Rack, "📐 Crémaillères");
                                 ui.selectable_value(&mut self.category, Kind::Pin, "📌 Pins");
+                                ui.selectable_value(&mut self.category, Kind::SlopeInv, "🔻 Pentes inversées");
+                                ui.selectable_value(&mut self.category, Kind::Arch, "🏛 Arches");
+                                ui.selectable_value(&mut self.category, Kind::Window, "🪟 Fenêtres");
+                                ui.selectable_value(&mut self.category, Kind::Door, "🚪 Portes");
                             });
                             // garder la pièce preset sélectionnée dans la catégorie active
                             let indices = category_indices(self.category);
@@ -3954,7 +4210,7 @@ impl eframe::App for LegoApp {
                             ui.label(format!(
                                 "{} — empreinte {pw}×{ph} studs, hauteur {} brique",
                                 piece_name,
-                                if piece_height(pkind) < 1.0 { "1/3" } else { "1" }
+                                &height_label(piece_height(pkind))
                             ));
 
                             ui.add_space(10.0);
@@ -4165,6 +4421,139 @@ fn model_hash(model: &[Placement]) -> u64 {
     h.finish()
 }
 
+/// Décals 3D d'une arche : ouverture en arc sombre (demi-ellipse) sur les
+/// faces ±x visibles — le tunnel traverse l'épaisseur de 1 stud.
+fn draw_arch_decals_3d(
+    painter: &egui::Painter,
+    p: &Placement,
+    z0: f32,
+    z1: f32,
+    iso: &impl Fn(f32, f32, f32) -> Pos2,
+    c: f32,
+    s: f32,
+) {
+    let Some(d) = piece_def(&p.piece_type) else {
+        return;
+    };
+    let (wl, hl) = (d.w as f32, d.h as f32);
+    let bh = z1 - z0;
+    // portée de l'arc : longueur - 2 pas (1 pas de pied à chaque bout)
+    let rx = ((hl - 2.0) / 2.0).max(0.3);
+    let rz = (rx / LAYER_IN_STUDS).min(bh * 0.75);
+    let dark = Color32::from_rgb(30, 30, 30);
+    for (lx, nx, ny) in [(0.0_f32, -1.0_f32, 0.0_f32), (wl, 1.0, 0.0)] {
+        let rnx = nx * c - ny * s;
+        let rny = nx * s + ny * c;
+        if rnx + rny <= 0.0 {
+            continue;
+        }
+        let poly: Vec<Pos2> = (0..=20)
+            .map(|i| {
+                let a = i as f32 / 20.0 * std::f32::consts::PI;
+                let ly = hl / 2.0 + rx * a.cos();
+                let z = z0 + rz * a.sin();
+                let (bx, by) = slope_map(p.x, p.y, p.rot, d.w, d.h, lx, ly);
+                iso(bx, by, z)
+            })
+            .collect();
+        painter.add(egui::Shape::convex_polygon(poly, dark, Stroke::NONE));
+    }
+}
+
+/// Décals 3D d'une fenêtre 1x1 : ouvertures carrées sombres sur les faces
+/// latérales visibles + tenon creux sur le dessus.
+fn draw_window_decals_3d(
+    painter: &egui::Painter,
+    p: &Placement,
+    z0: f32,
+    z1: f32,
+    color: Color32,
+    iso: &impl Fn(f32, f32, f32) -> Pos2,
+    c: f32,
+    s: f32,
+) {
+    let Some(d) = piece_def(&p.piece_type) else {
+        return;
+    };
+    let (wl, hl) = (d.w as f32, d.h as f32);
+    let dark = Color32::from_rgb(30, 30, 30);
+    let zc = (z0 + z1) / 2.0;
+    let half = 0.25_f32; // demi-côté de l'ouverture (studs)
+    let zh = (z1 - z0) * 0.3; // demi-hauteur (couches)
+    for (lx, ly, nx, ny) in [
+        (0.0_f32, hl / 2.0, -1.0_f32, 0.0_f32),
+        (wl, hl / 2.0, 1.0, 0.0),
+        (wl / 2.0, 0.0, 0.0, -1.0),
+        (wl / 2.0, hl, 0.0, 1.0),
+    ] {
+        let rnx = nx * c - ny * s;
+        let rny = nx * s + ny * c;
+        if rnx + rny <= 0.0 {
+            continue;
+        }
+        let (ux, uy) = if nx != 0.0 { (0.0_f32, 1.0_f32) } else { (1.0, 0.0) };
+        let quad = [
+            (lx - ux * half, ly - uy * half, zc - zh),
+            (lx + ux * half, ly + uy * half, zc - zh),
+            (lx + ux * half, ly + uy * half, zc + zh),
+            (lx - ux * half, ly - uy * half, zc + zh),
+        ];
+        let poly: Vec<Pos2> = quad
+            .iter()
+            .map(|(qx, qy, qz)| {
+                let (bx, by) = slope_map(p.x, p.y, p.rot, d.w, d.h, *qx, *qy);
+                iso(bx, by, *qz)
+            })
+            .collect();
+        painter.add(egui::Shape::convex_polygon(poly, dark, Stroke::NONE));
+    }
+    // tenon creux sur le dessus
+    let (bx, by) = slope_map(p.x, p.y, p.rot, d.w, d.h, wl / 2.0, hl / 2.0);
+    draw_stud_3d(painter, iso, bx, by, z1, color, c, s, true);
+}
+
+/// Décals 3D d'une porte : rainures verticales sur les grandes faces ±x
+/// visibles + pastille de gond sur le bord à mi-hauteur.
+fn draw_door_decals_3d(
+    painter: &egui::Painter,
+    p: &Placement,
+    z0: f32,
+    z1: f32,
+    color: Color32,
+    iso: &impl Fn(f32, f32, f32) -> Pos2,
+    c: f32,
+    s: f32,
+    cell: f32,
+) {
+    let Some(d) = piece_def(&p.piece_type) else {
+        return;
+    };
+    let (wl, hl) = (d.w as f32, d.h as f32);
+    for (lx, nx, ny) in [(0.0_f32, -1.0_f32, 0.0_f32), (wl, 1.0, 0.0)] {
+        let rnx = nx * c - ny * s;
+        let rny = nx * s + ny * c;
+        if rnx + rny <= 0.0 {
+            continue;
+        }
+        let mut k = 1;
+        while (k as f32) * 0.5 < hl {
+            let ly = k as f32 * 0.5;
+            let (bx, by) = slope_map(p.x, p.y, p.rot, d.w, d.h, lx, ly);
+            painter.line_segment(
+                [iso(bx, by, z0 + 0.05), iso(bx, by, z1 - 0.05)],
+                Stroke::new(1.0_f32, shade(color, -45)),
+            );
+            k += 1;
+        }
+    }
+    // gond : pastille sur le bord -y à mi-hauteur
+    let (bx, by) = slope_map(p.x, p.y, p.rot, d.w, d.h, wl / 2.0, 0.0);
+    let cc = iso(bx, by, (z0 + z1) / 2.0);
+    let r = (0.12 * cell).max(2.0);
+    painter.circle_filled(cc, r, shade(color, -60));
+    painter.circle_stroke(cc, r, Stroke::new(1.0_f32, shade(color, -90)));
+}
+
 fn draw_piece_3d(
     painter: &egui::Painter,
     p: &Placement,
@@ -4301,9 +4690,9 @@ fn draw_piece_3d(
 
     // faces : (normale 3D, polygone) — seules les faces tournées vers
     // la caméra sont dessinées
-    let faces: Vec<((f32, f32, f32), Vec<Pos2>)> = if kind == Kind::Slope {
+    let faces: Vec<((f32, f32, f32), Vec<Pos2>)> = if kind == Kind::Slope || kind == Kind::SlopeInv {
         let d = piece_def(&p.piece_type).expect("pièce inconnue");
-        slope_faces_3d(p, d.w, d.h, z0, z1, iso)
+        slope_faces_3d(p, d.w, d.h, z0, z1, iso, kind == Kind::SlopeInv)
     } else {
         vec![
             (
@@ -4375,16 +4764,27 @@ fn draw_piece_3d(
         painter.add(egui::Shape::convex_polygon(poly, shade(color, shade_amt), stroke));
     }
 
+    // décals des pièces château (ouverture d'arche, fenêtre, rainures de porte)
+    if kind == Kind::Arch || kind == Kind::ArchTall {
+        draw_arch_decals_3d(painter, p, z0, z1, iso, c, s);
+    } else if kind == Kind::Window {
+        draw_window_decals_3d(painter, p, z0, z1, color, iso, c, s);
+    } else if kind == Kind::Door {
+        draw_door_decals_3d(painter, p, z0, z1, color, iso, c, s, cell);
+    }
+
     // tenons (mini-cylindres avec logo LEGO)
-    if kind == Kind::Slope {
+    if kind == Kind::Slope || kind == Kind::SlopeInv {
         let d = piece_def(&p.piece_type).expect("pièce inconnue");
+        let inv = kind == Kind::SlopeInv;
         // surface texturée de la rampe (pointillés)
-        draw_slope_texture_3d(painter, p, d.w, d.h, z0, z1, color, iso, c, s, cell);
+        draw_slope_texture_3d(painter, p, d.w, d.h, z0, z1, color, iso, c, s, cell, inv);
         for sx in 0..d.w {
-            let (bx, by) = slope_map(p.x, p.y, p.rot, d.w, d.h, sx as f32 + 0.5, 0.5);
+            let ly = if inv { d.h as f32 - 0.5 } else { 0.5 };
+            let (bx, by) = slope_map(p.x, p.y, p.rot, d.w, d.h, sx as f32 + 0.5, ly);
             draw_stud_3d(painter, iso, bx, by, z1, color, c, s, false);
         }
-    } else if !smooth {
+    } else if !smooth && kind != Kind::Window {
         for sx in 0..w {
             for sy in 0..h {
                 draw_stud_3d(

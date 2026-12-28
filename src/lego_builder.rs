@@ -40,6 +40,22 @@ pub enum Kind {
     /// Pin à friction Technic : cheville horizontale avec tête, tige qui
     /// traverse les trous ⌀ 4,8 mm, épaulement de friction et bout chanfreiné
     Pin,
+    /// Pente inversée 45° : miroir de la pente le long de l'axe de descente —
+    /// partie pleine avec tenons à l'avant (y local max), rampe descendant
+    /// vers l'arrière (y local 0), lèvre à l'arrière. S'emboîte avec une
+    /// pente normale pour former une vallée ou une arête (ex. 3665, 3660)
+    SlopeInv,
+    /// Arche 1 brique de haut (ex. 3659 1x4) : brique 1 stud d'épaisseur
+    /// avec une découpe en arc sous le dessous, traversant l'épaisseur
+    Arch,
+    /// Arche 2 briques de haut (ex. 3307 1x6, 3308 1x8)
+    ArchTall,
+    /// Fenêtre 1x1x1 (ex. 3087c) : brique 1x1 avec ouverture traversante
+    /// sur les faces latérales et tenon creux sur le dessus
+    Window,
+    /// Porte 1x4x6 (ex. 3644) : panneau rainuré 4 studs de large,
+    /// 6 briques de haut, avec gond sur un côté
+    Door,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -135,6 +151,16 @@ pub const PIECES: &[(&str, PieceDef)] = &[
     // pins à friction Technic (chevilles) : axe horizontal, longueur = h
     ("Pin à friction 1x1", PieceDef { w: 1, h: 1, kind: Kind::Pin, smooth: true, stud_holes: false }),
     ("Pin à friction 1x2", PieceDef { w: 1, h: 2, kind: Kind::Pin, smooth: true, stud_holes: false }),
+    // pentes inversées 45° (miroir des pentes : partie pleine à l'avant)
+    ("Pente inversée 1x2", PieceDef { w: 1, h: 2, kind: Kind::SlopeInv, smooth: false, stud_holes: false }),
+    ("Pente inversée 2x2", PieceDef { w: 2, h: 2, kind: Kind::SlopeInv, smooth: false, stud_holes: false }),
+    // arches de château (découpe en arc sous le dessous, traversant l'épaisseur)
+    ("Arche 1x4", PieceDef { w: 1, h: 4, kind: Kind::Arch, smooth: false, stud_holes: false }),
+    ("Arche 1x6", PieceDef { w: 1, h: 6, kind: Kind::ArchTall, smooth: false, stud_holes: false }),
+    ("Arche 1x8", PieceDef { w: 1, h: 8, kind: Kind::ArchTall, smooth: false, stud_holes: false }),
+    // fenêtre et porte de château
+    ("Fenêtre 1x1", PieceDef { w: 1, h: 1, kind: Kind::Window, smooth: false, stud_holes: false }),
+    ("Porte 1x4", PieceDef { w: 1, h: 4, kind: Kind::Door, smooth: true, stud_holes: false }),
 ];
 
 pub fn color_hex(name: &str) -> &'static str {
@@ -178,6 +204,10 @@ pub fn kind_prefix(kind: Kind) -> &'static str {
         Kind::Axle => "Axe Technic",
         Kind::Rack => "Crémaillière",
         Kind::Pin => "Pin à friction",
+        Kind::SlopeInv => "Pente inversée",
+        Kind::Arch | Kind::ArchTall => "Arche",
+        Kind::Window => "Fenêtre",
+        Kind::Door => "Porte",
     }
 }
 
@@ -225,6 +255,10 @@ fn parse_piece_name(name: &str) -> Option<PieceDef> {
         "Axe" | "Axe Technic" | "Connecteur" | "Connecteur Technic" | "Bague" | "Bague Technic" => {
             Kind::Axle
         }
+        "Pente inversée" => Kind::SlopeInv,
+        "Arche" => Kind::Arch,
+        "Fenêtre" => Kind::Window,
+        "Porte" => Kind::Door,
         _ => return None,
     };
     let (w, h) = dims.split_once('x')?;
@@ -233,6 +267,12 @@ fn parse_piece_name(name: &str) -> Option<PieceDef> {
     if !(1..=20).contains(&w) || !(1..=20).contains(&h) {
         return None;
     }
+    // arche : 2 briques de haut à partir de 6 studs de long (3307/3308)
+    let kind = if kind == Kind::Arch && h >= 6 {
+        Kind::ArchTall
+    } else {
+        kind
+    };
     Some(PieceDef { w, h, kind, smooth, stud_holes })
 }
 
@@ -281,6 +321,20 @@ pub fn category_rules(kind: Kind) -> CategoryRules {
             lock_length: None,
             side_holes: false,
             hollow_studs: false,
+        },
+        // arches et porte : épaisseur bloquée à 1 stud (panneau)
+        Kind::Arch | Kind::ArchTall | Kind::Door => CategoryRules {
+            lock_width: Some(1),
+            lock_length: None,
+            side_holes: false,
+            hollow_studs: false,
+        },
+        // fenêtre 1x1 : taille fixe, tenon creux
+        Kind::Window => CategoryRules {
+            lock_width: Some(1),
+            lock_length: Some(1),
+            side_holes: false,
+            hollow_studs: true,
         },
         _ => CategoryRules {
             lock_width: None,
@@ -590,6 +644,8 @@ pub fn piece_height(kind: Kind) -> f32 {
     match kind {
         Kind::Plate | Kind::RoundPlate | Kind::Gear => PLATE_HEIGHT,
         Kind::Axle => AXLE_HEIGHT,
+        Kind::ArchTall => 2.0 * BRICK_HEIGHT,
+        Kind::Door => 6.0 * BRICK_HEIGHT,
         _ => BRICK_HEIGHT,
     }
 }
@@ -1571,5 +1627,46 @@ mod tests {
             },
         ];
         assert!(rotate_at(&mut model3, 0, 1, 0, GRID_W, GRID_H).is_some());
+    }
+
+    #[test]
+    fn test_pieces_chateau() {
+        // pentes inversées
+        assert_eq!(piece_dims("Pente inversée 1x2", 0), (1, 2, Kind::SlopeInv));
+        assert_eq!(piece_dims("Pente inversée 2x2", 90), (2, 2, Kind::SlopeInv));
+        assert_eq!(piece_height(Kind::SlopeInv), BRICK_HEIGHT);
+        assert_eq!(kind_prefix(Kind::SlopeInv), "Pente inversée");
+        // taille libre
+        assert_eq!(piece_dims("Pente inversée 2x3", 0), (2, 3, Kind::SlopeInv));
+
+        // arches : 1 brique jusqu'à 5 studs, 2 briques à partir de 6
+        assert_eq!(piece_dims("Arche 1x4", 0), (1, 4, Kind::Arch));
+        assert_eq!(piece_height(Kind::Arch), BRICK_HEIGHT);
+        assert_eq!(piece_dims("Arche 1x6", 0), (1, 6, Kind::ArchTall));
+        assert_eq!(piece_dims("Arche 1x8", 0), (1, 8, Kind::ArchTall));
+        assert_eq!(piece_height(Kind::ArchTall), 2.0 * BRICK_HEIGHT);
+        assert_eq!(piece_dims("Arche 1x10", 0), (1, 10, Kind::ArchTall)); // taille libre
+        assert_eq!(piece_dims("Arche 1x5", 0), (1, 5, Kind::Arch));
+        assert_eq!(kind_prefix(Kind::Arch), "Arche");
+        assert_eq!(kind_prefix(Kind::ArchTall), "Arche");
+        // épaisseur bloquée à 1 stud
+        assert_eq!(piece_dims("Arche 3x4", 0), (1, 4, Kind::Arch));
+
+        // fenêtre 1x1 : taille fixe, tenon creux
+        assert_eq!(piece_dims("Fenêtre 1x1", 0), (1, 1, Kind::Window));
+        assert_eq!(piece_dims("Fenêtre 3x3", 0), (1, 1, Kind::Window));
+        assert_eq!(piece_height(Kind::Window), BRICK_HEIGHT);
+        assert!(category_rules(Kind::Window).hollow_studs);
+
+        // porte : 6 briques de haut, épaisseur 1, lisse
+        assert_eq!(piece_dims("Porte 1x4", 0), (1, 4, Kind::Door));
+        assert_eq!(piece_height(Kind::Door), 6.0 * BRICK_HEIGHT);
+        assert_eq!(piece_dims("Porte 2x4", 0), (1, 4, Kind::Door)); // largeur bloquée
+        assert!(piece_smooth("Porte 1x4"));
+        assert_eq!(kind_prefix(Kind::Door), "Porte");
+
+        // rotation des nouvelles pièces
+        assert_eq!(piece_dims("Arche 1x4", 90), (4, 1, Kind::Arch));
+        assert_eq!(piece_dims("Porte 1x4", 90), (4, 1, Kind::Door));
     }
 }

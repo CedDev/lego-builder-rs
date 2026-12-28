@@ -86,6 +86,7 @@ fn category_indices(kind: Kind) -> Vec<usize> {
                 || (kind == Kind::Brick && d.kind == Kind::Plate)
                 || (kind == Kind::Round && d.kind == Kind::RoundPlate)
                 || (kind == Kind::Arch && d.kind == Kind::ArchTall)
+                || (kind == Kind::Slope && d.kind == Kind::SlopeInv)
         })
         .map(|(i, _)| i)
         .collect()
@@ -98,6 +99,7 @@ fn stock_cat(kind: Kind) -> Kind {
         Kind::Plate => Kind::Brick,
         Kind::RoundPlate => Kind::Round,
         Kind::ArchTall => Kind::Arch,
+        Kind::SlopeInv => Kind::Slope,
         k => k,
     }
 }
@@ -108,14 +110,14 @@ fn category_label(kind: Kind) -> &'static str {
         Kind::Plate => "Plaques",
         Kind::Round => "Ronds & Plaques rondes",
         Kind::RoundPlate => "Plaques rondes",
-        Kind::Slope => "Sloped Brick",
+        Kind::Slope => "🔺 Pentes & inversées",
         Kind::Headlight => "Spéciales",
         Kind::Technic => "Technic Bar",
         Kind::Gear => "⚙ Engrenages",
         Kind::Axle => "🔧 Axes & Connecteurs",
         Kind::Rack => "📐 Crémaillères",
         Kind::Pin => "📌 Pins",
-        Kind::SlopeInv => "🔻 Pentes inversées",
+        Kind::SlopeInv => "🔺 Pentes & inversées",
         Kind::Arch | Kind::ArchTall => "🏛 Arches",
         Kind::Window => "🪟 Fenêtres",
         Kind::Door => "🚪 Portes",
@@ -3917,7 +3919,6 @@ impl eframe::App for LegoApp {
                                         Kind::Brick,
                                         Kind::Round,
                                         Kind::Slope,
-                                        Kind::SlopeInv,
                                         Kind::Arch,
                                         Kind::Headlight,
                                         Kind::Window,
@@ -4007,14 +4008,13 @@ impl eframe::App for LegoApp {
                             ui.horizontal_wrapped(|ui| {
                                 ui.selectable_value(&mut self.category, Kind::Brick, "▣ Briques & Plaques");
                                 ui.selectable_value(&mut self.category, Kind::Round, "○ Ronds & Plaques rondes");
-                                ui.selectable_value(&mut self.category, Kind::Slope, "🔺 Sloped Brick");
+                                ui.selectable_value(&mut self.category, Kind::Slope, "🔺 Pentes & inversées");
                                 ui.selectable_value(&mut self.category, Kind::Headlight, "✨ Spéciales");
                                 ui.selectable_value(&mut self.category, Kind::Technic, "🔧 Technic Bar");
                                 ui.selectable_value(&mut self.category, Kind::Gear, "⚙ Engrenages");
                                 ui.selectable_value(&mut self.category, Kind::Axle, "🔧 Axes & Connecteurs");
                                 ui.selectable_value(&mut self.category, Kind::Rack, "📐 Crémaillères");
                                 ui.selectable_value(&mut self.category, Kind::Pin, "📌 Pins");
-                                ui.selectable_value(&mut self.category, Kind::SlopeInv, "🔻 Pentes inversées");
                                 ui.selectable_value(&mut self.category, Kind::Arch, "🏛 Arches");
                                 ui.selectable_value(&mut self.category, Kind::Window, "🪟 Fenêtres");
                                 ui.selectable_value(&mut self.category, Kind::Door, "🚪 Portes");

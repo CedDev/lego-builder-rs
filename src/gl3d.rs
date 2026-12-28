@@ -354,14 +354,16 @@ fn add_slope(mb: &mut MeshBuilder, p: &Placement, wl: i32, hl: i32, z0: f32, z1:
     let hlf = hl as f32;
     let prot = p.rot;
     let map_pt = |lx: f32, ly: f32, z: f32| -> [f32; 3] {
-        let ly = if inv { hl as f32 - ly } else { ly };
+        // pente inversée : miroir vertical (z -> z0+z1-z) — dessus plein,
+        // dessous réduit à l'arrière, rampe en sous-face
+        let z = if inv { z0 + z1 - z } else { z };
         let (bx, by) = slope_map(p.x, p.y, prot, wl, hl, lx, ly);
         [bx, by, z]
     };
     // les normales locales subissent la même rotation que les positions
-    // (miroir sur y pour la pente inversée)
+    // (miroir vertical : nz inversé pour la pente inversée)
     let map_n = |nx: f32, ny: f32, nz: f32| -> [f32; 3] {
-        let ny = if inv { -ny } else { ny };
+        let nz = if inv { -nz } else { nz };
         let (rx, ry) = rot_normal(prot, nx, ny);
         [rx, ry, nz]
     };
@@ -419,11 +421,50 @@ fn add_slope(mb: &mut MeshBuilder, p: &Placement, wl: i32, hl: i32, z0: f32, z1:
         map_pt(wlf, hlf, z0),
     ];
     mb.poly(&right, map_n(1.0, 0.0, 0.0), col);
-    // tenons sur le dessus plat
-    for sx in 0..wl {
-        let ly = if inv { hl as f32 - 0.5 } else { 0.5 };
-        let (bx, by) = slope_map(p.x, p.y, prot, wl, hl, sx as f32 + 0.5, ly);
-        add_stud(mb, bx, by, z1, col);
+    if inv {
+        // dessus plein : le quad « dessus plat » ci-dessus est devenu le
+        // dessous arrière après le miroir vertical, on ajoute le vrai dessus
+        // (normal explicite +z, non passé par map_n qui l'inverserait ;
+        // map_pt flippe z donc z0 -> z1). tri() ré-enroule le winding selon
+        // la normale, l'ordre des sommets n'importe donc pas.
+        mb.quad(
+            map_pt(0.0, 0.0, z0),
+            map_pt(wlf, 0.0, z0),
+            map_pt(wlf, hlf, z0),
+            map_pt(0.0, hlf, z0),
+            [0.0, 0.0, 1.0],
+            col,
+        );
+        // tenons sur tout le dessus ; ceux de l'avant sont des anneaux
+        // (la découpe du dessous passe en dessous)
+        let dark = [col[0] * 0.15, col[1] * 0.15, col[2] * 0.15];
+        for sx in 0..wl {
+            for sy in 0..hl {
+                let ly = sy as f32 + 0.5;
+                let (bx, by) = slope_map(p.x, p.y, prot, wl, hl, sx as f32 + 0.5, ly);
+                if ly < t {
+                    add_stud(mb, bx, by, z1, col);
+                } else {
+                    add_hollow_stud(
+                        mb,
+                        bx,
+                        by,
+                        z1,
+                        z1 + STUD_HEIGHT_LAYERS,
+                        STUD_RADIUS_STUDS,
+                        STUD_RADIUS_STUDS * 0.5,
+                        col,
+                        dark,
+                    );
+                }
+            }
+        }
+    } else {
+        // tenons sur la bande plate arrière
+        for sx in 0..wl {
+            let (bx, by) = slope_map(p.x, p.y, prot, wl, hl, sx as f32 + 0.5, 0.5);
+            add_stud(mb, bx, by, z1, col);
+        }
     }
 }
 

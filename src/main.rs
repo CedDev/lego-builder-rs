@@ -173,7 +173,9 @@ fn slope_faces_3d(
     let wlf = wl as f32;
     let hlf = hl as f32;
     let pt = |lx: f32, ly: f32, z: f32| {
-        let ly = if inv { hlf - ly } else { ly };
+        // pente inversée : miroir vertical (z -> z0+z1-z) — dessus plein,
+        // dessous réduit, rampe en sous-face
+        let z = if inv { z0 + z1 - z } else { z };
         let (bx, by) = slope_map(p.x, p.y, p.rot, wl, hl, lx, ly);
         iso(bx, by, z)
     };
@@ -221,15 +223,30 @@ fn slope_faces_3d(
             ],
         ),
     ];
-    if inv {
-        // miroir sur l'axe y local : les normales suivent le même miroir
+    let mut faces = if inv {
+        // miroir vertical : les normales suivent le même miroir (nz inversé)
         faces
             .into_iter()
-            .map(|((nx, ny, nz), poly)| ((nx, -ny, nz), poly))
-            .collect()
+            .map(|((nx, ny, nz), poly)| ((nx, ny, -nz), poly))
+            .collect::<Vec<_>>()
     } else {
         faces
+    };
+    if inv {
+        // le dessus plein de la pente inversée correspond au dessous de la
+        // pente normale (non dessiné) : on l'ajoute après le miroir
+        // (pt flippe z, donc z0 -> z1)
+        faces.push((
+            (0.0, 0.0, 1.0),
+            vec![
+                pt(0.0, 0.0, z0),
+                pt(wlf, 0.0, z0),
+                pt(wlf, hlf, z0),
+                pt(0.0, hlf, z0),
+            ],
+        ));
     }
+    faces
 }
 
 /// Texture pointillée de la rampe (surface texturée du plan « Sloped Bricks ») :
@@ -257,18 +274,18 @@ fn draw_slope_texture_3d(
     let bh = z1 - z0;
     let drop = (bh * (1.0 - SLOPE_LIP)).min(run * SLOPE_MAX_DROP);
     let z_lip = z1 - drop;
+    // pente inversée : la rampe est en sous-face, jamais visible depuis la
+    // caméra (toujours au-dessus) — pas de texture pointillée
+    if inv {
+        return;
+    }
     // rampe visible ? normale (0, drop, run) tournée du même angle que le plateau
-    // (miroir sur y pour la pente inversée)
-    let (rnx, rny) = if inv {
-        (drop * s, -drop * c)
-    } else {
-        (-drop * s, drop * c)
-    };
+    let rnx = -drop * s;
+    let rny = drop * c;
     if rnx + rny + VIEW_Z * run <= 0.0 {
         return;
     }
     let pt = |lx: f32, ly: f32, z: f32| {
-        let ly = if inv { hl as f32 - ly } else { ly };
         let (bx, by) = slope_map(p.x, p.y, p.rot, wl, hl, lx, ly);
         iso(bx, by, z)
     };
@@ -816,10 +833,11 @@ fn draw_piece_preview(
         // (miroir horizontal pour la pente inversée)
         let inv = kind == Kind::SlopeInv;
         let (ta, tb, tc) = if inv {
+            // miroir vertical : plat en haut, rampe en sous-face montant vers la droite
             (
-                egui::pos2(pr.max.x, pr.max.y),
-                egui::pos2(pr.max.x, pr.min.y),
+                egui::pos2(pr.min.x, pr.min.y),
                 egui::pos2(pr.min.x, pr.max.y),
+                egui::pos2(pr.max.x, pr.min.y),
             )
         } else {
             (
@@ -830,29 +848,38 @@ fn draw_piece_preview(
         };
         let tri = vec![ta, tb, tc];
         ui.painter().add(egui::Shape::convex_polygon(tri, color, stroke));
-        // texture pointillée (surface texturée de la rampe)
-        let dot_col = shade(color, -30);
-        for i in 0..4 {
-            for j in 0..4 {
-                let u = (i as f32 + 0.5) / 4.0 * 0.85;
-                let v = (j as f32 + 0.5) / 4.0 * 0.85;
-                if u + v > 0.9 {
-                    continue;
+        if !inv {
+            // texture pointillée (surface texturée de la rampe)
+            let dot_col = shade(color, -30);
+            for i in 0..4 {
+                for j in 0..4 {
+                    let u = (i as f32 + 0.5) / 4.0 * 0.85;
+                    let v = (j as f32 + 0.5) / 4.0 * 0.85;
+                    if u + v > 0.9 {
+                        continue;
+                    }
+                    let dp = ta + (tb - ta) * u + (tc - ta) * v;
+                    ui.painter().circle_filled(dp, 1.0, dot_col);
                 }
-                let dp = ta + (tb - ta) * u + (tc - ta) * v;
-                ui.painter().circle_filled(dp, 1.0, dot_col);
             }
         }
-        let sc = if inv {
-            egui::pos2(pr.max.x - scale * 0.5, pr.min.y + scale * 0.5)
+        // tenons : bande arrière pour la pente normale, bord supérieur plein
+        // pour l'inversée
+        let scs: Vec<Pos2> = if inv {
+            vec![
+                egui::pos2(pr.min.x + pr.width() * 0.25, pr.min.y + scale * 0.2),
+                egui::pos2(pr.min.x + pr.width() * 0.75, pr.min.y + scale * 0.2),
+            ]
         } else {
-            egui::pos2(pr.min.x + scale * 0.5, pr.min.y + scale * 0.5)
+            vec![egui::pos2(pr.min.x + scale * 0.5, pr.min.y + scale * 0.5)]
         };
-        ui.painter().circle_stroke(
-            sc,
-            (scale * 0.3).max(2.0),
-            Stroke::new(1.0_f32, Color32::from_black_alpha(80)),
-        );
+        for sc in scs {
+            ui.painter().circle_stroke(
+                sc,
+                (scale * 0.3).max(2.0),
+                Stroke::new(1.0_f32, Color32::from_black_alpha(80)),
+            );
+        }
     } else if kind == Kind::Round || kind == Kind::RoundPlate {
         // aperçu ellipse (cylindre vu de dessus)
         let ra = (pr.width() / 2.0 - 2.0).max(2.0);
@@ -1537,14 +1564,6 @@ impl LegoApp {
                 let d = piece_def(&p.piece_type).expect("pièce inconnue");
                 let (wl, hl) = (d.w, d.h);
                 let inv = kind == Kind::SlopeInv;
-                // mapping local -> plateau, miroir sur y pour la pente inversée
-                let sm = |lx: f32, ly: f32| {
-                    if inv {
-                        slope_map(p.x, p.y, p.rot, wl, hl, lx, hl as f32 - ly)
-                    } else {
-                        slope_map(p.x, p.y, p.rot, wl, hl, lx, ly)
-                    }
-                };
                 let t = 1.0_f32.min(hl as f32);
                 // emprise complète
                 painter.add(egui::Shape::convex_polygon(
@@ -1552,6 +1571,56 @@ impl LegoApp {
                     color,
                     piece_stroke,
                 ));
+                if inv {
+                    // pente inversée vue de dessus : dessus plein avec tous
+                    // les tenons (ceux de l'avant en anneau, la découpe du
+                    // dessous passe en dessous) + trait marquant le début de
+                    // la découpe
+                    if is_active {
+                        let (bx0, by0) = slope_map(p.x, p.y, p.rot, wl, hl, 0.0, t);
+                        let (bx1, by1) = slope_map(p.x, p.y, p.rot, wl, hl, wl as f32, t);
+                        painter.line_segment(
+                            [
+                                rotate_pt(
+                                    origin + egui::vec2(bx0 * cell, by0 * cell),
+                                    center,
+                                    ang,
+                                ),
+                                rotate_pt(
+                                    origin + egui::vec2(bx1 * cell, by1 * cell),
+                                    center,
+                                    ang,
+                                ),
+                            ],
+                            Stroke::new(1.0_f32, shade(color, -60)),
+                        );
+                        for sx in 0..wl {
+                            for sy in 0..hl {
+                                let ly = sy as f32 + 0.5;
+                                let (bx, by) =
+                                    slope_map(p.x, p.y, p.rot, wl, hl, sx as f32 + 0.5, ly);
+                                let cc = rotate_pt(
+                                    origin + egui::vec2(bx * cell, by * cell),
+                                    center,
+                                    ang,
+                                );
+                                painter.circle(
+                                    cc,
+                                    stud_r,
+                                    shade(color, 10),
+                                    Stroke::new(1.0_f32, Color32::from_black_alpha(80)),
+                                );
+                                if ly >= t {
+                                    painter.circle_filled(
+                                        cc,
+                                        stud_r * 0.5,
+                                        Color32::from_rgb(30, 30, 30),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                } else {
                 // zone de rampe (plus sombre) : y local ∈ [t, hl]
                 let ramp: Vec<Pos2> = [
                     (0.0, t),
@@ -1561,7 +1630,7 @@ impl LegoApp {
                 ]
                 .iter()
                 .map(|(lx, ly)| {
-                    let (bx, by) = sm(*lx, *ly);
+                    let (bx, by) = slope_map(p.x, p.y, p.rot, wl, hl, *lx, *ly);
                     rotate_pt(origin + egui::vec2(bx * cell, by * cell), center, ang)
                 })
                 .collect();
@@ -1586,17 +1655,18 @@ impl LegoApp {
                         for j in 0..nv {
                             let lx = (i as f32 + 0.5) / nu as f32 * wl as f32;
                             let ly = t + (j as f32 + 0.5) / nv as f32 * (hl as f32 - t);
-                            let (bx, by) = sm(lx, ly);
+                            let (bx, by) = slope_map(p.x, p.y, p.rot, wl, hl, lx, ly);
                             let cc =
                                 rotate_pt(origin + egui::vec2(bx * cell, by * cell), center, ang);
                             painter.circle_filled(cc, 1.0, dot_col);
                         }
                     }
                 }
-                // tenons sur le dessus plat (seulement sur la couche active)
+                // tenons sur la bande plate arrière (couche active uniquement)
                 if is_active {
                     for sx in 0..wl {
-                        let (bx, by) = sm(sx as f32 + 0.5, 0.5);
+                        let (bx, by) =
+                            slope_map(p.x, p.y, p.rot, wl, hl, sx as f32 + 0.5, 0.5);
                         let cc = rotate_pt(origin + egui::vec2(bx * cell, by * cell), center, ang);
                         painter.circle(
                             cc,
@@ -1605,6 +1675,7 @@ impl LegoApp {
                             Stroke::new(1.0_f32, Color32::from_black_alpha(80)),
                         );
                     }
+                }
                 }
             } else if kind == Kind::Round || kind == Kind::RoundPlate {
                 // cylindre vu de dessus : ellipse inscrite dans l'emprise
@@ -3455,10 +3526,46 @@ fn draw_piece_front(painter: &egui::Painter, rect: egui::Rect, piece_type: &str,
         return;
     }
 
-    if def.kind == Kind::Slope || def.kind == Kind::SlopeInv {
+    if def.kind == Kind::SlopeInv {
+        // profil de pente inversée : dessus plein (tenons sur toute la
+        // longueur), dessous réduit à l'arrière, rampe en sous-face montant
+        // vers l'avant, petit talon en haut de l'avant
+        let high = body_h;
+        let lip = high / 6.0;
+        let t = 1.0_f32.min(l);
+        let pts = vec![
+            egui::pos2(x0, y_bottom),
+            egui::pos2(x0 + t * s, y_bottom),
+            egui::pos2(x0 + l * s, y_bottom - (high - lip) * s),
+            egui::pos2(x0 + l * s, y_top),
+            egui::pos2(x0, y_top),
+        ];
+        painter.add(egui::Shape::convex_polygon(pts, col, edge_stroke));
+        if studs {
+            let n = l.round().max(1.0) as usize;
+            for i in 0..n {
+                let cx = x0 + (i as f32 + 0.5) / n as f32 * l * s;
+                let r = egui::Rect::from_min_size(
+                    egui::pos2(cx - STUD_D * s / 2.0, y_top - STUD_H * s),
+                    egui::vec2(STUD_D * s, STUD_H * s + 1.0),
+                );
+                painter.rect_filled(r, zero, shade(col, 35));
+                painter.rect_stroke(r, zero, edge_stroke, egui::StrokeKind::Middle);
+                if (i as f32 + 0.5) / n as f32 * l >= t {
+                    // tenon avant en anneau : la découpe du dessous passe dessous
+                    let inner = egui::Rect::from_center_size(
+                        egui::pos2(cx, y_top - STUD_H * s / 2.0),
+                        egui::vec2(STUD_D * s * 0.5, STUD_H * s * 0.6),
+                    );
+                    painter.rect_filled(inner, zero, Color32::from_rgb(30, 30, 30));
+                }
+            }
+        }
+        return;
+    }
+
+    if def.kind == Kind::Slope {
         // profil de pente : face haute à gauche, rampe 26,565° vers la droite
-        // (miroir horizontal pour la pente inversée)
-        let inv = def.kind == Kind::SlopeInv;
         let high = BRICK_H;
         let low = PLATE_H;
         let run = 2.0 * (high - low); // tan 26,565° = 1/2
@@ -3470,19 +3577,12 @@ fn draw_piece_front(painter: &egui::Painter, rect: egui::Rect, piece_type: &str,
             egui::pos2(x0 + flat * s, y_bottom - high * s),
             egui::pos2(x0, y_bottom - high * s),
         ];
-        let pts = if inv {
-            pts.iter()
-                .map(|p| egui::pos2(x0 + l * s - (p.x - x0), p.y))
-                .collect::<Vec<_>>()
-        } else {
-            pts
-        };
         painter.add(egui::Shape::convex_polygon(pts, col, edge_stroke));
         if studs {
             let n = (flat.round() as usize).max(1);
             for i in 0..n {
                 let fx = ((i as f32 + 0.5) / n as f32) * flat * s;
-                let cx = if inv { x0 + l * s - fx } else { x0 + fx };
+                let cx = x0 + fx;
                 let r = egui::Rect::from_min_size(
                     egui::pos2(cx - STUD_D * s / 2.0, y_bottom - (high + STUD_H) * s),
                     egui::vec2(STUD_D * s, STUD_H * s + 1.0),
@@ -4779,10 +4879,22 @@ fn draw_piece_3d(
         let inv = kind == Kind::SlopeInv;
         // surface texturée de la rampe (pointillés)
         draw_slope_texture_3d(painter, p, d.w, d.h, z0, z1, color, iso, c, s, cell, inv);
-        for sx in 0..d.w {
-            let ly = if inv { d.h as f32 - 0.5 } else { 0.5 };
-            let (bx, by) = slope_map(p.x, p.y, p.rot, d.w, d.h, sx as f32 + 0.5, ly);
-            draw_stud_3d(painter, iso, bx, by, z1, color, c, s, false);
+        if inv {
+            // dessus plein : tenons sur toute la surface ; ceux de l'avant
+            // sont des anneaux creux (la découpe du dessous passe en dessous)
+            let t = 1.0_f32.min(d.h as f32);
+            for sx in 0..d.w {
+                for sy in 0..d.h {
+                    let ly = sy as f32 + 0.5;
+                    let (bx, by) = slope_map(p.x, p.y, p.rot, d.w, d.h, sx as f32 + 0.5, ly);
+                    draw_stud_3d(painter, iso, bx, by, z1, color, c, s, ly >= t);
+                }
+            }
+        } else {
+            for sx in 0..d.w {
+                let (bx, by) = slope_map(p.x, p.y, p.rot, d.w, d.h, sx as f32 + 0.5, 0.5);
+                draw_stud_3d(painter, iso, bx, by, z1, color, c, s, false);
+            }
         }
     } else if !smooth && kind != Kind::Window {
         for sx in 0..w {

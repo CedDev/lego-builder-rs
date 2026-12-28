@@ -40,10 +40,12 @@ pub enum Kind {
     /// Pin à friction Technic : cheville horizontale avec tête, tige qui
     /// traverse les trous ⌀ 4,8 mm, épaulement de friction et bout chanfreiné
     Pin,
-    /// Pente inversée 45° : miroir de la pente le long de l'axe de descente —
-    /// partie pleine avec tenons à l'avant (y local max), rampe descendant
-    /// vers l'arrière (y local 0), lèvre à l'arrière. S'emboîte avec une
-    /// pente normale pour former une vallée ou une arête (ex. 3665, 3660)
+    /// Pente inversée 45° : miroir VERTICAL (z -> z0+z1-z) de la pente
+    /// normale — dessus PLEIN avec tenons sur toute la longueur (ceux de
+    /// l'avant en anneau, la découpe du dessous passe en dessous), dessous
+    /// réduit à la moitié arrière, rampe en sous-face montant vers l'avant,
+    /// petit talon en haut de l'avant. Ex. 1x2 : 2 tenons en haut, dessus
+    /// de taille 2, dessous de taille 1 (3665, 3660)
     SlopeInv,
     /// Arche 1 brique de haut (ex. 3659 1x4) : brique 1 stud d'épaisseur
     /// avec une découpe en arc sous le dessous, traversant l'épaisseur
@@ -151,7 +153,7 @@ pub const PIECES: &[(&str, PieceDef)] = &[
     // pins à friction Technic (chevilles) : axe horizontal, longueur = h
     ("Pin à friction 1x1", PieceDef { w: 1, h: 1, kind: Kind::Pin, smooth: true, stud_holes: false }),
     ("Pin à friction 1x2", PieceDef { w: 1, h: 2, kind: Kind::Pin, smooth: true, stud_holes: false }),
-    // pentes inversées 45° (miroir des pentes : partie pleine à l'avant)
+    // pentes inversées 45° (miroir vertical des pentes : dessus plein)
     ("Pente inversée 1x2", PieceDef { w: 1, h: 2, kind: Kind::SlopeInv, smooth: false, stud_holes: false }),
     ("Pente inversée 2x2", PieceDef { w: 2, h: 2, kind: Kind::SlopeInv, smooth: false, stud_holes: false }),
     // arches de château (découpe en arc sous le dessous, traversant l'épaisseur)

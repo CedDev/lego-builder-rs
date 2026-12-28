@@ -87,6 +87,7 @@ fn category_indices(kind: Kind) -> Vec<usize> {
                 || (kind == Kind::Round && d.kind == Kind::RoundPlate)
                 || (kind == Kind::Arch && d.kind == Kind::ArchTall)
                 || (kind == Kind::Slope && d.kind == Kind::SlopeInv)
+                || (kind == Kind::HingeMale && d.kind == Kind::HingeFemale)
         })
         .map(|(i, _)| i)
         .collect()
@@ -100,6 +101,7 @@ fn stock_cat(kind: Kind) -> Kind {
         Kind::RoundPlate => Kind::Round,
         Kind::ArchTall => Kind::Arch,
         Kind::SlopeInv => Kind::Slope,
+        Kind::HingeFemale => Kind::HingeMale,
         k => k,
     }
 }
@@ -121,6 +123,7 @@ fn category_label(kind: Kind) -> &'static str {
         Kind::Arch | Kind::ArchTall => "🏛 Arches",
         Kind::Window => "🪟 Fenêtres",
         Kind::Door => "🚪 Portes",
+        Kind::HingeMale | Kind::HingeFemale => "🔗 Charnières",
     }
 }
 
@@ -970,6 +973,51 @@ fn draw_piece_preview(
                     .circle_filled(cc, sr * 0.5, Color32::from_rgb(30, 30, 30));
             }
         }
+    } else if kind == Kind::HingeMale || kind == Kind::HingeFemale {
+        // charnière vue de dessus : rectangle + tenons + tige/douille au bout
+        ui.painter().rect_filled(pr, zero, color);
+        ui.painter().rect_stroke(pr, zero, stroke, egui::StrokeKind::Middle);
+        if !smooth {
+            for sx in 0..dw {
+                for sy in 0..dh {
+                    let c = egui::pos2(
+                        pr.min.x + (sx as f32 + 0.5) * scale,
+                        pr.min.y + (sy as f32 + 0.5) * scale,
+                    );
+                    ui.painter().circle_stroke(
+                        c,
+                        (scale * 0.3).max(2.0),
+                        Stroke::new(1.0_f32, Color32::from_black_alpha(80)),
+                    );
+                }
+            }
+        }
+        // barillet planté au coin (géométrie 3830/3831) : mâle coin (0,0),
+        // femelle coin (0,h) — le cadre de l'aperçu est toujours aux dims
+        // non tournées
+        let d = piece_def(name).expect("pièce inconnue");
+        let (lx, ly) = hinge_anchor_local(kind, &d);
+        let cc = egui::pos2(pr.min.x + lx * scale, pr.min.y + ly * scale);
+        if kind == Kind::HingeMale {
+            let r = (0.41 * scale).max(2.0);
+            ui.painter().circle_filled(cc, r, shade(color, -25));
+            ui.painter().circle_stroke(
+                cc,
+                r,
+                Stroke::new(1.0_f32, Color32::from_black_alpha(80)),
+            );
+        } else {
+            ui.painter().circle_filled(
+                cc,
+                (0.3 * scale).max(2.0),
+                Color32::from_rgb(30, 30, 30),
+            );
+            ui.painter().circle_stroke(
+                cc,
+                (0.35 * scale).max(2.0),
+                Stroke::new((0.1 * scale).max(1.5), shade(color, -35)),
+            );
+        }
     } else {
         ui.painter().rect_filled(pr, zero, color);
         ui.painter().rect_stroke(pr, zero, stroke, egui::StrokeKind::Middle);
@@ -1573,6 +1621,10 @@ impl LegoApp {
             .map(|p| (p, self.layer < p.z3() + height_thirds(&p.piece_type)))
             .collect();
         draw_list.sort_by_key(|(p, _)| p.layer);
+        // disques de tige des charnières mâles, dessinés en fin de boucle
+        // (leur dessus est le point le plus haut : ils doivent passer
+        // par-dessus les douilles des femelles liées)
+        let mut hinge_discs: Vec<(Pos2, f32, Color32)> = Vec::new();
         for (p, is_active) in draw_list {
             let (w, h, kind) = piece_dims(&p.piece_type, p.rot);
             let smooth = piece_smooth(&p.piece_type);
@@ -1965,6 +2017,62 @@ impl LegoApp {
                     );
                     painter.circle_filled(cc, (0.15 * cell).max(2.0), shade(color, -60));
                 }
+            } else if kind == Kind::HingeMale || kind == Kind::HingeFemale {
+                // charnière vue de dessus : empreinte + tenons + tige (disque
+                // plein) ou douille (anneau) centrée sur la face d'extrémité
+                let d = piece_def(&p.piece_type).expect("pièce inconnue");
+                painter.add(egui::Shape::convex_polygon(
+                    piece_corners(x0, y0, w, h, cell, center, ang),
+                    color,
+                    piece_stroke,
+                ));
+                if is_active && !smooth {
+                    for sx in 0..w {
+                        for sy in 0..h {
+                            let cc = rotate_pt(
+                                egui::pos2(
+                                    x0 + (sx as f32 + 0.5) * cell,
+                                    y0 + (sy as f32 + 0.5) * cell,
+                                ),
+                                center,
+                                ang,
+                            );
+                            painter.circle(
+                                cc,
+                                stud_r,
+                                shade(color, 10),
+                                Stroke::new(1.0_f32, Color32::from_black_alpha(80)),
+                            );
+                        }
+                    }
+                }
+                if is_active {
+                    let (lx, ly) = hinge_anchor_local(kind, &d);
+                    let (bx, by) = slope_map(p.x, p.y, p.rot, d.w, d.h, lx, ly);
+                    let cc = rotate_pt(
+                        origin + egui::vec2(bx * cell, by * cell),
+                        center,
+                        ang,
+                    );
+                    if kind == Kind::HingeMale {
+                        // disque plein du dessus de la tige (r=0,41), dessiné
+                        // en différé pour passer par-dessus les douilles liées
+                        hinge_discs.push((cc, (0.41 * cell).max(2.0), shade(color, -25)));
+                    } else if !hinge_linked(&self.model, p) {
+                        // douille vue de dessus : trou sombre + anneau (r 0,3..0,4)
+                        // — masquée quand une tige est emboîtée dessus
+                        painter.circle_filled(
+                            cc,
+                            (0.3 * cell).max(2.0),
+                            Color32::from_rgb(30, 30, 30),
+                        );
+                        painter.circle_stroke(
+                            cc,
+                            (0.35 * cell).max(2.0),
+                            Stroke::new((0.1 * cell).max(1.5), shade(color, -35)),
+                        );
+                    }
+                }
             } else {
                 painter.add(egui::Shape::convex_polygon(
                     piece_corners(x0, y0, w, h, cell, center, ang),
@@ -1992,6 +2100,16 @@ impl LegoApp {
                     }
                 }
             }
+        }
+
+        // disques de tige des charnières mâles (dessus le plus haut)
+        for (cc, r, col) in hinge_discs {
+            painter.circle_filled(cc, r, col);
+            painter.circle_stroke(
+                cc,
+                r,
+                Stroke::new(1.0_f32, Color32::from_black_alpha(80)),
+            );
         }
 
         // transformation inverse : écran -> cellule de la grille
@@ -2236,7 +2354,8 @@ impl LegoApp {
         sorted.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
 
         for (p, _) in sorted {
-            draw_piece_3d(&painter, p, &iso, c, s, cell);
+            let linked = hinge_linked(&self.model, p);
+            draw_piece_3d(&painter, p, &iso, c, s, cell, linked);
         }
     }
     // ----- Page stock (interface à part, onglet « 📦 Stock ») -----
@@ -3624,6 +3743,93 @@ fn draw_piece_front(painter: &egui::Painter, rect: egui::Rect, piece_type: &str,
         return;
     }
 
+    if def.kind == Kind::HingeMale || def.kind == Kind::HingeFemale {
+        // charnière vue de face — géométrie réelle 3830/3831 : barillet
+        // planté AU COIN qui dépasse du 1x2. Mâle : à gauche (coin local
+        // (0,0)), disque large r=0,41 sur le tiers haut + tige fine r=0,29
+        // avec fente sur les deux tiers bas. Femelle : à droite (coin local
+        // (0,h)), tube creux r=0,3..0,4 ouvert en haut.
+        let body =
+            egui::Rect::from_min_max(egui::pos2(x0, y_top), egui::pos2(x0 + l * s, y_bottom));
+        painter.rect_filled(body, zero, col);
+        painter.rect_stroke(body, zero, edge_stroke, egui::StrokeKind::Middle);
+        if studs {
+            for i in 0..2 {
+                let cx = x0 + (i as f32 + 0.5) / 2.0 * l * s;
+                let r = egui::Rect::from_min_size(
+                    egui::pos2(cx - STUD_D * s / 2.0, y_top - STUD_H * s),
+                    egui::vec2(STUD_D * s, STUD_H * s + 1.0),
+                );
+                painter.rect_filled(r, zero, shade(col, 35));
+                painter.rect_stroke(r, zero, edge_stroke, egui::StrokeKind::Middle);
+            }
+        }
+        let bh_px = y_bottom - y_top;
+        if def.kind == Kind::HingeMale {
+            let bcx = x0;
+            let r_top = 0.41 * s;
+            let r_pin = 0.29 * s;
+            let y_third = y_top + bh_px / 3.0;
+            let top = egui::Rect::from_min_max(
+                egui::pos2(bcx - r_top, y_top),
+                egui::pos2(bcx + r_top, y_third),
+            );
+            painter.rect_filled(top, zero, shade(col, -10));
+            painter.rect_stroke(top, zero, edge_stroke, egui::StrokeKind::Middle);
+            let pin = egui::Rect::from_min_max(
+                egui::pos2(bcx - r_pin, y_third),
+                egui::pos2(bcx + r_pin, y_bottom),
+            );
+            painter.rect_filled(pin, zero, shade(col, -25));
+            painter.rect_stroke(pin, zero, edge_stroke, egui::StrokeKind::Middle);
+            // fente de clip
+            painter.line_segment(
+                [
+                    egui::pos2(bcx, y_third + 0.08 * bh_px),
+                    egui::pos2(bcx, y_bottom - 0.06 * bh_px),
+                ],
+                Stroke::new(1.5_f32, Color32::from_rgb(30, 30, 30)),
+            );
+        } else {
+            let tcx = x0 + l * s;
+            let ro = 0.4 * s;
+            let ri = 0.3 * s;
+            let rim_y = y_top + 0.08 * bh_px;
+            let tube = egui::Rect::from_min_max(
+                egui::pos2(tcx - ro, rim_y),
+                egui::pos2(tcx + ro, y_bottom),
+            );
+            painter.rect_filled(tube, zero, shade(col, -10));
+            painter.rect_stroke(tube, zero, edge_stroke, egui::StrokeKind::Middle);
+            let inner = egui::Rect::from_min_max(
+                egui::pos2(tcx - ri, rim_y + 0.05 * bh_px),
+                egui::pos2(tcx + ri, y_bottom - 0.03 * bh_px),
+            );
+            painter.rect_filled(inner, zero, Color32::from_rgb(30, 30, 30));
+            // anneau du dessus (ellipse)
+            let ec = egui::pos2(tcx, rim_y);
+            let outer: Vec<Pos2> = (0..20)
+                .map(|i| {
+                    let t = i as f32 / 20.0 * std::f32::consts::TAU;
+                    egui::pos2(ec.x + ro * t.cos(), ec.y + 0.06 * s * t.sin())
+                })
+                .collect();
+            painter.add(egui::Shape::convex_polygon(outer, shade(col, 20), edge_stroke));
+            let inner_e: Vec<Pos2> = (0..20)
+                .map(|i| {
+                    let t = i as f32 / 20.0 * std::f32::consts::TAU;
+                    egui::pos2(ec.x + ri * t.cos(), ec.y + 0.045 * s * t.sin())
+                })
+                .collect();
+            painter.add(egui::Shape::convex_polygon(
+                inner_e,
+                Color32::from_rgb(30, 30, 30),
+                Stroke::NONE,
+            ));
+        }
+        return;
+    }
+
     if def.kind == Kind::Headlight {
         // phare vu de face : boîte + trou traversant sombre au centre de la
         // face (cohérent avec draw_headlight_3d) — pas de tenon
@@ -4058,6 +4264,7 @@ impl eframe::App for LegoApp {
                                         Kind::Headlight,
                                         Kind::Window,
                                         Kind::Door,
+                                        Kind::HingeMale,
                                         Kind::Technic,
                                         Kind::Gear,
                                         Kind::Axle,
@@ -4153,6 +4360,7 @@ impl eframe::App for LegoApp {
                                 ui.selectable_value(&mut self.category, Kind::Arch, "🏛 Arches");
                                 ui.selectable_value(&mut self.category, Kind::Window, "🪟 Fenêtres");
                                 ui.selectable_value(&mut self.category, Kind::Door, "🚪 Portes");
+                                ui.selectable_value(&mut self.category, Kind::HingeMale, "🔗 Charnières");
                             });
                             // garder la pièce preset sélectionnée dans la catégorie active
                             let indices = category_indices(self.category);
@@ -4728,6 +4936,194 @@ fn draw_door_decals_3d(
     painter.circle_stroke(cc, r, Stroke::new(1.0_f32, shade(color, -90)));
 }
 
+/// Coin local du barillet d'une charnière : (0,0) pour le mâle (tige),
+/// (0,h) pour la femelle (douille) — géométrie réelle 3830/3831.
+fn hinge_anchor_local(kind: Kind, d: &PieceDef) -> (f32, f32) {
+    if kind == Kind::HingeMale {
+        (0.0, 0.0)
+    } else {
+        (0.0, d.h as f32)
+    }
+}
+
+/// Position plateau (x,y) de l'axe du barillet d'une charnière.
+fn hinge_barrel_pos(p: &Placement) -> Option<(f32, f32)> {
+    let (_, _, kind) = piece_dims(&p.piece_type, p.rot);
+    if kind != Kind::HingeMale && kind != Kind::HingeFemale {
+        return None;
+    }
+    let d = piece_def(&p.piece_type)?;
+    let (lx, ly) = hinge_anchor_local(kind, &d);
+    Some(slope_map(p.x, p.y, p.rot, d.w, d.h, lx, ly))
+}
+
+/// Vrai si la charnière `p` est liée à une charnière de l'autre sexe :
+/// barillets coaxiaux (même position plateau à 0,01 stud près).
+fn hinge_linked(model: &[Placement], p: &Placement) -> bool {
+    let Some((px, py)) = hinge_barrel_pos(p) else {
+        return false;
+    };
+    let (_, _, kind) = piece_dims(&p.piece_type, p.rot);
+    model.iter().any(|q| {
+        if q.id == p.id {
+            return false;
+        }
+        let (_, _, qk) = piece_dims(&q.piece_type, q.rot);
+        let opposite = (kind == Kind::HingeMale && qk == Kind::HingeFemale)
+            || (kind == Kind::HingeFemale && qk == Kind::HingeMale);
+        if !opposite {
+            return false;
+        }
+        match hinge_barrel_pos(q) {
+            Some((qx, qy)) => (qx - px).abs() < 0.01 && (qy - py).abs() < 0.01,
+            None => false,
+        }
+    })
+}
+
+/// Charnière 3D (rendu logiciel) — géométrie réelle 3830/3831 : barillet
+/// vertical planté AU COIN de la brique 1x2, qui dépasse du 1x2.
+/// Mâle (tige) : disque plein r=0,41 sur le tiers supérieur + tige r=0,29
+/// (fente de clip) sur les deux tiers inférieurs, au coin local (0,0).
+/// Femelle (douille) : tube creux r=0,3..0,4 ouvert en haut au coin local
+/// (0,h). Liées bout à bout (femelle en (x,y), mâle en (x,y+2), rot 0),
+/// les axes coïncident au coin partagé : la tige s'emboîte dans la douille.
+#[allow(clippy::too_many_arguments)]
+fn draw_hinge_3d(
+    painter: &egui::Painter,
+    p: &Placement,
+    wl: i32,
+    hl: i32,
+    z0: f32,
+    z1: f32,
+    color: Color32,
+    iso: &impl Fn(f32, f32, f32) -> Pos2,
+    c: f32,
+    s: f32,
+    male: bool,
+    linked: bool,
+) {
+    const N: usize = 24;
+    let tau = std::f32::consts::TAU;
+    let dark = Color32::from_rgb(30, 30, 30);
+    let bh = z1 - z0;
+    let d = piece_def(&p.piece_type).expect("pièce inconnue");
+    let kind = if male { Kind::HingeMale } else { Kind::HingeFemale };
+    let (ax, ay) = hinge_anchor_local(kind, &d);
+    // direction locale du corps (du coin vers le centre) : le quart de
+    // barillet dans ce quadrant est moulé dans le corps (invisible)
+    let (dx, dy) = (d.w as f32 / 2.0 - ax, d.h as f32 / 2.0 - ay);
+    let buried = |px: f32, py: f32| (px - ax) * dx > 0.0 && (py - ay) * dy > 0.0;
+
+    // projection d'un point local (repère de la pièce) vers l'écran
+    let mp = |px: f32, py: f32, pz: f32| {
+        let (bx, by) = slope_map(p.x, p.y, p.rot, wl, hl, px, py);
+        iso(bx, by, pz)
+    };
+    // normale locale tournée du même angle que le plateau (ombrage + culling)
+    let facing = |nx: f32, ny: f32| -> f32 {
+        let rnx = nx * c - ny * s;
+        let rny = nx * s + ny * c;
+        rnx + rny
+    };
+
+    // paroi cylindrique verticale (quart moulé dans le corps omis) ;
+    // rev = true inverse le culling (paroi interne vue de l'intérieur)
+    let wall = |r: f32, za: f32, zb: f32, col: Color32, base: i32, rev: bool| {
+        for i in 0..N {
+            let t0 = i as f32 / N as f32 * tau;
+            let t1 = (i + 1) as f32 / N as f32 * tau;
+            let tm = (t0 + t1) / 2.0;
+            let (px, py) = (ax + r * tm.cos(), ay + r * tm.sin());
+            if buried(px, py) {
+                continue;
+            }
+            let f = facing(tm.cos(), tm.sin());
+            if (!rev && f <= 0.0) || (rev && f >= 0.0) {
+                continue;
+            }
+            let seg = shade(col, base + (15.0 * (f.abs() / 1.4142)).round() as i32);
+            let quad = [
+                mp(ax + r * t0.cos(), ay + r * t0.sin(), zb),
+                mp(ax + r * t1.cos(), ay + r * t1.sin(), zb),
+                mp(ax + r * t1.cos(), ay + r * t1.sin(), za),
+                mp(ax + r * t0.cos(), ay + r * t0.sin(), za),
+            ];
+            fill_quad(painter, quad, seg);
+        }
+    };
+
+    // disque horizontal plein (éventail) ; full = aussi sur le quart moulé
+    // (dessus au-dessus du corps, réellement visible)
+    let disc = |r: f32, z: f32, col: Color32, full: bool| {
+        let mut pts: Vec<Pos2> = vec![mp(ax, ay, z)];
+        for i in 0..=N {
+            let t = i as f32 / N as f32 * tau;
+            let (px, py) = (ax + r * t.cos(), ay + r * t.sin());
+            if !full && buried(px, py) {
+                continue;
+            }
+            pts.push(mp(px, py, z));
+        }
+        if pts.len() > 2 {
+            painter.add(egui::Shape::convex_polygon(pts, col, Stroke::NONE));
+        }
+    };
+
+    // anneau horizontal (couronne r_in..r_out), plein 360°
+    let ring = |r_in: f32, r_out: f32, z: f32, col: Color32| {
+        for i in 0..N {
+            let t0 = i as f32 / N as f32 * tau;
+            let t1 = (i + 1) as f32 / N as f32 * tau;
+            let quad = [
+                mp(ax + r_out * t0.cos(), ay + r_out * t0.sin(), z),
+                mp(ax + r_out * t1.cos(), ay + r_out * t1.sin(), z),
+                mp(ax + r_in * t1.cos(), ay + r_in * t1.sin(), z),
+                mp(ax + r_in * t0.cos(), ay + r_in * t0.sin(), z),
+            ];
+            fill_quad(painter, quad, col);
+        }
+    };
+
+    if male {
+        // disque supérieur plein r=0,41 (tiers haut), dessus à z1+0,02
+        let zt = z1 + 0.02;
+        wall(0.41, z0 + 0.667 * bh, zt, color, -20, false);
+        disc(0.41, zt, shade(color, 8), true);
+        if !linked {
+            // tige inférieure r=0,29 (deux tiers bas) + fente de clip
+            wall(0.29, z0, z0 + 0.667 * bh, color, -30, false);
+            let (ox, oy) = (-dx, -dy);
+            let ol = (ox * ox + oy * oy).sqrt();
+            let (ox, oy) = (ox / ol, oy / ol);
+            if facing(ox, oy) > 0.0 {
+                let sx0 = ax + 0.29 * ox - 0.03 * oy;
+                let sy0 = ay + 0.29 * oy + 0.03 * ox;
+                let sx1 = ax + 0.29 * ox + 0.03 * oy;
+                let sy1 = ay + 0.29 * oy - 0.03 * ox;
+                let slit = [
+                    mp(sx0, sy0, z0 + 0.05 * bh),
+                    mp(sx1, sy1, z0 + 0.05 * bh),
+                    mp(sx1, sy1, z0 + 0.6 * bh),
+                    mp(sx0, sy0, z0 + 0.6 * bh),
+                ];
+                fill_quad(painter, slit, dark);
+            }
+        }
+    } else if linked {
+        // liée : seule la paroi externe des deux tiers bas reste visible
+        // (le reste est emboîté dans le disque/tige du mâle)
+        wall(0.4, z0, z0 + 0.667 * bh, color, -25, false);
+    } else {
+        // douille seule : paroi externe pleine hauteur + intérieur sombre
+        // + dessus (trou sombre + anneau r 0,3..0,4)
+        wall(0.4, z0, z1 + 0.002, color, -25, false);
+        wall(0.3, z1 - 0.25 * bh, z1, dark, 0, true);
+        disc(0.3, z1 + 0.001, dark, true);
+        ring(0.3, 0.4, z1 + 0.002, shade(color, 5));
+    }
+}
+
 fn draw_piece_3d(
     painter: &egui::Painter,
     p: &Placement,
@@ -4735,6 +5131,7 @@ fn draw_piece_3d(
     c: f32,
     s: f32,
     cell: f32,
+    linked: bool,
 ) {
 
     let (w, h, kind) = piece_dims(&p.piece_type, p.rot);
@@ -4987,6 +5384,25 @@ fn draw_piece_3d(
             }
         }
     }
+
+    // charnières : tige (mâle) ou douille (femelle) sur la face d'extrémité
+    if kind == Kind::HingeMale || kind == Kind::HingeFemale {
+        let d = piece_def(&p.piece_type).expect("pièce inconnue");
+        draw_hinge_3d(
+            painter,
+            p,
+            d.w,
+            d.h,
+            z0,
+            z1,
+            color,
+            iso,
+            c,
+            s,
+            kind == Kind::HingeMale,
+            linked,
+        );
+    }
 }
 
 /// Aperçu 3D d'une seule pièce (onglet Création) : projection iso centrée
@@ -5056,7 +5472,7 @@ fn show_brick_3d_preview(
         sub: 0,
         rot,
     };
-    draw_piece_3d(&painter, &p, &iso, 1.0, 0.0, cell);
+    draw_piece_3d(&painter, &p, &iso, 1.0, 0.0, cell, false);
 }
 
 fn main() -> eframe::Result<()> {

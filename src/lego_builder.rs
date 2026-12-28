@@ -58,6 +58,19 @@ pub enum Kind {
     /// Porte 1x4x6 (ex. 3644) : panneau rainuré 4 studs de large,
     /// 6 briques de haut, avec gond sur un côté
     Door,
+    /// Charnière mâle 1x2 (ex. 3830 « Hinge Brick Top ») : brique 1x2
+    /// avec un barillet vertical planté AU COIN local (0,0), qui dépasse
+    /// du 1x2 (côté -x et bout -y) : disque plein r=0,41 sur le tiers
+    /// supérieur + tige r=0,29 avec fente de clip sur les deux tiers
+    /// inférieurs — s'emboîte dans la douille de la femelle
+    HingeMale,
+    /// Charnière femelle 1x2 (ex. 3831 « Hinge Brick Base ») : brique 1x2
+    /// avec une douille (tube creux vertical r=0,3..0,4, ouvert en haut)
+    /// plantée AU COIN local (0,h), qui dépasse du 1x2 — reçoit le
+    /// barillet du mâle. Posés bout à bout (femelle en (x,y), mâle en
+    /// (x,y+2), tous deux rot 0), les axes coïncident au coin partagé :
+    /// les deux pièces se lient
+    HingeFemale,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -163,6 +176,9 @@ pub const PIECES: &[(&str, PieceDef)] = &[
     // fenêtre et porte de château
     ("Fenêtre 1x1", PieceDef { w: 1, h: 1, kind: Kind::Window, smooth: false, stud_holes: false }),
     ("Porte 1x4", PieceDef { w: 1, h: 4, kind: Kind::Door, smooth: true, stud_holes: false }),
+    // charnières de château : mâle (tige) et femelle (douille) qui se lient
+    ("Charnière à tige 1x2", PieceDef { w: 1, h: 2, kind: Kind::HingeMale, smooth: false, stud_holes: false }),
+    ("Charnière à douille 1x2", PieceDef { w: 1, h: 2, kind: Kind::HingeFemale, smooth: false, stud_holes: false }),
 ];
 
 pub fn color_hex(name: &str) -> &'static str {
@@ -210,6 +226,8 @@ pub fn kind_prefix(kind: Kind) -> &'static str {
         Kind::Arch | Kind::ArchTall => "Arche",
         Kind::Window => "Fenêtre",
         Kind::Door => "Porte",
+        Kind::HingeMale => "Charnière à tige",
+        Kind::HingeFemale => "Charnière à douille",
     }
 }
 
@@ -303,6 +321,8 @@ fn parse_piece_name(name: &str) -> Option<PieceDef> {
         "Arche" => Kind::Arch,
         "Fenêtre" => Kind::Window,
         "Porte" => Kind::Door,
+        "Charnière à tige" | "Charnière mâle" => Kind::HingeMale,
+        "Charnière à douille" | "Charnière femelle" => Kind::HingeFemale,
         _ => return None,
     };
     let (w, h) = dims.split_once('x')?;
@@ -379,6 +399,13 @@ pub fn category_rules(kind: Kind) -> CategoryRules {
             lock_length: Some(1),
             side_holes: false,
             hollow_studs: true,
+        },
+        // charnières : taille fixe 1x2
+        Kind::HingeMale | Kind::HingeFemale => CategoryRules {
+            lock_width: Some(1),
+            lock_length: Some(2),
+            side_holes: false,
+            hollow_studs: false,
         },
         _ => CategoryRules {
             lock_width: None,
@@ -1516,6 +1543,32 @@ mod tests {
             stack_target_layer(&model, "Brique 2x4", 0, GRID_W - 1, 0, 0, GRID_W, GRID_H),
             None
         );
+    }
+
+    #[test]
+    fn test_charniere() {
+        assert_eq!(piece_dims("Charnière à tige 1x2", 0), (1, 2, Kind::HingeMale));
+        assert_eq!(piece_dims("Charnière à douille 1x2", 0), (1, 2, Kind::HingeFemale));
+        assert_eq!(piece_dims("Charnière mâle 1x2", 0), (1, 2, Kind::HingeMale));
+        assert_eq!(kind_prefix(Kind::HingeMale), "Charnière à tige");
+        assert_eq!(kind_prefix(Kind::HingeFemale), "Charnière à douille");
+        assert_eq!(piece_height_of("Charnière à tige 1x2"), BRICK_HEIGHT);
+        let r = category_rules(Kind::HingeMale);
+        assert_eq!(r.lock_width, Some(1));
+        assert_eq!(r.lock_length, Some(2));
+        assert_eq!(apply_category_rules(Kind::HingeFemale, 3, 5), (1, 2));
+        // liaison : femelle en (0,0) rot 0 + mâle en (0,2) rot 0 -> les deux
+        // se posent (empreintes adjacentes) et les barillets sont coaxiaux
+        // au coin partagé (0,2) : coin local (0,h) de la femelle = coin
+        // local (0,0) du mâle
+        let mut model = vec![];
+        assert!(add_piece(&mut model, "Charnière à douille 1x2", "Jaune", 0, 0, 0, 0, false).is_some());
+        assert!(add_piece(&mut model, "Charnière à tige 1x2", "Jaune", 0, 2, 0, 0, false).is_some());
+        assert_eq!(model.len(), 2);
+        // une brique sur l'une ou l'autre empreinte reste refusée
+        assert!(add_piece(&mut model, "Brique 1x1", "Rouge", 0, 0, 0, 0, false).is_none());
+        assert!(add_piece(&mut model, "Brique 1x1", "Rouge", 0, 2, 0, 0, false).is_none());
+        assert_eq!(piece_dims("Charnière à tige 1x2", 90), (2, 1, Kind::HingeMale));
     }
 
     #[test]

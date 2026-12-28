@@ -1173,6 +1173,53 @@ pub fn build_mesh(model: &[Placement]) -> Vec<f32> {
                 let zc = (z0 + z1) / 2.0;
                 add_box(&mut mb, x + wf / 2.0 - 0.1, y - 0.25, zc - 0.15, 0.2, 0.25, zc + 0.15, col);
             }
+            Kind::HingeMale | Kind::HingeFemale => {
+                add_box(&mut mb, x, y, z0, wf, hf, z1, col);
+                if !smooth {
+                    for sx in 0..w {
+                        for sy in 0..h {
+                            add_stud(&mut mb, x + sx as f32 + 0.5, y + sy as f32 + 0.5, z1, col);
+                        }
+                    }
+                }
+                // géométrie réelle 3830/3831 : barillet vertical planté AU
+                // COIN qui dépasse du 1x2. Mâle : coin local (0,0), disque
+                // plein r=0,41 (tiers haut) + tige r=0,29 (deux tiers bas,
+                // fente de clip). Femelle : coin local (0,h), tube creux
+                // r=0,3..0,4 ouvert en haut. Liées bout à bout, les axes
+                // coïncident : la tige s'emboîte dans la douille.
+                let dark = [col[0] * 0.15, col[1] * 0.15, col[2] * 0.15];
+                let d = piece_def(&p.piece_type).expect("pièce inconnue");
+                let bh = z1 - z0;
+                let (alx, aly) = if kind == Kind::HingeMale {
+                    (0.0_f32, 0.0_f32)
+                } else {
+                    (0.0_f32, d.h as f32)
+                };
+                let (bx, by) = slope_map(p.x, p.y, p.rot, d.w, d.h, alx, aly);
+                if kind == Kind::HingeMale {
+                    add_cylinder(&mut mb, bx, by, 0.41, 0.41, z0 + 0.667 * bh, z1 + 0.02, col);
+                    add_cylinder(&mut mb, bx, by, 0.29, 0.29, z0 + 0.002, z0 + 0.667 * bh, col);
+                    // fente de clip : rainure sombre côté extérieur (opposé
+                    // au centre du corps)
+                    let (ox, oy) = (alx - d.w as f32 / 2.0, aly - d.h as f32 / 2.0);
+                    let ol = (ox * ox + oy * oy).sqrt();
+                    let (slx, sly) = (alx + 0.29 * ox / ol, aly + 0.29 * oy / ol);
+                    let (sx, sy) = slope_map(p.x, p.y, p.rot, d.w, d.h, slx, sly);
+                    add_box(
+                        &mut mb,
+                        sx - 0.03,
+                        sy - 0.03,
+                        z0 + 0.05 * bh,
+                        0.06,
+                        0.06,
+                        z0 + 0.6 * bh,
+                        dark,
+                    );
+                } else {
+                    add_hollow_stud(&mut mb, bx, by, z0 + 0.002, z1 + 0.002, 0.4, 0.3, col, dark);
+                }
+            }
             _ => {
                 // Briques et plaques : boîte + tenons pleins
                 add_box(&mut mb, x, y, z0, wf, hf, z1, col);

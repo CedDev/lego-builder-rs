@@ -126,7 +126,7 @@ fn category_label(kind: Kind) -> &'static str {
 
 /// Label de hauteur d'une pièce (« 1/3 », « 1 », « 2 », « 6 » briques).
 fn height_label(h: f32) -> String {
-    if h < 1.0 {
+    if (h - 1.0 / 3.0).abs() < 0.01 {
         "1/3".to_string()
     } else if (h - h.round()).abs() < 0.01 {
         format!("{}", h.round() as i32)
@@ -166,9 +166,10 @@ fn slope_faces_3d(
     let t = 1.0_f32.min(hl as f32);
     let bh = z1 - z0;
     let run = (hl as f32 - t).max(0.0);
-    // dénivellation plafonnée (angle max 32°) pour que la rampe reste
-    // visible sous la caméra à tous les angles de plateau
-    let drop = (bh * (1.0 - SLOPE_LIP)).min(run * SLOPE_MAX_DROP);
+    // dénivellation proportionnelle à la hauteur : la forme de la pente
+    // 1 brique est mise à l'échelle verticalement (à bh = 1, identique à
+    // avant) ; le plafond par run garde la rampe visible sous la caméra
+    let drop = bh * (1.0 - SLOPE_LIP).min(run * SLOPE_MAX_DROP);
     let z_lip = z1 - drop;
     let wlf = wl as f32;
     let hlf = hl as f32;
@@ -272,7 +273,7 @@ fn draw_slope_texture_3d(
         return;
     }
     let bh = z1 - z0;
-    let drop = (bh * (1.0 - SLOPE_LIP)).min(run * SLOPE_MAX_DROP);
+    let drop = bh * (1.0 - SLOPE_LIP).min(run * SLOPE_MAX_DROP);
     let z_lip = z1 - drop;
     // pente inversée : la rampe est en sous-face, jamais visible depuis la
     // caméra (toujours au-dessus) — pas de texture pointillée
@@ -1109,6 +1110,10 @@ struct LegoApp {
     custom_w: i32,
     custom_h: i32,
     custom_active: bool,
+    /// Hauteur paramétrée des pentes (en briques, 1,0 = 1 brique).
+    custom_height: f32,
+    /// Variante inversée de la pente en saisie libre.
+    custom_inv: bool,
     plate_mode: bool,
     /// Variante lisse (sans tenons) de la pièce courante (plaques uniquement).
     lisse: bool,
@@ -1171,6 +1176,8 @@ impl LegoApp {
             custom_w: 2,
             custom_h: 4,
             custom_active: false,
+            custom_height: 1.0,
+            custom_inv: false,
             plate_mode: false,
             lisse: false,
             trous2: false,
@@ -1269,7 +1276,20 @@ impl LegoApp {
             } else {
                 ""
             };
-            format!("{}{} {}x{}{}", self.current_prefix(), lisse_inf, w, h, trous_inf)
+            // pentes : variante inversée + hauteur paramétrée (« h<N> » en briques)
+            let (prefix, hauteur_inf) = if ck == Kind::Slope {
+                (
+                    if self.custom_inv {
+                        kind_prefix(Kind::SlopeInv)
+                    } else {
+                        self.current_prefix()
+                    },
+                    format_height_suffix(self.custom_height),
+                )
+            } else {
+                (self.current_prefix(), String::new())
+            };
+            format!("{}{} {}x{}{}{}", prefix, lisse_inf, w, h, trous_inf, hauteur_inf)
         } else {
             PIECES[self.piece_idx].0.to_string()
         }
@@ -2105,7 +2125,7 @@ impl LegoApp {
         let zmax = self
             .model
             .iter()
-            .map(|p| p.layer as f32 + piece_height(piece_dims(&p.piece_type, p.rot).2))
+            .map(|p| p.layer as f32 + piece_height_of(&p.piece_type))
             .fold(2.0_f32, f32::max);
 
         // emprise projetée en espace unitaire (cell = 1) sur les 4 coins du plateau
@@ -2201,8 +2221,8 @@ impl LegoApp {
             .model
             .iter()
             .map(|p| {
-                let (w, h, kind) = piece_dims(&p.piece_type, p.rot);
-                let bh = piece_height(kind);
+                let (w, h, _) = piece_dims(&p.piece_type, p.rot);
+                let bh = piece_height_of(&p.piece_type);
                 let (rx, ry) = rot(p.x as f32 + w as f32 / 2.0, p.y as f32 + h as f32 / 2.0);
                 let zc = p.layer as f32 + bh / 2.0;
                 (p, rx + ry + VIEW_Z * zc)
@@ -2263,7 +2283,7 @@ impl LegoApp {
             piece_name,
             pw,
             ph,
-            &height_label(piece_height(pkind))
+            &height_label(piece_height_of(&piece_name))
         ));
         ui.add_space(6.0);
         ui.horizontal(|ui| {
@@ -3369,6 +3389,9 @@ fn draw_piece_front(painter: &egui::Painter, rect: egui::Rect, piece_type: &str,
         return;
     };
     let body_h = match def.kind {
+        // pentes : hauteur paramétrée par le suffixe « h<N> » du nom
+        // (BRICK_H = hauteur d'1 brique en studs)
+        Kind::Slope | Kind::SlopeInv => piece_height_of(piece_type) * BRICK_H,
         Kind::Plate | Kind::RoundPlate => PLATE_H,
         Kind::ArchTall => 2.0 * BRICK_H,
         Kind::Door => 6.0 * BRICK_H,
@@ -3565,9 +3588,11 @@ fn draw_piece_front(painter: &egui::Painter, rect: egui::Rect, piece_type: &str,
     }
 
     if def.kind == Kind::Slope {
-        // profil de pente : face haute à gauche, rampe 26,565° vers la droite
-        let high = BRICK_H;
-        let low = PLATE_H;
+        // profil de pente : face haute à gauche, rampe 26,565° vers la droite ;
+        // mis à l'échelle verticale pour la hauteur paramétrée (k = 1 : inchangé)
+        let k = body_h / BRICK_H;
+        let high = body_h;
+        let low = PLATE_H * k;
         let run = 2.0 * (high - low); // tan 26,565° = 1/2
         let flat = (l - run).max(0.5);
         let pts = vec![
@@ -4129,6 +4154,9 @@ impl eframe::App for LegoApp {
                                     PIECES[self.piece_idx].1.kind,
                                     Kind::Plate | Kind::RoundPlate
                                 );
+                                self.custom_inv =
+                                    PIECES[self.piece_idx].1.kind == Kind::SlopeInv;
+                                self.custom_height = 1.0;
                             }
 
                             ui.add_space(8.0);
@@ -4172,6 +4200,39 @@ impl eframe::App for LegoApp {
                                     self.custom_active = true;
                                 }
                             });
+                            // hauteur paramétrable pour les pentes (normales et inversées)
+                            if self.category == Kind::Slope {
+                                ui.horizontal(|ui| {
+                                    ui.label("Hauteur");
+                                    let resp = ui.add(
+                                        egui::DragValue::new(&mut self.custom_height)
+                                            .range(0.5..=6.0)
+                                            .speed(0.1),
+                                    );
+                                    if resp.changed() {
+                                        self.custom_height =
+                                            (self.custom_height * 10.0).round() / 10.0;
+                                        if !self.custom_active {
+                                            // synchroniser la taille avec le preset courant
+                                            let (w, h, _) =
+                                                piece_dims(&PIECES[self.piece_idx].0, 0);
+                                            self.custom_w = w;
+                                            self.custom_h = h;
+                                        }
+                                        self.custom_active = true;
+                                    }
+                                    ui.label("brique(s)");
+                                    if ui.checkbox(&mut self.custom_inv, "🔻 Inversée").changed() {
+                                        if !self.custom_active {
+                                            let (w, h, _) =
+                                                piece_dims(&PIECES[self.piece_idx].0, 0);
+                                            self.custom_w = w;
+                                            self.custom_h = h;
+                                        }
+                                        self.custom_active = true;
+                                    }
+                                });
+                            }
                             // hauteur figée par le mode brique/plaque (catégories fusionnées)
                             if self.category == Kind::Brick || self.category == Kind::Round {
                                 ui.horizontal(|ui| {
@@ -4310,7 +4371,7 @@ impl eframe::App for LegoApp {
                             ui.label(format!(
                                 "{} — empreinte {pw}×{ph} studs, hauteur {} brique",
                                 piece_name,
-                                &height_label(piece_height(pkind))
+                                &height_label(piece_height_of(&piece_name))
                             ));
 
                             ui.add_space(10.0);
@@ -4493,6 +4554,8 @@ impl eframe::App for LegoApp {
                 self.plate_mode = matches!(PIECES[i].1.kind, Kind::Plate | Kind::RoundPlate);
                 self.lisse = PIECES[i].1.smooth;
                 self.trous2 = PIECES[i].1.stud_holes;
+                self.custom_inv = PIECES[i].1.kind == Kind::SlopeInv;
+                self.custom_height = 1.0;
                 self.custom_active = false;
                 self.size_popup_open = false;
             } else {
@@ -4665,7 +4728,7 @@ fn draw_piece_3d(
 
     let (w, h, kind) = piece_dims(&p.piece_type, p.rot);
     let smooth = piece_smooth(&p.piece_type);
-    let bh = piece_height(kind);
+    let bh = piece_height_of(&p.piece_type);
     let color = hex_to_color32(color_hex(&p.color));
     let z0 = p.layer as f32;
     let z1 = z0 + bh;
@@ -4927,8 +4990,8 @@ fn show_brick_3d_preview(
     let painter = ui.painter_at(rect);
     let zero = egui::CornerRadius::ZERO;
     painter.rect_filled(rect, zero, bl(BL_BLACK));
-    let (w, h, kind) = piece_dims(piece_name, rot);
-    let bh = piece_height(kind);
+    let (w, h, _) = piece_dims(piece_name, rot);
+    let bh = piece_height_of(piece_name);
     let ztop = bh + STUD_HEIGHT_LAYERS;
     // étendue projetée de la boîte englobante (0..w, 0..h, 0..ztop)
     let mut min_ux = f32::INFINITY;

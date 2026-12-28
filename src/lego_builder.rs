@@ -213,9 +213,51 @@ pub fn kind_prefix(kind: Kind) -> &'static str {
     }
 }
 
+/// Suffixe de hauteur optionnel « h<N> » (N en briques, 0,5 à 6) :
+/// « Pente 2x3 h2 », « Pente inversée 1x2 h1.5 ». Retourne le nom tronqué
+/// et la hauteur ; None si le suffixe est absent ou invalide.
+fn strip_height_suffix(name: &str) -> Option<(&str, f32)> {
+    let (head, suffix) = name.rsplit_once(' ')?;
+    let num = suffix.strip_prefix('h')?;
+    let h: f32 = num.parse().ok()?;
+    if !(0.5..=6.0).contains(&h) {
+        return None;
+    }
+    Some((head, h))
+}
+
+/// Hauteur d'une pièce en briques (1,0 = 1 brique) : suffixe « h<N> » du nom
+/// s'il est présent, sinon hauteur par défaut du kind.
+pub fn piece_height_of(piece_type: &str) -> f32 {
+    if let Some((_, h)) = strip_height_suffix(piece_type) {
+        return h;
+    }
+    piece_def(piece_type)
+        .map(|d| piece_height(d.kind))
+        .unwrap_or(BRICK_HEIGHT)
+}
+
+/// Suffixe « h<N> » à ajouter à un nom de pièce pour une hauteur différente
+/// de 1 brique (chaîne vide pour 1 brique, afin de préserver les noms existants).
+pub fn format_height_suffix(h: f32) -> String {
+    if (h - 1.0).abs() < 0.01 {
+        return String::new();
+    }
+    if (h - h.round()).abs() < 0.01 {
+        format!(" h{}", h.round() as i32)
+    } else {
+        format!(" h{:.1}", h)
+    }
+}
+
 /// Parse un nom de pièce à taille libre du type « Brique 3x5 ».
 /// Permet de saisir des dimensions arbitraires (1 à 20 studs).
 fn parse_piece_name(name: &str) -> Option<PieceDef> {
+    // suffixe de hauteur optionnel : « Pente 2x3 h2 » (lu via piece_height_of)
+    let name = match strip_height_suffix(name) {
+        Some((n, _)) => n,
+        None => name,
+    };
     // variante « 2 trous sous les tenons » : « Technic Bar 1x2 (2 trous) »…
     let (name, stud_holes) = match name
         .strip_suffix(" (2 trous)")
@@ -1670,5 +1712,37 @@ mod tests {
         // rotation des nouvelles pièces
         assert_eq!(piece_dims("Arche 1x4", 90), (4, 1, Kind::Arch));
         assert_eq!(piece_dims("Porte 1x4", 90), (4, 1, Kind::Door));
+    }
+
+    #[test]
+    fn test_pente_hauteur_parametrable() {
+        // suffixe « h<N> » (briques) parsé dans le nom, hauteur lue par piece_height_of
+        assert_eq!(piece_dims("Pente 2x3 h2", 0), (2, 3, Kind::Slope));
+        assert_eq!(piece_height_of("Pente 2x3 h2"), 2.0);
+        assert_eq!(piece_dims("Pente inversée 1x2 h1.5", 0), (1, 2, Kind::SlopeInv));
+        assert_eq!(piece_height_of("Pente inversée 1x2 h1.5"), 1.5);
+        assert_eq!(piece_dims("Sloped Brick 2x2 h3", 0), (2, 2, Kind::Slope));
+        assert_eq!(piece_height_of("Sloped Brick 2x2 h3"), 3.0);
+        assert_eq!(piece_height_of("Pente 2x3 h0.5"), 0.5);
+        // rétrocompatibilité : sans suffixe, hauteur par défaut du kind
+        assert_eq!(piece_height_of("Pente 2x2"), BRICK_HEIGHT);
+        assert_eq!(piece_height_of("Pente inversée 1x2"), BRICK_HEIGHT);
+        assert_eq!(piece_height_of("Sloped Brick 2x2"), BRICK_HEIGHT);
+        assert_eq!(piece_height_of("Brique 2x4"), BRICK_HEIGHT);
+        assert_eq!(piece_height_of("Plaque 2x4"), PLATE_HEIGHT);
+        // suffixe hors plage -> nom rejeté (parse échoué)
+        assert!(piece_def("Pente 2x3 h99").is_none());
+        assert!(piece_def("Pente 2x3 h0").is_none());
+        assert!(piece_def("Pente 2x3 h").is_none());
+        // formatage du suffixe (vide pour 1 brique : noms existants préservés)
+        assert_eq!(format_height_suffix(1.0), "");
+        assert_eq!(format_height_suffix(2.0), " h2");
+        assert_eq!(format_height_suffix(1.5), " h1.5");
+        assert_eq!(format_height_suffix(0.5), " h0.5");
+        // aller-retour nom -> hauteur -> nom
+        let n = format!("Pente inversée 2x2{}", format_height_suffix(2.5));
+        assert_eq!(n, "Pente inversée 2x2 h2.5");
+        assert_eq!(piece_height_of(&n), 2.5);
+        assert_eq!(piece_dims(&n, 0), (2, 2, Kind::SlopeInv));
     }
 }

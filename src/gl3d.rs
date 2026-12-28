@@ -18,7 +18,7 @@ use glow::HasContext;
 
 use crate::lego_builder::{
     axle_cross, axle_spec, color_hex, gear_geom, gear_lightening_holes, gear_outline, hole_positions,
-    is_tire, piece_def, piece_dims, piece_height, piece_smooth, pin_profile, rack_teeth, wheel_holes,
+    is_tire, piece_def, piece_dims, piece_height_of, piece_smooth, pin_profile, rack_teeth, wheel_holes,
     norm_rot, rot_normal, wheel_outline, Kind, Placement, GRID_H, GRID_W, LAYER_IN_STUDS, PIN_HEAD_R, PIN_TIP_R,
     RACK_TOOTH_H, RACK_TOOTH_LEAN, RACK_TOOTH_T,
 };
@@ -348,7 +348,7 @@ fn add_slope(mb: &mut MeshBuilder, p: &Placement, wl: i32, hl: i32, z0: f32, z1:
     let t = 1.0_f32.min(hl as f32);
     let bh = z1 - z0;
     let run = (hl as f32 - t).max(0.0);
-    let drop = (bh * (1.0 - SLOPE_LIP)).min(run * SLOPE_MAX_DROP);
+    let drop = bh * (1.0 - SLOPE_LIP).min(run * SLOPE_MAX_DROP);
     let z_lip = z1 - drop;
     let wlf = wl as f32;
     let hlf = hl as f32;
@@ -976,7 +976,7 @@ pub fn build_mesh(model: &[Placement]) -> Vec<f32> {
     for p in model {
         let (w, h, kind) = piece_dims(&p.piece_type, p.rot);
         let smooth = piece_smooth(&p.piece_type);
-        let bh = piece_height(kind);
+        let bh = piece_height_of(&p.piece_type);
         let z0 = p.layer as f32;
         let z1 = z0 + bh;
         let col = rgb(color_hex(&p.color));

@@ -4336,6 +4336,10 @@ impl eframe::App for LegoApp {
                                 ui.selectable_value(&mut self.rot, 0, "↻ 0°");
                                 ui.selectable_value(&mut self.rot, 90, "↻ 90°");
                             });
+                            ui.horizontal(|ui| {
+                                ui.selectable_value(&mut self.rot, 180, "↻ 180°");
+                                ui.selectable_value(&mut self.rot, 270, "↻ 270°");
+                            });
 
                             ui.add_space(8.0);
                             if !self.status.is_empty() {
@@ -4597,6 +4601,10 @@ impl eframe::App for LegoApp {
                             ui.horizontal(|ui| {
                                 ui.selectable_value(&mut self.rot, 0, "↻ 0°");
                                 ui.selectable_value(&mut self.rot, 90, "↻ 90°");
+                            });
+                            ui.horizontal(|ui| {
+                                ui.selectable_value(&mut self.rot, 180, "↻ 180°");
+                                ui.selectable_value(&mut self.rot, 270, "↻ 270°");
                             });
 
                             ui.add_space(8.0);

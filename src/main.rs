@@ -4194,18 +4194,18 @@ impl eframe::App for LegoApp {
                                     self.custom_w = lw;
                                     ui.add_enabled(
                                         false,
-                                        egui::DragValue::new(&mut self.custom_w).range(1..=20),
+                                        egui::DragValue::new(&mut self.custom_w).range(1..=GRID_W),
                                     );
                                     ui.label("🔒");
                                 } else {
                                     let resp =
-                                        ui.add(egui::DragValue::new(&mut self.custom_w).range(1..=20));
+                                        ui.add(egui::DragValue::new(&mut self.custom_w).range(1..=GRID_W));
                                     if resp.changed() {
                                         self.custom_active = true;
                                     }
                                 }
                                 ui.label("Longueur");
-                                let resp = ui.add(egui::DragValue::new(&mut self.custom_h).range(1..=20));
+                                let resp = ui.add(egui::DragValue::new(&mut self.custom_h).range(1..=GRID_H));
                                 if resp.changed() {
                                     self.custom_active = true;
                                 }

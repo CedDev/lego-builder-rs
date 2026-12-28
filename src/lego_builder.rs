@@ -251,7 +251,7 @@ pub fn format_height_suffix(h: f32) -> String {
 }
 
 /// Parse un nom de pièce à taille libre du type « Brique 3x5 ».
-/// Permet de saisir des dimensions arbitraires (1 à 20 studs).
+/// Permet de saisir des dimensions arbitraires (1 à 32 studs, taille de la grille).
 fn parse_piece_name(name: &str) -> Option<PieceDef> {
     // suffixe de hauteur optionnel : « Pente 2x3 h2 » (lu via piece_height_of)
     let name = match strip_height_suffix(name) {
@@ -308,7 +308,7 @@ fn parse_piece_name(name: &str) -> Option<PieceDef> {
     let (w, h) = dims.split_once('x')?;
     let w: i32 = w.parse().ok()?;
     let h: i32 = h.parse().ok()?;
-    if !(1..=20).contains(&w) || !(1..=20).contains(&h) {
+    if !(1..=GRID_W).contains(&w) || !(1..=GRID_H).contains(&h) {
         return None;
     }
     // arche : 2 briques de haut à partir de 6 studs de long (3307/3308)
@@ -398,8 +398,8 @@ pub fn apply_category_rules(kind: Kind, w: i32, h: i32) -> (i32, i32) {
         return (n, n);
     }
     let r = category_rules(kind);
-    let w = r.lock_width.unwrap_or(w).clamp(1, 20);
-    let h = r.lock_length.unwrap_or(h).clamp(1, 20);
+    let w = r.lock_width.unwrap_or(w).clamp(1, GRID_W);
+    let h = r.lock_length.unwrap_or(h).clamp(1, GRID_H);
     (w, h)
 }
 
@@ -1407,7 +1407,7 @@ mod tests {
         // application des règles
         assert_eq!(apply_category_rules(Kind::Technic, 5, 3), (1, 3));
         assert_eq!(apply_category_rules(Kind::Brick, 5, 3), (5, 3));
-        assert_eq!(apply_category_rules(Kind::Technic, 0, 25), (1, 20));
+        assert_eq!(apply_category_rules(Kind::Technic, 0, 25), (1, 25));
         // pas de trous pour les autres catégories
         let d = piece_def("Brique 2x4").unwrap();
         assert!(hole_positions(&d).is_empty());
@@ -1595,7 +1595,12 @@ mod tests {
         // noms invalides refusés
         assert!(piece_def("Truc 1x1").is_none());
         assert!(piece_def("Brique 0x3").is_none());
-        assert!(piece_def("Brique 3x25").is_none());
+        assert!(piece_def("Brique 3x33").is_none());
+        assert!(piece_def("Brique 33x3").is_none());
+        // jusqu'à la taille de la grille (32) : plaques grande taille OK
+        assert_eq!(piece_dims("Plaque 32x32", 0), (32, 32, Kind::Plate));
+        assert_eq!(piece_dims("Plaque 32x32", 90), (32, 32, Kind::Plate));
+        assert_eq!(piece_dims("Brique 1x32", 0), (1, 32, Kind::Brick));
         assert!(piece_def("Brique abc").is_none());
         // une pièce à taille libre fonctionne dans le modèle
         let mut model = vec![];

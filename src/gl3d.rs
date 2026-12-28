@@ -977,7 +977,7 @@ pub fn build_mesh(model: &[Placement]) -> Vec<f32> {
         let (w, h, kind) = piece_dims(&p.piece_type, p.rot);
         let smooth = piece_smooth(&p.piece_type);
         let bh = piece_height_of(&p.piece_type);
-        let z0 = p.layer as f32;
+        let z0 = p.z0();
         let z1 = z0 + bh;
         let col = rgb(color_hex(&p.color));
         let (x, y) = (p.x as f32, p.y as f32);
@@ -1443,6 +1443,7 @@ mod tests {
             x: 3,
             y: 3,
             layer: 0,
+            sub: 0,
             rot: 0,
         };
         let mesh = build_mesh(std::slice::from_ref(&p));

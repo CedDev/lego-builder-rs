@@ -1314,8 +1314,13 @@ impl LegoApp {
         self.status_error = error;
     }
 
+    /// Sommet du modèle en tiers de brique (hauteurs des pièces comprises).
     fn max_layer(&self) -> i32 {
-        self.model.iter().map(|p| p.layer).max().unwrap_or(-1) + 1
+        self.model
+            .iter()
+            .map(|p| p.z3() + height_thirds(&p.piece_type))
+            .max()
+            .unwrap_or(0)
     }
 
     /// Ajoute des pièces au stock (fusionne si la référence existe déjà)
@@ -1403,7 +1408,7 @@ impl LegoApp {
                                 color,
                                 x,
                                 y,
-                                target,
+                                format_layer(target),
                                 if stacked { " (empilée automatiquement)" } else { "" }
                             ),
                             false,
@@ -1564,8 +1569,8 @@ impl LegoApp {
         let mut draw_list: Vec<(&Placement, bool)> = self
             .model
             .iter()
-            .filter(|p| p.layer <= self.layer)
-            .map(|p| (p, p.layer == self.layer))
+            .filter(|p| p.z3() <= self.layer)
+            .map(|p| (p, self.layer < p.z3() + height_thirds(&p.piece_type)))
             .collect();
         draw_list.sort_by_key(|(p, _)| p.layer);
         for (p, is_active) in draw_list {
@@ -2040,7 +2045,7 @@ impl LegoApp {
                         if let Some(p) = self
                             .model
                             .iter()
-                            .find(|p| p.layer == self.layer && contains(p, gx, gy))
+                            .find(|p| p.z3() == self.layer && contains(p, gx, gy))
                         {
                             let (w, h, _) = piece_dims(&p.piece_type, p.rot);
                             let x0 = origin.x + p.x as f32 * cell;
@@ -2059,7 +2064,7 @@ impl LegoApp {
                             if let Some(p) = self
                                 .model
                                 .iter()
-                                .find(|p| p.layer == l && contains(p, gx, gy))
+                                .find(|p| p.z3() == l && contains(p, gx, gy))
                             {
                                 found = Some(p);
                                 break;
@@ -2125,7 +2130,7 @@ impl LegoApp {
         let zmax = self
             .model
             .iter()
-            .map(|p| p.layer as f32 + piece_height_of(&p.piece_type))
+            .map(|p| p.z0() + piece_height_of(&p.piece_type))
             .fold(2.0_f32, f32::max);
 
         // emprise projetée en espace unitaire (cell = 1) sur les 4 coins du plateau
@@ -2224,7 +2229,7 @@ impl LegoApp {
                 let (w, h, _) = piece_dims(&p.piece_type, p.rot);
                 let bh = piece_height_of(&p.piece_type);
                 let (rx, ry) = rot(p.x as f32 + w as f32 / 2.0, p.y as f32 + h as f32 / 2.0);
-                let zc = p.layer as f32 + bh / 2.0;
+                let zc = p.z0() + bh / 2.0;
                 (p, rx + ry + VIEW_Z * zc)
             })
             .collect();
@@ -3006,7 +3011,7 @@ fn draw_gear_3d(
     let n = w;
     let g = gear_geom(n);
     let color = hex_to_color32(color_hex(&p.color));
-    let z0 = p.layer as f32;
+    let z0 = p.z0();
     let z1 = z0 + PLATE_HEIGHT;
     let hub_top = z1 + STUD_HEIGHT_LAYERS;
     let cx = p.x as f32 + n as f32 / 2.0;
@@ -3213,7 +3218,7 @@ fn draw_axle_3d(
     let (w, h, _) = piece_dims(&p.piece_type, p.rot);
     let (diam, stop) = axle_spec(&p.piece_type);
     let color = hex_to_color32(color_hex(&p.color));
-    let z0 = p.layer as f32;
+    let z0 = p.z0();
     let x = p.x as f32;
     let y = p.y as f32;
     let horizontal = w >= h;
@@ -3884,10 +3889,15 @@ impl eframe::App for LegoApp {
                                 ui.style_mut().visuals.widgets.active.bg_fill = bl(BL_YELLOW);
                                 ui.add_sized(
                                     [90.0, 22.0],
-                                    egui::Slider::new(&mut self.layer, 0..=n_layers),
+                                    egui::Slider::new(&mut self.layer, 0..=n_layers)
+                                        .show_value(false),
                                 );
                             });
-                            ui.label(format!("/ {}", n_layers));
+                            ui.label(format!(
+                                "{} / {}",
+                                format_layer(self.layer),
+                                format_layer(n_layers)
+                            ));
                             if ui
                                 .button("➕")
                                 .on_hover_text("Nouvelle couche au-dessus")
@@ -4438,12 +4448,12 @@ impl eframe::App for LegoApp {
                                         ui.end_row();
                                         let mut sorted: Vec<&Placement> =
                                             self.model.iter().collect();
-                                        sorted.sort_by_key(|p| (p.layer, p.y, p.x));
+                                        sorted.sort_by_key(|p| (p.z3(), p.y, p.x));
                                         for p in sorted {
                                             ui.label(&p.piece_type);
                                             ui.label(&p.color);
                                             ui.label(format!("{},{}", p.x, p.y));
-                                            ui.label(p.layer.to_string());
+                                            ui.label(format_layer(p.z3()));
                                             ui.end_row();
                                         }
                                     });
@@ -4579,6 +4589,7 @@ fn model_hash(model: &[Placement]) -> u64 {
         p.x.hash(&mut h);
         p.y.hash(&mut h);
         p.layer.hash(&mut h);
+        p.sub.hash(&mut h);
         p.rot.hash(&mut h);
     }
     h.finish()
@@ -4730,7 +4741,7 @@ fn draw_piece_3d(
     let smooth = piece_smooth(&p.piece_type);
     let bh = piece_height_of(&p.piece_type);
     let color = hex_to_color32(color_hex(&p.color));
-    let z0 = p.layer as f32;
+    let z0 = p.z0();
     let z1 = z0 + bh;
     let (x, y) = (p.x as f32, p.y as f32);
     let (wf, hf) = (w as f32, h as f32);
@@ -5042,6 +5053,7 @@ fn show_brick_3d_preview(
         x: 0,
         y: 0,
         layer: 0,
+        sub: 0,
         rot,
     };
     draw_piece_3d(&painter, &p, &iso, 1.0, 0.0, cell);

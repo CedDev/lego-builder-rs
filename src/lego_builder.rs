@@ -628,10 +628,46 @@ pub struct Placement {
     pub color: String,
     pub x: i32,
     pub y: i32,
+    /// Couche en briques (compatibilité avec les exports existants).
     #[serde(default)]
     pub layer: i32,
+    /// Sous-couche en tiers de brique (0, 1 ou 2) : permet de poser une
+    /// pièce sur une plaque (hauteur 1/3). Absent des exports si nul pour
+    /// rester compatible avec les fichiers et le lecteur Python existants.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub sub: i32,
     #[serde(default)]
     pub rot: i32,
+}
+
+fn is_zero(v: &i32) -> bool {
+    *v == 0
+}
+
+impl Placement {
+    /// Base de la pièce en tiers de brique (unité interne des couches).
+    pub fn z3(&self) -> i32 {
+        self.layer * 3 + self.sub
+    }
+
+    /// Base de la pièce en briques (pour le rendu 3D).
+    pub fn z0(&self) -> f32 {
+        self.layer as f32 + self.sub as f32 / 3.0
+    }
+}
+
+/// Hauteur d'une pièce en tiers de brique (arrondi au supérieur).
+pub fn height_thirds(piece_type: &str) -> i32 {
+    (piece_height_of(piece_type) * 3.0).ceil() as i32
+}
+
+/// Libellé d'une couche exprimée en tiers : 0, 1/3, 2/3, 1, 4/3, 2…
+pub fn format_layer(t: i32) -> String {
+    if t % 3 == 0 {
+        (t / 3).to_string()
+    } else {
+        format!("{}/3", t)
+    }
 }
 
 /// Normalise une rotation autour de z dans {0, 90, 180, 270}.
@@ -704,18 +740,24 @@ pub fn rects_overlap(ax: i32, ay: i32, aw: i32, ah: i32, bx: i32, by: i32, bw: i
     !(ax + aw <= bx || bx + bw <= ax || ay + ah <= by || by + bh <= ay)
 }
 
-pub fn overlapping<'a>(
+/// Pièces dont l'empreinte ET la plage verticale [z0, z1] (en briques)
+/// chevauchent la requête. Les couches étant désormais en tiers de brique,
+/// deux pièces sur des tiers voisins peuvent se chevaucher verticalement.
+pub fn overlapping_z<'a>(
     model: &'a [Placement],
     x: i32,
     y: i32,
     w: i32,
     h: i32,
-    layer: i32,
+    z0: f32,
+    z1: f32,
 ) -> Vec<&'a Placement> {
     model
         .iter()
         .filter(|p| {
-            if p.layer != layer {
+            let pz0 = p.z0();
+            let pz1 = pz0 + piece_height_of(&p.piece_type);
+            if z1 <= pz0 || pz1 <= z0 {
                 return false;
             }
             let (pw, ph, _) = piece_dims(&p.piece_type, p.rot);
@@ -735,11 +777,14 @@ pub fn fits(
     grid_w: i32,
     grid_h: i32,
 ) -> bool {
+    // `layer` est exprimé en tiers de brique (0, 1/3, 2/3, 1, …)
     let (w, h, kind) = piece_dims(piece_type, rot);
     if x < 0 || y < 0 || x + w > grid_w || y + h > grid_h {
         return false;
     }
-    let ov = overlapping(model, x, y, w, h, layer);
+    let z0 = layer as f32 / 3.0;
+    let z1 = z0 + piece_height_of(piece_type);
+    let ov = overlapping_z(model, x, y, w, h, z0, z1);
     if ov.is_empty() {
         return true;
     }
@@ -763,9 +808,12 @@ pub fn add_piece(
     rot: i32,
     overwrite: bool,
 ) -> Option<Placement> {
+    // `layer` est exprimé en tiers de brique
     let (w, h, _) = piece_dims(piece_type, rot);
+    let z0 = layer as f32 / 3.0;
+    let z1 = z0 + piece_height_of(piece_type);
     if overwrite {
-        let ids: Vec<String> = overlapping(model, x, y, w, h, layer)
+        let ids: Vec<String> = overlapping_z(model, x, y, w, h, z0, z1)
             .iter()
             .map(|p| p.id.clone())
             .collect();
@@ -782,7 +830,8 @@ pub fn add_piece(
         color: color.to_string(),
         x,
         y,
-        layer,
+        layer: layer.div_euclid(3),
+        sub: layer.rem_euclid(3),
         rot,
     };
     model.push(p.clone());
@@ -808,10 +857,17 @@ pub fn stack_target_layer(
     if x < 0 || y < 0 || x + w > grid_w || y + h > grid_h {
         return None; // hors grille
     }
+    // couches exprimées en tiers de brique
     if fits(model, piece_type, rot, x, y, from_layer, grid_w, grid_h) {
         return Some(from_layer);
     }
-    let top = model.iter().map(|p| p.layer).max().unwrap_or(-1) + 1;
+    // sommet du modèle en tiers, en tenant compte de la hauteur des pièces
+    // (une porte de 6 briques occupe 18 tiers)
+    let top = model
+        .iter()
+        .map(|p| p.z3() + height_thirds(&p.piece_type))
+        .max()
+        .unwrap_or(0);
     for l in (from_layer + 1)..=top.max(from_layer + 1) {
         if fits(model, piece_type, rot, x, y, l, grid_w, grid_h) {
             return Some(l);
@@ -821,9 +877,10 @@ pub fn stack_target_layer(
 }
 
 pub fn remove_at(model: &mut Vec<Placement>, x: i32, y: i32, layer: i32) -> Option<Placement> {
+    // `layer` en tiers de brique ; correspondance exacte sur la couche
     let idx = model
         .iter()
-        .position(|p| p.layer == layer && contains(p, x, y))?;
+        .position(|p| p.z3() == layer && contains(p, x, y))?;
     Some(model.remove(idx))
 }
 
@@ -840,9 +897,10 @@ pub fn rotate_at(
     grid_w: i32,
     grid_h: i32,
 ) -> Option<(usize, i32)> {
+    // `layer` en tiers de brique
     let mut target: Option<usize> = None;
     for l in (0..=layer).rev() {
-        if let Some(idx) = model.iter().position(|p| p.layer == l && contains(p, x, y)) {
+        if let Some(idx) = model.iter().position(|p| p.z3() == l && contains(p, x, y)) {
             target = Some(idx);
             break;
         }
@@ -850,14 +908,21 @@ pub fn rotate_at(
     let idx = target?;
     let new_rot = norm_rot(model[idx].rot + 90);
     let (w, h, kind) = piece_dims(&model[idx].piece_type, new_rot);
-    let (px, py, player) = (model[idx].x, model[idx].y, model[idx].layer);
+    let (px, py, player) = (model[idx].x, model[idx].y, model[idx].z3());
     if px < 0 || py < 0 || px + w > grid_w || py + h > grid_h {
         return None; // nouvelle emprise hors grille
     }
-    // chevauchement avec les autres pièces de la même couche (hors elle-même) ;
-    // même exception pin <-> barre Technic que fits
+    // chevauchement empreinte + plage verticale avec les autres pièces
+    // (hors elle-même) ; même exception pin <-> barre Technic que fits
+    let pz0 = player as f32 / 3.0;
+    let pz1 = pz0 + piece_height_of(&model[idx].piece_type);
     let ok = model.iter().enumerate().all(|(i, q)| {
-        if i == idx || q.layer != player {
+        if i == idx {
+            return true;
+        }
+        let qz0 = q.z0();
+        let qz1 = qz0 + piece_height_of(&q.piece_type);
+        if pz1 <= qz0 || qz1 <= pz0 {
             return true;
         }
         let (qw, qh, qkind) = piece_dims(&q.piece_type, q.rot);
@@ -1022,8 +1087,8 @@ mod tests {
         // chevauche la brique 2x4 en (1,1)
         assert!(add_piece(&mut model, "Brique 1x1", "Bleu", 1, 1, 0, 0, false).is_none());
         assert_eq!(model.len(), 1);
-        // même empreinte mais couche différente : OK
-        assert!(add_piece(&mut model, "Brique 1x1", "Bleu", 1, 1, 1, 0, false).is_some());
+        // même empreinte mais 1 brique au-dessus (3 tiers) : OK
+        assert!(add_piece(&mut model, "Brique 1x1", "Bleu", 1, 1, 3, 0, false).is_some());
         // hors empreinte : OK
         assert!(add_piece(&mut model, "Brique 1x1", "Vert", 5, 5, 0, 0, false).is_some());
         assert_eq!(model.len(), 3);
@@ -1051,15 +1116,16 @@ mod tests {
         let mut model = vec![];
         let p = add_piece(&mut model, "Plaque 2x2", "Noir", 4, 4, 0, 0, false).unwrap();
         assert!(contains(&p, 4, 4) && contains(&p, 5, 5) && !contains(&p, 6, 6));
-        assert_eq!(overlapping(&model, 5, 5, 1, 1, 0).len(), 1);
-        assert_eq!(overlapping(&model, 5, 5, 1, 1, 1).len(), 0);
+        // plaque 2x2 en (4,4) couche 0 : plage z 0..1/3
+        assert_eq!(overlapping_z(&model, 5, 5, 1, 1, 0.0, 0.3).len(), 1);
+        assert_eq!(overlapping_z(&model, 5, 5, 1, 1, 0.34, 0.6).len(), 0);
     }
 
     #[test]
     fn test_json_roundtrip() {
         let mut model = vec![];
         add_piece(&mut model, "Rond 2x2", "Blanc", 0, 0, 0, 0, false);
-        add_piece(&mut model, "Brique 1x4", "Rouge", 3, 3, 2, 90, false);
+        add_piece(&mut model, "Brique 1x4", "Rouge", 3, 3, 6, 90, false);
         let text = to_json(&model, serde_json::json!({"name": "test"}));
         let data: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(data["meta"]["name"].as_str(), Some("test"));
@@ -1274,6 +1340,7 @@ mod tests {
             x: 0,
             y: 0,
             layer: 0,
+            sub: 0,
             rot: 0,
         };
         let model = vec![bar];
@@ -1287,6 +1354,7 @@ mod tests {
             x: 0,
             y: 1,
             layer: 0,
+            sub: 0,
             rot: 0,
         }];
         assert!(!fits(&brick_model, "Pin à friction 1x1", 90, 0, 1, 0, GRID_W, GRID_H));
@@ -1375,7 +1443,7 @@ mod tests {
     fn test_available_parts() {
         let mut model = vec![];
         add_piece(&mut model, "Brique 2x4", "Rouge", 0, 0, 0, 0, false);
-        add_piece(&mut model, "Brique 2x4", "Rouge", 0, 0, 1, 0, false);
+        add_piece(&mut model, "Brique 2x4", "Rouge", 0, 0, 3, 0, false);
         add_piece(&mut model, "Brique 1x1", "Bleu", 5, 5, 0, 0, false);
         let stock = vec![
             ("Brique 2x4".to_string(), "Rouge".to_string(), 5),
@@ -1427,27 +1495,91 @@ mod tests {
             stack_target_layer(&model, "Brique 1x1", 0, 5, 5, 0, GRID_W, GRID_H),
             Some(0)
         );
-        // case occupée : empile sur la couche au-dessus
+        // case occupée : empile 1 brique au-dessus (3 tiers)
         assert_eq!(
             stack_target_layer(&model, "Brique 1x1", 0, 0, 0, 0, GRID_W, GRID_H),
-            Some(1)
+            Some(3)
         );
-        // déjà quelque chose en couche 1 : monte encore d'une couche
-        add_piece(&mut model, "Brique 1x1", "Bleu", 0, 0, 1, 0, false);
+        // déjà quelque chose à +1 brique : monte encore d'une brique
+        add_piece(&mut model, "Brique 1x1", "Bleu", 0, 0, 3, 0, false);
         assert_eq!(
             stack_target_layer(&model, "Brique 1x1", 0, 0, 0, 0, GRID_W, GRID_H),
-            Some(2)
+            Some(6)
         );
-        // depuis la couche 1, case libre en couche 1 : on reste en 1
+        // depuis +1 brique, case libre à cette hauteur : on y reste
         assert_eq!(
-            stack_target_layer(&model, "Brique 1x1", 0, 5, 5, 1, GRID_W, GRID_H),
-            Some(1)
+            stack_target_layer(&model, "Brique 1x1", 0, 5, 5, 3, GRID_W, GRID_H),
+            Some(3)
         );
         // hors grille : refusé
         assert_eq!(
             stack_target_layer(&model, "Brique 2x4", 0, GRID_W - 1, 0, 0, GRID_W, GRID_H),
             None
         );
+    }
+
+    #[test]
+    fn test_couches_tiers() {
+        // une plaque (1/3 de brique) puis une brique posée DESSUS à +1 tiers
+        let mut model = vec![];
+        add_piece(&mut model, "Plaque 2x2", "Rouge", 0, 0, 0, 0, false);
+        assert_eq!(
+            stack_target_layer(&model, "Brique 1x1", 0, 0, 0, 0, GRID_W, GRID_H),
+            Some(1)
+        );
+        let p = add_piece(&mut model, "Brique 1x1", "Bleu", 0, 0, 1, 0, false).unwrap();
+        assert_eq!((p.layer, p.sub), (0, 1));
+        assert!((p.z0() - 1.0 / 3.0).abs() < 1e-6);
+        // une 2e brique s'empile au-dessus de la 1re (sommet = 1/3 + 1 brique)
+        assert_eq!(
+            stack_target_layer(&model, "Brique 1x1", 0, 0, 0, 0, GRID_W, GRID_H),
+            Some(4)
+        );
+        // brique sur brique : +3 tiers (1 brique)
+        let mut m2 = vec![];
+        add_piece(&mut m2, "Brique 2x2", "Rouge", 0, 0, 0, 0, false);
+        assert_eq!(
+            stack_target_layer(&m2, "Brique 1x1", 0, 0, 0, 0, GRID_W, GRID_H),
+            Some(3)
+        );
+        // collision z-aware : à +1/3 une brique chevauche la brique pleine
+        // en dessous ; à +1 brique (3 tiers) ça passe
+        assert!(!fits(&m2, "Brique 1x1", 0, 0, 0, 1, GRID_W, GRID_H));
+        assert!(fits(&m2, "Brique 1x1", 0, 0, 0, 3, GRID_W, GRID_H));
+        // formatage des couches
+        assert_eq!(format_layer(0), "0");
+        assert_eq!(format_layer(1), "1/3");
+        assert_eq!(format_layer(2), "2/3");
+        assert_eq!(format_layer(3), "1");
+        assert_eq!(format_layer(4), "4/3");
+        assert_eq!(format_layer(6), "2");
+        // aller-retour JSON avec sous-couche
+        let mut m3 = vec![];
+        let p = add_piece(&mut m3, "Brique 1x1", "Rouge", 2, 2, 1, 0, false).unwrap();
+        assert_eq!((p.layer, p.sub), (0, 1));
+        let text = to_json(&m3, serde_json::json!({}));
+        assert!(text.contains("\"sub\": 1"));
+        let back = from_json(&text).unwrap();
+        assert_eq!(back[0].z3(), 1);
+        // sans sous-couche le champ est omis (compatibilité anciens exports)
+        let mut m4 = vec![];
+        add_piece(&mut m4, "Brique 1x1", "Rouge", 2, 2, 0, 0, false);
+        assert!(!to_json(&m4, serde_json::json!({})).contains("sub"));
+        // z3 / z0
+        let p = Placement {
+            id: "x".to_string(),
+            piece_type: "Brique 1x1".to_string(),
+            color: "Rouge".to_string(),
+            x: 0,
+            y: 0,
+            layer: 2,
+            sub: 2,
+            rot: 0,
+        };
+        assert_eq!(p.z3(), 8);
+        assert!((p.z0() - (2.0 + 2.0 / 3.0)).abs() < 1e-6);
+        assert_eq!(height_thirds("Plaque 2x2"), 1);
+        assert_eq!(height_thirds("Brique 2x2"), 3);
     }
 
     #[test]
@@ -1613,6 +1745,7 @@ mod tests {
             x: 5,
             y: 5,
             layer: 0,
+            sub: 0,
             rot: 0,
         }];
         for expected in [90, 180, 270, 0] {
@@ -1633,6 +1766,7 @@ mod tests {
                 x: 0,
                 y: 0,
                 layer: 0,
+                sub: 0,
                 rot: 0,
             },
             Placement {
@@ -1642,6 +1776,7 @@ mod tests {
                 x: 1,
                 y: 0,
                 layer: 0,
+                sub: 0,
                 rot: 0,
             },
         ];
@@ -1658,6 +1793,7 @@ mod tests {
                 x: 0,
                 y: 0,
                 layer: 0,
+                sub: 0,
                 rot: 0,
             },
             Placement {
@@ -1667,6 +1803,7 @@ mod tests {
                 x: 0,
                 y: 1,
                 layer: 0,
+                sub: 0,
                 rot: 90,
             },
         ];

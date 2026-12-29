@@ -33,6 +33,52 @@ pub fn slope_drop(bh: f32, run: f32, angle_deg: f32) -> f32 {
     (bh * (1.0 - SLOPE_LIP)).min(run * angle_deg.to_radians().tan() / LAYER_IN_STUDS)
 }
 
+/// Une pente « coin » (double rampe) est-elle applicable à cette empreinte ?
+/// Il faut au moins 2×2 studs : plat supérieur 1×1 + une rampe de chaque côté.
+pub fn slope_corner_applicable(piece_type: &str, wl: f32, hl: f32) -> bool {
+    slope_corner_of(piece_type) && wl >= 2.0 && hl >= 2.0
+}
+
+/// Géométrie d'une pente « coin » (double rampe) en coordonnées locales :
+/// plat supérieur réduit à s×t au coin arrière-gauche (x ≤ s, y ≤ t),
+/// rampe avant descendant vers +y (chute drop_a sur la course hl − t) et
+/// rampe droite descendant vers +x (chute drop_b sur la course wl − s).
+/// Les deux rampes se rejoignent sur une arête de hanche diagonale.
+/// Retourne (s, t, drop_a, drop_b).
+pub fn slope_corner_dims(bh: f32, wl: f32, hl: f32, angle_deg: f32) -> (f32, f32, f32, f32) {
+    let s = 1.0_f32.min(wl);
+    let t = 1.0_f32.min(hl);
+    let drop_a = slope_drop(bh, (hl - t).max(0.0), angle_deg);
+    let drop_b = slope_drop(bh, (wl - s).max(0.0), angle_deg);
+    (s, t, drop_a, drop_b)
+}
+
+/// Point de sortie de l'arête de hanche d'une pente « coin » (rencontre des
+/// deux rampes) : (x, y, drop) où drop est la dénivellation à ce point.
+/// La hanche part du coin du plat supérieur (s, t, z1) et descend jusqu'au
+/// bord avant (y = hl, si drop_a ≤ drop_b) ou au bord droit (x = wl, sinon).
+pub fn slope_corner_hip(
+    s: f32,
+    t: f32,
+    wl: f32,
+    hl: f32,
+    drop_a: f32,
+    drop_b: f32,
+) -> (f32, f32, f32) {
+    // pentes effectives des rampes (chute par stud de course)
+    let ka = if hl > t { drop_a / (hl - t) } else { 0.0 };
+    let kb = if wl > s { drop_b / (wl - s) } else { 0.0 };
+    if drop_a <= drop_b && kb > 0.0 {
+        // sort par le bord avant : x = s + drop_a / kb (≤ wl)
+        (s + drop_a / kb, hl, drop_a)
+    } else if ka > 0.0 {
+        // sort par le bord droit : y = t + drop_b / ka (< hl)
+        (wl, t + drop_b / ka, drop_b)
+    } else {
+        (wl, hl, drop_a.min(drop_b))
+    }
+}
+
 // ----- Palette BrickLink (guide des couleurs) -----
 const BL_RED: &str = "#D82424"; // Red
 const BL_BLUE: &str = "#196BCF"; // Blue
@@ -167,6 +213,7 @@ fn slope_faces_3d(
     z1: f32,
     iso: &impl Fn(f32, f32, f32) -> Pos2,
     inv: bool,
+    corner: bool,
 ) -> Vec<((f32, f32, f32), Vec<Pos2>)> {
     let t = 1.0_f32.min(hl as f32);
     let bh = z1 - z0;
@@ -185,7 +232,87 @@ fn slope_faces_3d(
         let (bx, by) = slope_map(p.x, p.y, p.rot, wl, hl, lx, ly);
         iso(bx, by, z)
     };
-    let faces = vec![
+    // ----- pente « coin » (double rampe) : mêmes faces que add_slope (gl3d)
+    let faces_corner: Vec<((f32, f32, f32), Vec<Pos2>)> = if corner {
+        let (sc, tc, drop_a, drop_b) =
+            slope_corner_dims(bh, wlf, hlf, slope_angle_of(&p.piece_type));
+        let z_lip_a = z1 - drop_a;
+        let z_lip_b = z1 - drop_b;
+        let (hx, hy, hdrop) = slope_corner_hip(sc, tc, wlf, hlf, drop_a, drop_b);
+        let hz = z1 - hdrop;
+        let hip_front = drop_a <= drop_b;
+        let run_a = (hlf - tc).max(0.0);
+        let run_b = (wlf - sc).max(0.0);
+        // lèvre avant : sommet = min(z_lip_a, rampe droite)
+        let mut lev_a = vec![pt(0.0, hlf, z0), pt(wlf, hlf, z0)];
+        if hip_front {
+            lev_a.push(pt(wlf, hlf, z_lip_b));
+            lev_a.push(pt(hx, hlf, z_lip_a));
+        } else {
+            lev_a.push(pt(wlf, hlf, z_lip_a));
+        }
+        lev_a.push(pt(0.0, hlf, z_lip_a));
+        // lèvre droite : sommet = min(rampe avant, z_lip_b)
+        let mut lev_b = vec![pt(wlf, 0.0, z0), pt(wlf, hlf, z0)];
+        if hip_front {
+            lev_b.push(pt(wlf, hlf, z_lip_b));
+        } else {
+            lev_b.push(pt(wlf, hlf, z_lip_a));
+            lev_b.push(pt(wlf, hy, z_lip_b));
+        }
+        lev_b.push(pt(wlf, 0.0, z_lip_b));
+        // rampe avant
+        let mut rampe_a = vec![pt(0.0, tc, z1), pt(sc, tc, z1), pt(hx, hy, hz)];
+        if !hip_front {
+            rampe_a.push(pt(wlf, hlf, z_lip_a));
+        }
+        rampe_a.push(pt(0.0, hlf, z_lip_a));
+        // rampe droite
+        let mut rampe_b = vec![pt(sc, 0.0, z1), pt(wlf, 0.0, z_lip_b)];
+        if hip_front {
+            rampe_b.push(pt(wlf, hlf, z_lip_b));
+            rampe_b.push(pt(hx, hy, hz));
+        } else {
+            rampe_b.push(pt(wlf, hy, hz));
+        }
+        rampe_b.push(pt(sc, tc, z1));
+        vec![
+            // mur arrière (plein jusqu'à x = s, coupé par la rampe droite)
+            (
+                (0.0, -1.0, 0.0),
+                vec![
+                    pt(0.0, 0.0, z0),
+                    pt(wlf, 0.0, z0),
+                    pt(wlf, 0.0, z_lip_b),
+                    pt(sc, 0.0, z1),
+                    pt(0.0, 0.0, z1),
+                ],
+            ),
+            // mur gauche (plein jusqu'à y = t, coupé par la rampe avant)
+            (
+                (-1.0, 0.0, 0.0),
+                vec![
+                    pt(0.0, 0.0, z0),
+                    pt(0.0, hlf, z0),
+                    pt(0.0, hlf, z_lip_a),
+                    pt(0.0, tc, z1),
+                    pt(0.0, 0.0, z1),
+                ],
+            ),
+            ((0.0, 1.0, 0.0), lev_a),
+            ((1.0, 0.0, 0.0), lev_b),
+            // plat supérieur (s×t au coin arrière-gauche)
+            (
+                (0.0, 0.0, 1.0),
+                vec![pt(0.0, 0.0, z1), pt(sc, 0.0, z1), pt(sc, tc, z1), pt(0.0, tc, z1)],
+            ),
+            ((0.0, drop_a, run_a), rampe_a),
+            ((drop_b, 0.0, run_b), rampe_b),
+        ]
+    } else {
+        Vec::new()
+    };
+    let faces_simple = vec![
         // dos vertical (normale -y)
         (
             (0.0, -1.0, 0.0),
@@ -229,6 +356,7 @@ fn slope_faces_3d(
             ],
         ),
     ];
+    let faces = if corner { faces_corner } else { faces_simple };
     let mut faces = if inv {
         // miroir vertical : les normales suivent le même miroir (nz inversé)
         faces
@@ -854,6 +982,15 @@ fn draw_piece_preview(
         };
         let tri = vec![ta, tb, tc];
         ui.painter().add(egui::Shape::convex_polygon(tri, color, stroke));
+        if slope_corner_applicable(name, dw as f32, dh as f32) {
+            // double rampe : arête de hanche diagonale depuis le coin haut
+            // vers le milieu du bord opposé, pour distinguer l'icône
+            let mil = ta + (tc - ta) * 0.5;
+            ui.painter().line_segment(
+                [tb, mil],
+                Stroke::new(1.0_f32, Color32::from_black_alpha(120)),
+            );
+        }
         if !inv {
             // texture pointillée (surface texturée de la rampe)
             let dot_col = shade(color, -30);
@@ -1165,6 +1302,9 @@ struct LegoApp {
     custom_height: f32,
     /// Angle de rampe paramétré des pentes (degrés, 32° par défaut).
     custom_angle: f32,
+    /// Double rampe (pente « coin ») en saisie libre : plat 1×1 au coin
+    /// arrière-gauche, pentes sur les faces avant et droite.
+    custom_corner: bool,
     /// Variante inversée de la pente en saisie libre.
     custom_inv: bool,
     plate_mode: bool,
@@ -1234,6 +1374,7 @@ impl LegoApp {
             custom_active: false,
             custom_height: 1.0,
             custom_angle: SLOPE_ANGLE_DEFAULT,
+            custom_corner: false,
             custom_inv: false,
             plate_mode: false,
             lisse: false,
@@ -1335,8 +1476,9 @@ impl LegoApp {
                 ""
             };
             // pentes : variante inversée + hauteur paramétrée (« h<N> » en briques)
-            // + angle de rampe (« a<N> » en degrés, omis si 32°)
-            let (prefix, hauteur_inf, angle_inf) = if ck == Kind::Slope {
+            // + angle de rampe (« a<N> » en degrés, omis si 32°) + double
+            // rampe (« coin », omis sinon) — dans cet ordre en fin de nom
+            let (prefix, hauteur_inf, angle_inf, coin_inf) = if ck == Kind::Slope {
                 (
                     if self.custom_inv {
                         kind_prefix(Kind::SlopeInv)
@@ -1345,13 +1487,15 @@ impl LegoApp {
                     },
                     format_height_suffix(self.custom_height),
                     format_angle_suffix(self.custom_angle),
+                    // la double rampe exige au moins 2×2 studs
+                    format_corner_suffix(self.custom_corner && w >= 2 && h >= 2),
                 )
             } else {
-                (self.current_prefix(), String::new(), String::new())
+                (self.current_prefix(), String::new(), String::new(), String::new())
             };
             format!(
-                "{}{} {}x{}{}{}{}",
-                prefix, lisse_inf, w, h, trous_inf, hauteur_inf, angle_inf
+                "{}{} {}x{}{}{}{}{}",
+                prefix, lisse_inf, w, h, trous_inf, hauteur_inf, angle_inf, coin_inf
             )
         } else {
             PIECES[self.piece_idx].0.to_string()
@@ -1774,7 +1918,88 @@ impl LegoApp {
                     color,
                     piece_stroke,
                 ));
-                if inv {
+                let corner = slope_corner_applicable(&p.piece_type, wl as f32, hl as f32);
+                if corner && is_active {
+                    // double rampe vue de dessus : deux zones de rampe
+                    // (avant et droite) séparées par l'arête de hanche
+                    // diagonale, plat supérieur 1×1 au coin arrière-gauche
+                    let bh = piece_height_of(&p.piece_type);
+                    let (sc, tc, drop_a, drop_b) = slope_corner_dims(
+                        bh,
+                        wl as f32,
+                        hl as f32,
+                        slope_angle_of(&p.piece_type),
+                    );
+                    let (hx, hy, _) =
+                        slope_corner_hip(sc, tc, wl as f32, hl as f32, drop_a, drop_b);
+                    let hip_front = drop_a <= drop_b;
+                    let wlf = wl as f32;
+                    let hlf = hl as f32;
+                    let mp = |lx: f32, ly: f32| {
+                        let (bx, by) = slope_map(p.x, p.y, p.rot, wl, hl, lx, ly);
+                        rotate_pt(origin + egui::vec2(bx * cell, by * cell), center, ang)
+                    };
+                    let ramp_color = shade(base, -20);
+                    let ramp_stroke = Stroke::new(1.0_f32, bl(BL_BLACK));
+                    // zone de rampe avant (projection XY de la face rampe A)
+                    let mut zone_a = vec![(0.0, tc), (sc, tc), (hx, hy)];
+                    if !hip_front {
+                        zone_a.push((wlf, hlf));
+                    }
+                    zone_a.push((0.0, hlf));
+                    painter.add(egui::Shape::convex_polygon(
+                        zone_a.iter().map(|&(lx, ly)| mp(lx, ly)).collect(),
+                        ramp_color,
+                        ramp_stroke,
+                    ));
+                    // zone de rampe droite (projection XY de la face rampe B)
+                    let mut zone_b = vec![(sc, 0.0), (wlf, 0.0)];
+                    if hip_front {
+                        zone_b.push((wlf, hlf));
+                        zone_b.push((hx, hy));
+                    } else {
+                        zone_b.push((wlf, hy));
+                    }
+                    zone_b.push((sc, tc));
+                    painter.add(egui::Shape::convex_polygon(
+                        zone_b.iter().map(|&(lx, ly)| mp(lx, ly)).collect(),
+                        ramp_color,
+                        ramp_stroke,
+                    ));
+                    if inv {
+                        // dessus plein : tous les tenons, anneaux creux hors
+                        // du plat supérieur (la découpe passe en dessous)
+                        for sx in 0..wl {
+                            for sy in 0..hl {
+                                let lx = sx as f32 + 0.5;
+                                let ly = sy as f32 + 0.5;
+                                let cc = mp(lx, ly);
+                                painter.circle(
+                                    cc,
+                                    stud_r,
+                                    shade(color, 10),
+                                    Stroke::new(1.0_f32, Color32::from_black_alpha(80)),
+                                );
+                                if lx > sc || ly > tc {
+                                    painter.circle_filled(
+                                        cc,
+                                        stud_r * 0.5,
+                                        Color32::from_rgb(30, 30, 30),
+                                    );
+                                }
+                            }
+                        }
+                    } else {
+                        // un seul tenon sur le plat supérieur (coin
+                        // arrière-gauche)
+                        painter.circle(
+                            mp(sc / 2.0, tc / 2.0),
+                            stud_r,
+                            shade(color, 10),
+                            Stroke::new(1.0_f32, Color32::from_black_alpha(80)),
+                        );
+                    }
+                } else if inv {
                     // pente inversée vue de dessus : dessus plein avec tous
                     // les tenons (ceux de l'avant en anneau, la découpe du
                     // dessous passe en dessous) + trait marquant le début de
@@ -1823,7 +2048,7 @@ impl LegoApp {
                             }
                         }
                     }
-                } else {
+                } else if !corner {
                 // zone de rampe (plus sombre) : y local ∈ [t, hl]
                 let ramp: Vec<Pos2> = [
                     (0.0, t),
@@ -3480,14 +3705,37 @@ fn draw_vue_dessus_piece(
             painter.rect_filled(r, zero, remplir);
             painter.rect_stroke(r, zero, stylo, egui::StrokeKind::Middle);
             if kind == Kind::Slope || kind == Kind::SlopeInv {
-                // trait marquant le début de la rampe (à 1 stud du bord
-                // arrière) : visible pour une pente normale, caché sous le
-                // dessus plein d'une pente inversée (pointillés)
-                let t = 1.0_f32.min(hl);
-                if kind == Kind::SlopeInv {
-                    ligne_pointillee(&painter, local(0.0, t), local(wl, t), stylo_fin);
+                if slope_corner_applicable(piece_name, wl, hl) {
+                    // double rampe : contour du plat supérieur (carré au coin
+                    // arrière-gauche) + arête de hanche diagonale ; visibles
+                    // pour une pente normale, cachés (pointillés) sous le
+                    // dessus plein d'une pente inversée
+                    let bh = piece_height_of(piece_name);
+                    let (sc, tc, drop_a, drop_b) =
+                        slope_corner_dims(bh, wl, hl, slope_angle_of(piece_name));
+                    let (hx, hy, _) = slope_corner_hip(sc, tc, wl, hl, drop_a, drop_b);
+                    let traits = [
+                        (local(0.0, tc), local(sc, tc)), // bord avant du plat
+                        (local(sc, 0.0), local(sc, tc)), // bord droit du plat
+                        (local(sc, tc), local(hx, hy)),  // arête de hanche
+                    ];
+                    for (a, b) in traits {
+                        if kind == Kind::SlopeInv {
+                            ligne_pointillee(&painter, a, b, stylo_fin);
+                        } else {
+                            painter.line_segment([a, b], stylo_fin);
+                        }
+                    }
                 } else {
-                    painter.line_segment([local(0.0, t), local(wl, t)], stylo_fin);
+                    // trait marquant le début de la rampe (à 1 stud du bord
+                    // arrière) : visible pour une pente normale, caché sous le
+                    // dessus plein d'une pente inversée (pointillés)
+                    let t = 1.0_f32.min(hl);
+                    if kind == Kind::SlopeInv {
+                        ligne_pointillee(&painter, local(0.0, t), local(wl, t), stylo_fin);
+                    } else {
+                        painter.line_segment([local(0.0, t), local(wl, t)], stylo_fin);
+                    }
                 }
             }
             if kind == Kind::Headlight {
@@ -3498,19 +3746,28 @@ fn draw_vue_dessus_piece(
                 }
             } else if a_tenons_dessus(piece_name) {
                 if kind == Kind::Slope || kind == Kind::SlopeInv {
-                    // pentes : tenons uniquement sur la bande plate arrière
-                    // (ly < t) ; pente inversée = dessus plein, les tenons
-                    // avant sont creux (anneaux, la rampe passe en sous-face)
-                    let t = 1.0_f32.min(hl);
+                    // plat supérieur : bande arrière pleine largeur pour une
+                    // pente simple, carré au coin arrière-gauche pour une
+                    // double rampe ; tenons uniquement sur ce plat (pente
+                    // normale) ou sur tout le dessus avec anneaux creux hors
+                    // du plat (pente inversée, la découpe passe en dessous)
+                    let corner = slope_corner_applicable(piece_name, wl, hl);
+                    let (sc, tc) = if corner {
+                        (1.0_f32.min(wl), 1.0_f32.min(hl))
+                    } else {
+                        (wl, 1.0_f32.min(hl))
+                    };
                     for ix in 0..wl as i32 {
                         for iy in 0..hl as i32 {
+                            let lx = ix as f32 + 0.5;
                             let ly = iy as f32 + 0.5;
-                            if kind == Kind::Slope && ly >= t {
+                            let sur_plat = lx <= sc && ly <= tc;
+                            if kind == Kind::Slope && !sur_plat {
                                 continue; // rampe : pas de tenon
                             }
-                            let cc = local(ix as f32 + 0.5, ly);
+                            let cc = local(lx, ly);
                             painter.circle(cc, stud_r, remplir, stylo_fin);
-                            if kind == Kind::SlopeInv && ly >= t {
+                            if kind == Kind::SlopeInv && !sur_plat {
                                 painter.circle_filled(cc, stud_r * 0.5, fond);
                             }
                         }
@@ -3836,6 +4093,122 @@ fn draw_piece_vue_complete(
                         stylo,
                     );
                 }
+            }
+            return;
+        }
+        Kind::Slope | Kind::SlopeInv if slope_corner_applicable(&p.piece_type, wl, hl) => {
+            // pente « coin » (double rampe) : silhouette en pentagone dans
+            // toutes les vues latérales. Construite en orientation « normale »
+            // puis miroir vertical (mz) pour la pente inversée. Selon la vue :
+            // - observateur côté dos/mur gauche local : le mur proche suit la
+            //   silhouette → pentagone sans ligne interne ;
+            // - observateur côté lèvre/mur droit local : le mur proche est
+            //   plus bas → ligne interne + bande de rampe visible au-dessus.
+            let inv = kind == Kind::SlopeInv;
+            let (sc, tc, drop_a, drop_b) =
+                slope_corner_dims(bh, wl, hl, slope_angle_of(&p.piece_type));
+            let z_lip_a = z1 - drop_a;
+            let z_lip_b = z1 - drop_b;
+            let (hx, hy, _) = slope_corner_hip(sc, tc, wl, hl, drop_a, drop_b);
+            let hip_front = drop_a <= drop_b;
+            let mz = |z: f32| if inv { z0 + z1 - z } else { z };
+            let pv = |u: f32, z: f32| egui::pos2(sx(u), sy(z2v(mz(z))));
+            // direction de la vue dans le repère local de la pièce
+            let along_x = vx * axx + vy * axy; // > 0 : vue vers +x local
+            let along_y = vx * ayx + vy * ayy; // > 0 : vue vers +y local
+            let polygone = |pts: Vec<(f32, f32)>| -> Vec<Pos2> {
+                // pts en (coordonnée locale le long de l'axe profil, z)
+                pts.iter()
+                    .map(|&(c, z)| {
+                        if long_y {
+                            pv(w2u(c, 0.0), z)
+                        } else {
+                            pv(w2u(0.0, c), z)
+                        }
+                    })
+                    .collect()
+            };
+            if long_y {
+                // profil selon x local : silhouette = min(z1, rampe droite)
+                let contour = vec![
+                    (0.0, z0),
+                    (0.0, z1),
+                    (sc, z1),
+                    (wl, z_lip_b),
+                    (wl, z0),
+                ];
+                painter.add(egui::Shape::convex_polygon(polygone(contour), couleur, stylo));
+                if along_y < 0.0 {
+                    // observateur côté +y local : lèvre avant proche, rampe
+                    // avant visible au-dessus de son arête sommitale
+                    let bande = if hip_front {
+                        vec![(0.0, z1), (sc, z1), (hx, z_lip_a), (0.0, z_lip_a)]
+                    } else {
+                        vec![
+                            (0.0, z1),
+                            (sc, z1),
+                            (wl, z_lip_b),
+                            (wl, z_lip_a),
+                            (0.0, z_lip_a),
+                        ]
+                    };
+                    painter.add(egui::Shape::convex_polygon(
+                        polygone(bande),
+                        clair,
+                        stylo_fin,
+                    ));
+                }
+            } else {
+                // profil selon y local : silhouette = min(z1, rampe avant)
+                let contour = vec![
+                    (0.0, z0),
+                    (0.0, z1),
+                    (tc, z1),
+                    (hl, z_lip_a),
+                    (hl, z0),
+                ];
+                painter.add(egui::Shape::convex_polygon(polygone(contour), couleur, stylo));
+                if along_x < 0.0 {
+                    // observateur côté +x local : mur droit proche (coupé par
+                    // la rampe droite), rampe droite visible au-dessus
+                    let bande = if hip_front {
+                        vec![
+                            (0.0, z1),
+                            (tc, z1),
+                            (hl, z_lip_a),
+                            (hl, z_lip_b),
+                            (0.0, z_lip_b),
+                        ]
+                    } else {
+                        vec![(0.0, z1), (tc, z1), (hy, z_lip_b), (0.0, z_lip_b)]
+                    };
+                    painter.add(egui::Shape::convex_polygon(
+                        polygone(bande),
+                        clair,
+                        stylo_fin,
+                    ));
+                }
+            }
+            // tenons du dessus : un seul sur le plat supérieur (coin
+            // arrière-gauche) ; dessus plein pour la pente inversée
+            let centres: Vec<f32> = if inv {
+                if long_y {
+                    (0..wl as i32).map(|i| w2u(i as f32 + 0.5, 0.0)).collect()
+                } else {
+                    (0..hl as i32).map(|j| w2u(0.0, j as f32 + 0.5)).collect()
+                }
+            } else {
+                vec![w2u(sc / 2.0, tc / 2.0)]
+            };
+            for uc in centres {
+                let r = rect_uv(
+                    uc - STUD_RADIUS_STUDS,
+                    uc + STUD_RADIUS_STUDS,
+                    z2v(z1),
+                    z2v(z1 + STUD_HEIGHT_LAYERS),
+                );
+                painter.rect_filled(r, zero, clair);
+                painter.rect_stroke(r, zero, stylo, egui::StrokeKind::Middle);
             }
             return;
         }
@@ -5847,6 +6220,7 @@ impl eframe::App for LegoApp {
                                     PIECES[self.piece_idx].1.kind == Kind::SlopeInv;
                                 self.custom_height = 1.0;
                                 self.custom_angle = SLOPE_ANGLE_DEFAULT;
+                                self.custom_corner = false;
                             }
 
                             ui.add_space(8.0);
@@ -5881,12 +6255,20 @@ impl eframe::App for LegoApp {
                                     let resp =
                                         ui.add(egui::DragValue::new(&mut self.custom_w).range(1..=GRID_W));
                                     if resp.changed() {
+                                        if self.custom_corner {
+                                            // double pente : largeur minimale 2 studs
+                                            self.custom_w = self.custom_w.max(2);
+                                        }
                                         self.custom_active = true;
                                     }
                                 }
                                 ui.label("Longueur");
                                 let resp = ui.add(egui::DragValue::new(&mut self.custom_h).range(1..=GRID_H));
                                 if resp.changed() {
+                                    if self.custom_corner {
+                                        // double pente : longueur minimale 2 studs
+                                        self.custom_h = self.custom_h.max(2);
+                                    }
                                     self.custom_active = true;
                                 }
                             });
@@ -5942,6 +6324,29 @@ impl eframe::App for LegoApp {
                                         self.custom_active = true;
                                     }
                                     ui.label("°");
+                                });
+                                // double rampe (pente « coin ») : plat 1×1 au
+                                // coin, pentes sur les faces avant et droite
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .checkbox(&mut self.custom_corner, "◩ Double pente (coin)")
+                                        .changed()
+                                    {
+                                        if !self.custom_active {
+                                            // synchroniser la taille avec le preset courant
+                                            let (w, h, _) =
+                                                piece_dims(&PIECES[self.piece_idx].0, 0);
+                                            self.custom_w = w;
+                                            self.custom_h = h;
+                                        }
+                                        if self.custom_corner {
+                                            // il faut au moins 2×2 studs :
+                                            // plat 1×1 + une rampe de chaque côté
+                                            self.custom_w = self.custom_w.max(2);
+                                            self.custom_h = self.custom_h.max(2);
+                                        }
+                                        self.custom_active = true;
+                                    }
                                 });
                             }
                             // hauteur figée par le mode brique/plaque (catégories fusionnées)
@@ -6262,6 +6667,7 @@ impl eframe::App for LegoApp {
                 self.custom_inv = PIECES[i].1.kind == Kind::SlopeInv;
                 self.custom_height = 1.0;
                 self.custom_angle = SLOPE_ANGLE_DEFAULT;
+                self.custom_corner = false;
                 self.custom_active = false;
                 self.size_popup_open = false;
             } else {
@@ -6751,7 +7157,16 @@ fn draw_piece_3d(
     // la caméra sont dessinées
     let faces: Vec<((f32, f32, f32), Vec<Pos2>)> = if kind == Kind::Slope || kind == Kind::SlopeInv {
         let d = piece_def(&p.piece_type).expect("pièce inconnue");
-        slope_faces_3d(p, d.w, d.h, z0, z1, iso, kind == Kind::SlopeInv)
+        slope_faces_3d(
+            p,
+            d.w,
+            d.h,
+            z0,
+            z1,
+            iso,
+            kind == Kind::SlopeInv,
+            slope_corner_applicable(&p.piece_type, d.w as f32, d.h as f32),
+        )
     } else {
         vec![
             (
@@ -6837,16 +7252,47 @@ fn draw_piece_3d(
         let d = piece_def(&p.piece_type).expect("pièce inconnue");
         let inv = kind == Kind::SlopeInv;
         // surface texturée de la rampe (pointillés)
-        draw_slope_texture_3d(painter, p, d.w, d.h, z0, z1, color, iso, c, s, cell, inv);
+        let corner = slope_corner_applicable(&p.piece_type, d.w as f32, d.h as f32);
+        // surface texturée de la rampe (pointillés) — pas pour la double
+        // rampe (deux plans inclinés, la texture ne suffit pas à les distinguer)
+        if !corner {
+            draw_slope_texture_3d(painter, p, d.w, d.h, z0, z1, color, iso, c, s, cell, inv);
+        }
         if inv {
-            // dessus plein : tenons sur toute la surface ; ceux de l'avant
-            // sont des anneaux creux (la découpe du dessous passe en dessous)
-            let t = 1.0_f32.min(d.h as f32);
+            // dessus plein : tenons sur toute la surface ; anneaux creux hors
+            // du plat supérieur (la découpe du dessous passe en dessous) —
+            // pour une pente simple le plat est la bande arrière (ly < t)
+            let (sc, tc) = if corner {
+                (1.0_f32.min(d.w as f32), 1.0_f32.min(d.h as f32))
+            } else {
+                (d.w as f32, 1.0_f32.min(d.h as f32))
+            };
             for sx in 0..d.w {
                 for sy in 0..d.h {
+                    let lx = sx as f32 + 0.5;
                     let ly = sy as f32 + 0.5;
-                    let (bx, by) = slope_map(p.x, p.y, p.rot, d.w, d.h, sx as f32 + 0.5, ly);
-                    draw_stud_3d(painter, iso, bx, by, z1, color, c, s, ly >= t);
+                    let creux = if corner {
+                        lx > sc || ly > tc
+                    } else {
+                        ly >= tc
+                    };
+                    let (bx, by) = slope_map(p.x, p.y, p.rot, d.w, d.h, lx, ly);
+                    draw_stud_3d(painter, iso, bx, by, z1, color, c, s, creux);
+                }
+            }
+        } else if corner {
+            // double rampe : tenons uniquement sur le plat supérieur (coin
+            // arrière-gauche), un seul tenon pour une empreinte 2×2
+            let sc = 1.0_f32.min(d.w as f32);
+            let tc = 1.0_f32.min(d.h as f32);
+            for sx in 0..d.w {
+                for sy in 0..d.h {
+                    let lx = sx as f32 + 0.5;
+                    let ly = sy as f32 + 0.5;
+                    if lx <= sc && ly <= tc {
+                        let (bx, by) = slope_map(p.x, p.y, p.rot, d.w, d.h, lx, ly);
+                        draw_stud_3d(painter, iso, bx, by, z1, color, c, s, false);
+                    }
                 }
             }
         } else {

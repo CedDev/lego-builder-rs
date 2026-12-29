@@ -23,8 +23,8 @@ use crate::lego_builder::{
     PIN_HEAD_R, PIN_TIP_R, RACK_TOOTH_H, RACK_TOOTH_LEAN, RACK_TOOTH_T,
 };
 use crate::{
-    hex_to_color32, slope_drop, slope_map, BL_LBG, ISO_B, ISO_D,
-    STUD_HEIGHT_LAYERS, STUD_RADIUS_STUDS, STUD_SEGMENTS, VIEW_Z,
+    hex_to_color32, slope_corner_applicable, slope_corner_dims, slope_corner_hip, slope_drop,
+    slope_map, BL_LBG, ISO_B, ISO_D, STUD_HEIGHT_LAYERS, STUD_RADIUS_STUDS, STUD_SEGMENTS, VIEW_Z,
 };
 
 /// Floats par sommet : position (3) + normale (3) + couleur (3).
@@ -398,7 +398,9 @@ fn add_cylinder(mb: &mut MeshBuilder, cx: f32, cy: f32, ra: f32, rb: f32, z0: f3
 
 /// Pente : dos vertical, dessus plat (1 stud) avec tenons, rampe descendante,
 /// lèvre avant, côtés en pentagone — même géométrie que slope_faces_3d.
-fn add_slope(mb: &mut MeshBuilder, p: &Placement, wl: i32, hl: i32, z0: f32, z1: f32, col: [f32; 3], inv: bool) {
+/// Avec `corner` : pente « coin » à double rampe (plat 1×1 au coin
+/// arrière-gauche, rampes avant et droite rejointées par une arête de hanche).
+fn add_slope(mb: &mut MeshBuilder, p: &Placement, wl: i32, hl: i32, z0: f32, z1: f32, col: [f32; 3], inv: bool, corner: bool) {
     let t = 1.0_f32.min(hl as f32);
     let bh = z1 - z0;
     let run = (hl as f32 - t).max(0.0);
@@ -421,6 +423,153 @@ fn add_slope(mb: &mut MeshBuilder, p: &Placement, wl: i32, hl: i32, z0: f32, z1:
         let (rx, ry) = rot_normal(prot, nx, ny);
         [rx, ry, nz]
     };
+    if corner {
+        // ----- pente « coin » (double rampe) -----
+        // plat supérieur s×t au coin arrière-gauche, rampe avant (+y) et
+        // rampe droite (+x) rejointes sur une arête de hanche diagonale ;
+        // faces construites en orientation « normale », map_pt/map_n
+        // appliquent le miroir vertical pour la pente inversée
+        let (s, t, drop_a, drop_b) =
+            slope_corner_dims(bh, wlf, hlf, slope_angle_of(&p.piece_type));
+        let z_lip_a = z1 - drop_a;
+        let z_lip_b = z1 - drop_b;
+        let (hx, hy, hdrop) = slope_corner_hip(s, t, wlf, hlf, drop_a, drop_b);
+        let hz = z1 - hdrop;
+        let hip_front = drop_a <= drop_b; // la hanche sort par le bord avant
+        let run_a = (hlf - t).max(0.0);
+        let run_b = (wlf - s).max(0.0);
+        // mur arrière (y = 0) : plein jusqu'à x = s, coupé par la rampe droite
+        mb.poly(
+            &[
+                map_pt(0.0, 0.0, z0),
+                map_pt(wlf, 0.0, z0),
+                map_pt(wlf, 0.0, z_lip_b),
+                map_pt(s, 0.0, z1),
+                map_pt(0.0, 0.0, z1),
+            ],
+            map_n(0.0, -1.0, 0.0),
+            col,
+        );
+        // mur gauche (x = 0) : plein jusqu'à y = t, coupé par la rampe avant
+        mb.poly(
+            &[
+                map_pt(0.0, 0.0, z0),
+                map_pt(0.0, hlf, z0),
+                map_pt(0.0, hlf, z_lip_a),
+                map_pt(0.0, t, z1),
+                map_pt(0.0, 0.0, z1),
+            ],
+            map_n(-1.0, 0.0, 0.0),
+            col,
+        );
+        // lèvre avant (y = hl) : sommet = min(z_lip_a, rampe droite)
+        let lev_a: Vec<[f32; 3]> = {
+            let mut v = vec![map_pt(0.0, hlf, z0), map_pt(wlf, hlf, z0)];
+            if hip_front {
+                v.push(map_pt(wlf, hlf, z_lip_b));
+                v.push(map_pt(hx, hlf, z_lip_a));
+            } else {
+                v.push(map_pt(wlf, hlf, z_lip_a));
+            }
+            v.push(map_pt(0.0, hlf, z_lip_a));
+            v
+        };
+        mb.poly(&lev_a, map_n(0.0, 1.0, 0.0), col);
+        // lèvre droite (x = wl) : sommet = min(rampe avant, z_lip_b)
+        let lev_b: Vec<[f32; 3]> = {
+            let mut v = vec![map_pt(wlf, 0.0, z0), map_pt(wlf, hlf, z0)];
+            if hip_front {
+                v.push(map_pt(wlf, hlf, z_lip_b));
+            } else {
+                v.push(map_pt(wlf, hlf, z_lip_a));
+                v.push(map_pt(wlf, hy, z_lip_b));
+            }
+            v.push(map_pt(wlf, 0.0, z_lip_b));
+            v
+        };
+        mb.poly(&lev_b, map_n(1.0, 0.0, 0.0), col);
+        // plat supérieur (s×t au coin arrière-gauche)
+        mb.quad(
+            map_pt(0.0, 0.0, z1),
+            map_pt(s, 0.0, z1),
+            map_pt(s, t, z1),
+            map_pt(0.0, t, z1),
+            map_n(0.0, 0.0, 1.0),
+            col,
+        );
+        // rampe avant (normale locale (0, drop_a, run_a))
+        let rampe_a: Vec<[f32; 3]> = {
+            let mut v = vec![map_pt(0.0, t, z1), map_pt(s, t, z1), map_pt(hx, hy, hz)];
+            if !hip_front {
+                v.push(map_pt(wlf, hlf, z_lip_a));
+            }
+            v.push(map_pt(0.0, hlf, z_lip_a));
+            v
+        };
+        mb.poly(&rampe_a, map_n(0.0, drop_a, run_a), col);
+        // rampe droite (normale locale (drop_b, 0, run_b))
+        let rampe_b: Vec<[f32; 3]> = {
+            let mut v = vec![map_pt(s, 0.0, z1), map_pt(wlf, 0.0, z_lip_b)];
+            if hip_front {
+                v.push(map_pt(wlf, hlf, z_lip_b));
+                v.push(map_pt(hx, hy, hz));
+            } else {
+                v.push(map_pt(wlf, hy, hz));
+            }
+            v.push(map_pt(s, t, z1));
+            v
+        };
+        mb.poly(&rampe_b, map_n(drop_b, 0.0, run_b), col);
+        if inv {
+            // dessus plein (miroir du dessous, normale +z explicite comme
+            // pour la pente inversée simple) + tenons partout ; anneaux
+            // creux hors du plat supérieur (la découpe passe en dessous)
+            mb.quad(
+                map_pt(0.0, 0.0, z0),
+                map_pt(wlf, 0.0, z0),
+                map_pt(wlf, hlf, z0),
+                map_pt(0.0, hlf, z0),
+                [0.0, 0.0, 1.0],
+                col,
+            );
+            let dark = [col[0] * 0.15, col[1] * 0.15, col[2] * 0.15];
+            for sx in 0..wl {
+                for sy in 0..hl {
+                    let lx = sx as f32 + 0.5;
+                    let ly = sy as f32 + 0.5;
+                    let (bx, by) = slope_map(p.x, p.y, prot, wl, hl, lx, ly);
+                    if lx <= s && ly <= t {
+                        add_stud(mb, bx, by, z1, col);
+                    } else {
+                        add_hollow_stud(
+                            mb,
+                            bx,
+                            by,
+                            z1,
+                            z1 + STUD_HEIGHT_LAYERS,
+                            STUD_RADIUS_STUDS,
+                            STUD_RADIUS_STUDS * 0.5,
+                            col,
+                            dark,
+                        );
+                    }
+                }
+            }
+        } else {
+            // tenons uniquement sur le plat supérieur (1 seul en 2×2)
+            for sx in 0..wl {
+                for sy in 0..hl {
+                    let lx = sx as f32 + 0.5;
+                    let ly = sy as f32 + 0.5;
+                    if lx <= s && ly <= t {
+                        let (bx, by) = slope_map(p.x, p.y, prot, wl, hl, lx, ly);
+                        add_stud(mb, bx, by, z1, col);
+                    }
+                }
+            }
+        }
+        return;
+    }
     // dos vertical (normale locale -y)
     mb.quad(
         map_pt(0.0, 0.0, z0),
@@ -1083,7 +1232,17 @@ pub fn build_mesh(model: &[Placement]) -> Vec<f32> {
             }
             Kind::Slope | Kind::SlopeInv => {
                 if let Some(d) = piece_def(&p.piece_type) {
-                    add_slope(&mut mb, p, d.w, d.h, z0, z1, col, kind == Kind::SlopeInv);
+                    add_slope(
+                        &mut mb,
+                        p,
+                        d.w,
+                        d.h,
+                        z0,
+                        z1,
+                        col,
+                        kind == Kind::SlopeInv,
+                        slope_corner_applicable(&p.piece_type, d.w as f32, d.h as f32),
+                    );
                 }
             }
             Kind::Technic => {

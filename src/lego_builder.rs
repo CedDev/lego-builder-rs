@@ -245,12 +245,11 @@ fn strip_height_suffix(name: &str) -> Option<(&str, f32)> {
 }
 
 /// Hauteur d'une pièce en briques (1,0 = 1 brique) : suffixe « h<N> » du nom
-/// s'il est présent (après retrait du suffixe d'angle « a<N> »), sinon
+/// s'il est présent (après retrait des suffixes « coin » et « a<N> »), sinon
 /// hauteur par défaut du kind.
 pub fn piece_height_of(piece_type: &str) -> f32 {
-    let name = strip_angle_suffix(piece_type)
-        .map(|(n, _)| n)
-        .unwrap_or(piece_type);
+    let name = strip_corner_suffix(piece_type).unwrap_or(piece_type);
+    let name = strip_angle_suffix(name).map(|(n, _)| n).unwrap_or(name);
     if let Some((_, h)) = strip_height_suffix(name) {
         return h;
     }
@@ -287,10 +286,35 @@ fn strip_angle_suffix(name: &str) -> Option<(&str, f32)> {
     Some((head, a))
 }
 
+/// Suffixe « coin » (pente à double rampe) : dernier token du nom.
+/// « Pente 2x2 h3 a65 coin » → « Pente 2x2 h3 a65 ».
+fn strip_corner_suffix(name: &str) -> Option<&str> {
+    name.strip_suffix(" coin")
+}
+
+/// Pente à double rampe (coin) : suffixe « coin » du nom s'il est présent.
+/// Le plat supérieur est réduit à 1×1 stud au coin arrière-gauche et deux
+/// faces adjacentes (avant et droite) sont en pente.
+pub fn slope_corner_of(piece_type: &str) -> bool {
+    strip_corner_suffix(piece_type).is_some()
+}
+
+/// Suffixe « coin » à ajouter à un nom de pente pour une double rampe
+/// (chaîne vide sinon, afin de préserver les noms existants).
+pub fn format_corner_suffix(corner: bool) -> String {
+    if corner {
+        " coin".to_string()
+    } else {
+        String::new()
+    }
+}
+
 /// Angle de rampe d'une pente (°) : suffixe « a<N> » du nom s'il est
-/// présent, sinon 32° (comportement historique).
+/// présent (après retrait du suffixe « coin »), sinon 32° (comportement
+/// historique).
 pub fn slope_angle_of(piece_type: &str) -> f32 {
-    strip_angle_suffix(piece_type)
+    let name = strip_corner_suffix(piece_type).unwrap_or(piece_type);
+    strip_angle_suffix(name)
         .map(|(_, a)| a)
         .unwrap_or(SLOPE_ANGLE_DEFAULT)
 }
@@ -307,8 +331,13 @@ pub fn format_angle_suffix(angle: f32) -> String {
 /// Parse un nom de pièce à taille libre du type « Brique 3x5 ».
 /// Permet de saisir des dimensions arbitraires (1 à 32 studs, taille de la grille).
 fn parse_piece_name(name: &str) -> Option<PieceDef> {
-    // suffixes optionnels en fin de nom : « … a65 » (angle de rampe) puis
-    // « … h2 » (hauteur) — lus aussi via slope_angle_of / piece_height_of
+    // suffixes optionnels en fin de nom : « … coin » (double rampe) puis
+    // « … a65 » (angle de rampe) puis « … h2 » (hauteur) — lus aussi via
+    // slope_corner_of / slope_angle_of / piece_height_of
+    let name = match strip_corner_suffix(name) {
+        Some(n) => n,
+        None => name,
+    };
     let name = match strip_angle_suffix(name) {
         Some((n, _)) => n,
         None => name,
@@ -2075,5 +2104,39 @@ mod tests {
         assert_eq!(piece_height_of(&n), 3.0);
         assert_eq!(piece_dims(&n, 0), (1, 2, Kind::Slope));
         assert!(piece_def(&n).is_some());
+    }
+
+    #[test]
+    fn test_slope_corner_suffix() {
+        // pas de suffixe -> pente simple
+        assert!(!slope_corner_of("Sloped Brick 2x2"));
+        assert!(!slope_corner_of("Pente 1x2 h3 a65"));
+        assert!(!slope_corner_of("Brique 2x4"));
+        // suffixe « coin » seul ou combiné
+        assert!(slope_corner_of("Pente 2x2 coin"));
+        assert!(slope_corner_of("Pente 2x2 h3 coin"));
+        assert!(slope_corner_of("Pente 2x2 a65 coin"));
+        assert!(slope_corner_of("Pente inversée 2x2 h3 a65 coin"));
+        // les autres suffixes restent lus après retrait de « coin »
+        let n = "Pente 2x2 h3 a65 coin";
+        assert_eq!(slope_angle_of(n), 65.0);
+        assert_eq!(piece_height_of(n), 3.0);
+        assert_eq!(piece_dims(n, 0), (2, 2, Kind::Slope));
+        assert!(piece_def(n).is_some());
+        // formatage
+        assert_eq!(format_corner_suffix(false), "");
+        assert_eq!(format_corner_suffix(true), " coin");
+        // aller-retour nom -> suffixes -> nom
+        let n = format!(
+            "Pente 2x2{}{}{}",
+            format_height_suffix(3.0),
+            format_angle_suffix(65.0),
+            format_corner_suffix(true)
+        );
+        assert_eq!(n, "Pente 2x2 h3 a65 coin");
+        assert!(slope_corner_of(&n));
+        assert_eq!(slope_angle_of(&n), 65.0);
+        assert_eq!(piece_height_of(&n), 3.0);
+        assert_eq!(piece_dims(&n, 0), (2, 2, Kind::Slope));
     }
 }

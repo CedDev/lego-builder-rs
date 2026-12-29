@@ -78,6 +78,11 @@ pub enum Kind {
     /// (x,y+2), tous deux rot 0), les axes coïncident au coin partagé :
     /// les deux pièces se lient
     HingeFemale,
+    /// Support de volet 1x1x2 (ex. 3581) : colonne 1x1 de 2 briques de
+    /// haut avec tenon sur le dessus et, sur la face local +x, deux
+    /// petits plots verticaux (les « shutter holders ») qui reçoivent les
+    /// clips du volet 2x2 (3582) — catégorie Fenêtres
+    ShutterHolder,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -189,6 +194,9 @@ pub const PIECES: &[(&str, PieceDef)] = &[
     // connecteur double embout type 3673 : collerette centrale qui se coince
     // entre deux pièces, embouts creux à lèvres de retenue (lie deux pièces)
     ("Pin connecteur 1x2", PieceDef { w: 1, h: 2, kind: Kind::Pin, smooth: true, stud_holes: false }),
+    // support de volet 3581 : colonne 1x1 de 2 briques avec plots de clips
+    // sur la face +x (reçoit le volet 2x2 3582) — catégorie Fenêtres
+    ("Support volet 1x1", PieceDef { w: 1, h: 1, kind: Kind::ShutterHolder, smooth: false, stud_holes: false }),
 ];
 
 pub fn color_hex(name: &str) -> &'static str {
@@ -238,6 +246,7 @@ pub fn kind_prefix(kind: Kind) -> &'static str {
         Kind::Door => "Porte",
         Kind::HingeMale => "Charnière à tige",
         Kind::HingeFemale => "Charnière à douille",
+        Kind::ShutterHolder => "Support volet",
     }
 }
 
@@ -402,6 +411,7 @@ fn parse_piece_name(name: &str) -> Option<PieceDef> {
         "Arche" => Kind::Arch,
         "Fenêtre" => Kind::Window,
         "Porte" => Kind::Door,
+        "Support volet" => Kind::ShutterHolder,
         "Charnière à tige" | "Charnière mâle" => Kind::HingeMale,
         "Charnière à douille" | "Charnière femelle" => Kind::HingeFemale,
         _ => return None,
@@ -485,6 +495,13 @@ pub fn category_rules(kind: Kind) -> CategoryRules {
         Kind::HingeMale | Kind::HingeFemale => CategoryRules {
             lock_width: Some(1),
             lock_length: Some(2),
+            side_holes: false,
+            hollow_studs: false,
+        },
+        // support de volet 3581 : empreinte fixe 1x1
+        Kind::ShutterHolder => CategoryRules {
+            lock_width: Some(1),
+            lock_length: Some(1),
             side_holes: false,
             hollow_studs: false,
         },
@@ -881,6 +898,7 @@ pub fn piece_height(kind: Kind) -> f32 {
         Kind::Axle => AXLE_HEIGHT,
         Kind::ArchTall => 2.0 * BRICK_HEIGHT,
         Kind::Door => 6.0 * BRICK_HEIGHT,
+        Kind::ShutterHolder => 2.0 * BRICK_HEIGHT,
         _ => BRICK_HEIGHT,
     }
 }
@@ -1031,6 +1049,37 @@ pub fn stack_target_layer(
         }
     }
     None
+}
+
+/// Ancrage d'un pin (Kind::Pin) dans le trou d'une pièce Technic située
+/// en dessous : renvoie la couche (en tiers) de la barre Technic la plus
+/// haute dont l'empreinte recouvre (x, y) et dont le sommet est sous
+/// `from_layer`, ou None si la pièce n'est pas un pin ou si aucune barre
+/// Technic ne se trouve en dessous. L'axe du pin (à mi-hauteur de la
+/// pièce) s'aligne alors sur l'axe du trou de la barre (également à
+/// mi-hauteur).
+pub fn pin_anchor_layer(
+    model: &[Placement],
+    piece_type: &str,
+    rot: i32,
+    x: i32,
+    y: i32,
+    from_layer: i32,
+) -> Option<i32> {
+    let (w, h, kind) = piece_dims(piece_type, rot);
+    if kind != Kind::Pin {
+        return None;
+    }
+    model
+        .iter()
+        .filter(|p| {
+            let (pw, ph, pkind) = piece_dims(&p.piece_type, p.rot);
+            pkind == Kind::Technic
+                && p.z3() <= from_layer
+                && rects_overlap(x, y, w, h, p.x, p.y, pw, ph)
+        })
+        .map(|p| p.z3())
+        .max()
 }
 
 /// Déplace une pièce (repérée par son `id`) vers une nouvelle origine
@@ -2274,5 +2323,75 @@ mod tests {
         // aiguillage du profil selon la variante
         assert_eq!(pin_profile_of("Pin connecteur 1x2", 2.0), prof);
         assert_eq!(pin_profile_of("Pin à friction 1x2", 2.0), pin_profile(2.0));
+    }
+
+    #[test]
+    fn test_support_volet_3581() {
+        // preset présent dans le catalogue, catégorie Fenêtres (fusion
+        // avec Kind::Window côté interface)
+        let preset = PIECES
+            .iter()
+            .find(|(n, _)| *n == "Support volet 1x1")
+            .expect("preset Support volet 1x1 absent");
+        assert_eq!(preset.1.kind, Kind::ShutterHolder);
+        assert_eq!((preset.1.w, preset.1.h), (1, 1));
+        // dimensions et hauteur : empreinte 1x1, 2 briques de haut
+        assert_eq!(piece_dims("Support volet 1x1", 0), (1, 1, Kind::ShutterHolder));
+        assert_eq!(piece_dims("Support volet 1x1", 90), (1, 1, Kind::ShutterHolder));
+        assert_eq!(piece_height_of("Support volet 1x1"), 2.0 * BRICK_HEIGHT);
+        // préfixe de catégorie et parsing aller-retour
+        assert_eq!(kind_prefix(Kind::ShutterHolder), "Support volet");
+        assert_eq!(
+            parse_piece_name("Support volet 1x1").map(|d| d.kind),
+            Some(Kind::ShutterHolder)
+        );
+        // règles de catégorie : empreinte verrouillée 1x1 (appliquée dans
+        // l'interface, champs Largeur/Longueur grisés à 1)
+        let rules = category_rules(Kind::ShutterHolder);
+        assert_eq!(rules.lock_width, Some(1));
+        assert_eq!(rules.lock_length, Some(1));
+    }
+
+    #[test]
+    fn test_pin_anchor_layer() {
+        // un pin placé au-dessus d'une barre Technic s'ancre dans son trou :
+        // il prend la couche de la barre (axe du pin aligné sur l'axe du
+        // trou, tous deux à mi-hauteur de la pièce)
+        let mut model = vec![];
+        add_piece(&mut model, "Technic Bar 1x4", "Gris", 2, 2, 3, 0, false);
+        // barre 1x4 en (2,2) couche 1 (3 tiers) : empreinte x∈[2,3[, y∈[2,6[.
+        // le pin 1x2 demandé en (2,3) couche 2 recouvre la barre -> il
+        // s'ancre sur la couche de la barre
+        assert_eq!(
+            pin_anchor_layer(&model, "Pin à friction 1x2", 0, 2, 3, 6),
+            Some(3)
+        );
+        // empreinte du pin à côté de la barre (sans recouvrement) : pas
+        // d'ancrage
+        assert_eq!(
+            pin_anchor_layer(&model, "Pin à friction 1x2", 0, 5, 2, 6),
+            None
+        );
+        // pas de pièce Technic en dessous : pas d'ancrage
+        assert_eq!(
+            pin_anchor_layer(&model, "Pin à friction 1x2", 0, 2, 3, 2),
+            None
+        );
+        // une brique ordinaire ne déclenche pas l'ancrage
+        assert_eq!(
+            pin_anchor_layer(&model, "Brique 1x2", 0, 2, 3, 6),
+            None
+        );
+        // la barre la plus haute sous from_layer l'emporte
+        add_piece(&mut model, "Technic Bar 1x4", "Noir", 2, 2, 9, 0, false);
+        assert_eq!(
+            pin_anchor_layer(&model, "Pin à friction 1x2", 0, 2, 3, 12),
+            Some(9)
+        );
+        // ... mais pas une barre au-dessus de from_layer
+        assert_eq!(
+            pin_anchor_layer(&model, "Pin à friction 1x2", 0, 2, 3, 6),
+            Some(3)
+        );
     }
 }

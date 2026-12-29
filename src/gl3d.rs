@@ -1458,6 +1458,34 @@ pub fn build_mesh(model: &[Placement]) -> Vec<f32> {
                     add_hollow_stud(&mut mb, bx, by, z0 + 0.002, z1 + 0.002, 0.4, 0.3, col, dark);
                 }
             }
+            Kind::ShutterHolder => {
+                // support de volet 3581 : boîte 1x1 de 2 briques + tenon +
+                // deux plots moulés sur la face locale +x (saillie 0,1 tenon,
+                // largeur 0,4 tenon centrée, hauteur 1/6 de brique — 4 LDU
+                // —), l'un en bas l'autre en haut ; ils reçoivent les clips
+                // du volet 2x2 (3582)
+                add_box(&mut mb, x, y, z0, wf, hf, z1, col);
+                if !smooth {
+                    for sx in 0..w {
+                        for sy in 0..h {
+                            add_stud(&mut mb, x + sx as f32 + 0.5, y + sy as f32 + 0.5, z1, col);
+                        }
+                    }
+                }
+                let d = piece_def(&p.piece_type).expect("pièce inconnue");
+                let (wl, hl) = (d.w as f32, d.h as f32);
+                let h_plot = 1.0_f32 / 6.0;
+                // coin min/max du plot dans le repère monde (rot multiple
+                // de 90° : la boîte reste alignée sur les axes)
+                let (c0x, c0y) = slope_map(p.x, p.y, p.rot, d.w, d.h, wl, hl / 2.0 - 0.2);
+                let (c1x, c1y) =
+                    slope_map(p.x, p.y, p.rot, d.w, d.h, wl + 0.1, hl / 2.0 + 0.2);
+                let (px, py) = (c0x.min(c1x), c0y.min(c1y));
+                let (pw, ph) = ((c1x - c0x).abs(), (c1y - c0y).abs());
+                for (za, zb) in [(z0, z0 + h_plot), (z1 - h_plot, z1)] {
+                    add_box(&mut mb, px, py, za, pw, ph, zb, col);
+                }
+            }
             _ => {
                 // Briques et plaques : boîte + tenons pleins
                 add_box(&mut mb, x, y, z0, wf, hf, z1, col);

@@ -139,6 +139,7 @@ fn category_indices(kind: Kind) -> Vec<usize> {
                 || (kind == Kind::Arch && d.kind == Kind::ArchTall)
                 || (kind == Kind::Slope && d.kind == Kind::SlopeInv)
                 || (kind == Kind::HingeMale && d.kind == Kind::HingeFemale)
+                || (kind == Kind::Window && d.kind == Kind::ShutterHolder)
         })
         .map(|(i, _)| i)
         .collect()
@@ -153,6 +154,7 @@ fn stock_cat(kind: Kind) -> Kind {
         Kind::ArchTall => Kind::Arch,
         Kind::SlopeInv => Kind::Slope,
         Kind::HingeFemale => Kind::HingeMale,
+        Kind::ShutterHolder => Kind::Window,
         k => k,
     }
 }
@@ -175,6 +177,7 @@ fn category_label(kind: Kind) -> &'static str {
         Kind::Window => "🪟 Fenêtres",
         Kind::Door => "🚪 Portes",
         Kind::HingeMale | Kind::HingeFemale => "🔗 Charnières",
+        Kind::ShutterHolder => "🪟 Fenêtres",
     }
 }
 
@@ -1607,30 +1610,48 @@ impl LegoApp {
                     return;
                 }
                 // empilement automatique : si la case est occupée sur la couche
-                // active, la pièce se pose sur la première couche libre au-dessus
-                match stack_target_layer(
-                    &self.model,
-                    &piece,
-                    self.rot,
-                    x,
-                    y,
-                    self.layer,
-                    GRID_W,
-                    GRID_H,
-                ) {
+                // active, la pièce se pose sur la première couche libre au-dessus.
+                // Cas particulier du pin : il s'ancre dans le trou de la pièce
+                // Technic du dessous (même couche que la barre, axe aligné).
+                let (_, _, kind) = piece_dims(&piece, self.rot);
+                let anchor = if kind == Kind::Pin {
+                    pin_anchor_layer(&self.model, &piece, self.rot, x, y, self.layer).filter(|l| {
+                        fits(&self.model, &piece, self.rot, x, y, *l, GRID_W, GRID_H)
+                    })
+                } else {
+                    None
+                };
+                let target = anchor.or_else(|| {
+                    stack_target_layer(
+                        &self.model,
+                        &piece,
+                        self.rot,
+                        x,
+                        y,
+                        self.layer,
+                        GRID_W,
+                        GRID_H,
+                    )
+                });
+                match target {
                     Some(target) => {
                         add_piece(&mut self.model, &piece, &color, x, y, target, self.rot, false);
                         let stacked = target != self.layer;
                         self.layer = target; // la vue suit la nouvelle couche
                         self.set_status(
                             format!(
-                                "{} {} posée en ({}, {}) — couche {}{}",
+                                "{} {} posée en ({}, {}) — couche {}{}{}",
                                 piece,
                                 color,
                                 x,
                                 y,
                                 format_layer(target),
-                                if stacked { " (empilée automatiquement)" } else { "" }
+                                if stacked { " (empilée automatiquement)" } else { "" },
+                                if anchor.is_some() {
+                                    " (ancré dans le trou Technic)"
+                                } else {
+                                    ""
+                                }
                             ),
                             false,
                         );
@@ -2437,6 +2458,46 @@ impl LegoApp {
                             Stroke::new((0.1 * cell).max(1.5), shade(color, -35)),
                         );
                     }
+                }
+            } else if kind == Kind::ShutterHolder {
+                // support de volet 3581 vu de dessus : empreinte + tenon +
+                // languette des deux plots sur le bord local +x (les plots
+                // du haut et du bas se projettent l'un sur l'autre)
+                let d = piece_def(&p.piece_type).expect("pièce inconnue");
+                painter.add(egui::Shape::convex_polygon(
+                    piece_corners(x0, y0, w, h, cell, center, ang),
+                    color,
+                    piece_stroke,
+                ));
+                if is_active {
+                    let cc = rotate_pt(
+                        egui::pos2(x0 + w as f32 * cell / 2.0, y0 + h as f32 * cell / 2.0),
+                        center,
+                        ang,
+                    );
+                    painter.circle(
+                        cc,
+                        stud_r,
+                        shade(color, 10),
+                        Stroke::new(1.0_f32, Color32::from_black_alpha(80)),
+                    );
+                    let pts: Vec<Pos2> = [
+                        (d.w as f32, d.h as f32 / 2.0 - 0.2),
+                        (d.w as f32 + 0.1, d.h as f32 / 2.0 - 0.2),
+                        (d.w as f32 + 0.1, d.h as f32 / 2.0 + 0.2),
+                        (d.w as f32, d.h as f32 / 2.0 + 0.2),
+                    ]
+                    .iter()
+                    .map(|&(lx, ly)| {
+                        let (bx, by) = slope_map(p.x, p.y, p.rot, d.w, d.h, lx, ly);
+                        rotate_pt(origin + egui::vec2(bx * cell, by * cell), center, ang)
+                    })
+                    .collect();
+                    painter.add(egui::Shape::convex_polygon(
+                        pts,
+                        shade(color, -20),
+                        piece_stroke,
+                    ));
                 }
             } else {
                 painter.add(egui::Shape::convex_polygon(
@@ -3858,6 +3919,18 @@ fn draw_vue_dessus_piece(
                     }
                 }
             }
+            if kind == Kind::ShutterHolder {
+                // support de volet 3581 : les deux plots de la face locale
+                // +x se projettent l'un sur l'autre vu de dessus — languette
+                // de 0,4 tenon de large (centrée), saillie 0,1 tenon
+                let tab = [
+                    local(wl, hl / 2.0 - 0.2),
+                    local(wl + 0.1, hl / 2.0 - 0.2),
+                    local(wl + 0.1, hl / 2.0 + 0.2),
+                    local(wl, hl / 2.0 + 0.2),
+                ];
+                painter.add(egui::Shape::convex_polygon(tab.to_vec(), remplir, stylo_fin));
+            }
         }
     }
 
@@ -4512,6 +4585,55 @@ fn draw_piece_vue_complete(
                         );
                     }
                 }
+            }
+        }
+        Kind::ShutterHolder => {
+            // support de volet 3581 : deux plots moulés sur la face locale
+            // +x (largeur 0,4 tenon centrée, saillie 0,1 tenon, hauteur 1/6
+            // de brique — 4 LDU —, l'un en bas l'autre en haut). Vue dans
+            // l'axe de la face : plots projetés sur la face, pleins si la
+            // face est côté observateur, pointillés sinon ; vue
+            // perpendiculaire : languettes en profil débordant du bord.
+            let proche = axx * vx + axy * vy < 0.0;
+            let h_plot = 1.0_f32 / 6.0;
+            let contour_plot = |r: egui::Rect, plein: bool| {
+                if plein {
+                    painter.rect_stroke(r, zero, stylo, egui::StrokeKind::Middle);
+                } else {
+                    ligne_pointillee(painter, r.left_top(), r.right_top(), stylo);
+                    ligne_pointillee(painter, r.right_top(), r.right_bottom(), stylo);
+                    ligne_pointillee(painter, r.right_bottom(), r.left_bottom(), stylo);
+                    ligne_pointillee(painter, r.left_bottom(), r.left_top(), stylo);
+                }
+            };
+            for (za, zb) in [(z0, z0 + h_plot), (z1 - h_plot, z1)] {
+                let (r, plein) = if long_x {
+                    // vue dans l'axe local x : u suit ly, la saillie est
+                    // dans l'axe de vue (invisible)
+                    (
+                        rect_uv(
+                            w2u(wl, hl / 2.0 - 0.2),
+                            w2u(wl, hl / 2.0 + 0.2),
+                            z2v(za),
+                            z2v(zb),
+                        ),
+                        proche,
+                    )
+                } else {
+                    // vue perpendiculaire : languette en profil sur le bord
+                    // +x, qui déborde de la silhouette (toujours visible)
+                    (
+                        rect_uv(
+                            w2u(wl, hl / 2.0),
+                            w2u(wl + 0.1, hl / 2.0),
+                            z2v(za),
+                            z2v(zb),
+                        ),
+                        true,
+                    )
+                };
+                painter.rect_filled(r, zero, if plein { clair } else { couleur });
+                contour_plot(r, plein);
             }
         }
         _ => {}
@@ -7167,6 +7289,71 @@ fn draw_hinge_3d(
     }
 }
 
+/// Plots de retenue du support de volet 3581 (Kind::ShutterHolder) en vue
+/// 3D iso : deux petits plots verticaux moulés sur la face locale +x
+/// (saillie 0,1 tenon, largeur 0,4 tenon centrée sur la face, hauteur 1/6
+/// de brique — 4 LDU —), l'un en bas l'autre en haut ; ils reçoivent les
+/// clips du volet 2x2 (3582).
+fn draw_shutter_holder_3d(
+    painter: &egui::Painter,
+    p: &Placement,
+    z0: f32,
+    z1: f32,
+    color: Color32,
+    iso: &impl Fn(f32, f32, f32) -> Pos2,
+    c: f32,
+    s: f32,
+) {
+    let d = piece_def(&p.piece_type).expect("pièce inconnue");
+    let (wl, hl) = (d.w as f32, d.h as f32);
+    // projection d'un point local (repère de la pièce) vers l'écran
+    let mp = |px: f32, py: f32, pz: f32| {
+        let (bx, by) = slope_map(p.x, p.y, p.rot, d.w, d.h, px, py);
+        iso(bx, by, pz)
+    };
+    // normale locale tournée du même angle que le plateau (culling)
+    let facing = |nx: f32, ny: f32| -> f32 {
+        let rnx = nx * c - ny * s;
+        let rny = nx * s + ny * c;
+        rnx + rny
+    };
+    let h_plot = 1.0_f32 / 6.0;
+    let ly0 = hl / 2.0 - 0.2;
+    let ly1 = hl / 2.0 + 0.2;
+    for (za, zb) in [(z0, z0 + h_plot), (z1 - h_plot, z1)] {
+        // face externe du plot (plan lx = wl + 0,1), normale +x locale
+        if facing(1.0, 0.0) > 0.0 {
+            let quad = [
+                mp(wl + 0.1, ly0, za),
+                mp(wl + 0.1, ly1, za),
+                mp(wl + 0.1, ly1, zb),
+                mp(wl + 0.1, ly0, zb),
+            ];
+            fill_quad(painter, quad, shade(color, -18));
+        }
+        // faces latérales du plot (plans ly = ly0 / ly1)
+        for (ly, ny) in [(ly0, -1.0_f32), (ly1, 1.0_f32)] {
+            if facing(0.0, ny) > 0.0 {
+                let quad = [
+                    mp(wl, ly, za),
+                    mp(wl + 0.1, ly, za),
+                    mp(wl + 0.1, ly, zb),
+                    mp(wl, ly, zb),
+                ];
+                fill_quad(painter, quad, shade(color, -32));
+            }
+        }
+        // dessus du plot (déborde du corps, visible depuis le dessus)
+        let quad = [
+            mp(wl, ly0, zb),
+            mp(wl + 0.1, ly0, zb),
+            mp(wl + 0.1, ly1, zb),
+            mp(wl, ly1, zb),
+        ];
+        fill_quad(painter, quad, shade(color, 8));
+    }
+}
+
 fn draw_piece_3d(
     painter: &egui::Painter,
     p: &Placement,
@@ -7394,6 +7581,8 @@ fn draw_piece_3d(
         draw_window_decals_3d(painter, p, z0, z1, color, iso, c, s);
     } else if kind == Kind::Door {
         draw_door_decals_3d(painter, p, z0, z1, color, iso, c, s, cell);
+    } else if kind == Kind::ShutterHolder {
+        draw_shutter_holder_3d(painter, p, z0, z1, color, iso, c, s);
     }
 
     // tenons (mini-cylindres avec logo LEGO)

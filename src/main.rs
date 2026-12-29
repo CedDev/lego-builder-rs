@@ -3032,13 +3032,25 @@ fn emprise_modele(model: &[Placement]) -> Option<EmpriseModele> {
     let mut e: Option<EmpriseModele> = None;
     for p in model {
         let (w, h, _) = piece_dims(&p.piece_type, p.rot);
-        let haut = p.z0()
+        let mut haut = p.z0()
             + piece_height_of(&p.piece_type)
             + if a_tenons_dessus(&p.piece_type) {
                 STUD_HEIGHT_LAYERS
             } else {
                 0.0
             };
+        // tige Technic : la section carrée peut dépasser la hauteur
+        // nominale (connecteur ⌀0,9 stud, bague ⌀1,0 stud)
+        if let Some(d) = piece_def(&p.piece_type) {
+            if d.kind == Kind::Axle {
+                let (diam, _) = axle_spec(&p.piece_type);
+                haut = haut.max(p.z0() + diam / LAYER_IN_STUDS);
+            }
+            // crémaillière : les dents dépassent au-dessus de la barre
+            if d.kind == Kind::Rack {
+                haut += RACK_TOOTH_H;
+            }
+        }
         match &mut e {
             Some(e) => {
                 e.x0 = e.x0.min(p.x);
@@ -3079,6 +3091,7 @@ fn a_tenons_dessus(piece_type: &str) -> bool {
 
 /// Pièce projetée dans une vue orthographique (coordonnées en studs).
 struct PieceProj {
+    idx: usize, // indice dans le modèle (pour les rendus dédiés)
     u0: f32,
     u1: f32, // bande horizontale occupée
     v0: f32,
@@ -3094,7 +3107,7 @@ struct PieceProj {
 /// du bas vers le haut.
 fn projeter_pieces(model: &[Placement], vue: VueOrtho) -> Vec<PieceProj> {
     let mut liste = Vec::new();
-    for p in model {
+    for (idx, p) in model.iter().enumerate() {
         let (w, h, _) = piece_dims(&p.piece_type, p.rot);
         let z0 = p.z0();
         let v0 = z0 * LAYER_IN_STUDS;
@@ -3127,6 +3140,7 @@ fn projeter_pieces(model: &[Placement], vue: VueOrtho) -> Vec<PieceProj> {
             ),
         };
         liste.push(PieceProj {
+            idx,
             u0,
             u1,
             v0,
@@ -3395,47 +3409,57 @@ fn draw_vue_dessus_piece(
             painter.add(egui::Shape::convex_polygon(cross, encre, Stroke::NONE));
         }
         Kind::Axle => {
-            // tige Technic vue de dessus : baguette le long du grand axe + croix
-            let (diam, _stop) = axle_spec(piece_name);
-            let demi = diam / 2.0;
-            let corners = [
-                local(wl / 2.0 - demi, 0.0),
-                local(wl / 2.0 + demi, 0.0),
-                local(wl / 2.0 + demi, hl),
-                local(wl / 2.0 - demi, hl),
-            ];
-            painter.add(egui::Shape::convex_polygon(corners.to_vec(), remplir, stylo));
-            let cc = local(wl / 2.0, hl / 2.0);
-            let cross: Vec<Pos2> = axle_cross(0.09, 0.28)
-                .iter()
-                .map(|(px, py)| egui::pos2(cc.x + px * cell, cc.y + py * cell))
-                .collect();
-            painter.add(egui::Shape::convex_polygon(cross, encre, Stroke::NONE));
+            // tige Technic vue de dessus : reprise de draw_axle_2d — 3 bandes
+            // (ailerons latéraux + âme centrale) avec arêtes à ±la / ±wa,
+            // lignes d'extrémité et butée ; la croix de section se voit
+            // dans la vue de face (draw_axe_vue).
+            let (diam, stop) = axle_spec(piece_name);
+            draw_axle_2d(
+                &painter,
+                sx(0.0),
+                sy(0.0),
+                w,
+                h,
+                cell,
+                diam,
+                stop,
+                remplir,
+                rect.center(),
+                0.0,
+                rot,
+            );
         }
         Kind::Pin => {
-            // pin à friction vu de dessus : tige + tête à une extrémité
-            let corners = [
-                local(wl / 2.0 - PIN_SHAFT_R, 0.0),
-                local(wl / 2.0 + PIN_SHAFT_R, 0.0),
-                local(wl / 2.0 + PIN_SHAFT_R, hl),
-                local(wl / 2.0 - PIN_SHAFT_R, hl),
-            ];
-            painter.add(egui::Shape::convex_polygon(corners.to_vec(), remplir, stylo));
-            let tete = local(wl / 2.0, 0.0);
-            painter.circle(tete, PIN_HEAD_R * cell, remplir, stylo);
+            // pin à friction vu de dessus : reprise de draw_pin_2d (tige,
+            // tête, épaulement) — le profil se voit dans les vues de côté
+            draw_pin_2d(
+                &painter,
+                sx(0.0),
+                sy(0.0),
+                w,
+                h,
+                cell,
+                remplir,
+                rect.center(),
+                0.0,
+                rot,
+            );
         }
         Kind::Rack => {
-            // crémaillière vue de dessus : barre + dents traversantes
-            let corners = [
-                local(0.0, 0.0),
-                local(wl, 0.0),
-                local(wl, hl),
-                local(0.0, hl),
-            ];
-            painter.add(egui::Shape::convex_polygon(corners.to_vec(), remplir, stylo));
-            for y in rack_teeth(hl) {
-                painter.line_segment([local(0.0, y), local(wl, y)], stylo_fin);
-            }
+            // crémaillière vue de dessus : reprise de draw_rack_2d (barre +
+            // dents traversantes) — le profil des dents se voit de côté
+            draw_rack_2d(
+                &painter,
+                sx(0.0),
+                sy(0.0),
+                w,
+                h,
+                cell,
+                remplir,
+                rect.center(),
+                0.0,
+                rot,
+            );
         }
         _ => {
             // pièce rectangulaire : emprise tournée + tenons en cercles
@@ -3446,18 +3470,16 @@ fn draw_vue_dessus_piece(
             painter.rect_filled(r, zero, remplir);
             painter.rect_stroke(r, zero, stylo, egui::StrokeKind::Middle);
             if kind == Kind::Slope || kind == Kind::SlopeInv {
-                // stylo marquant le début de la rampe (à 1 stud du bord arrière)
+                // trait marquant le début de la rampe (à 1 stud du bord arrière)
                 let t = 1.0_f32.min(hl);
                 painter.line_segment([local(0.0, t), local(wl, t)], stylo_fin);
             }
             if kind == Kind::Headlight {
-                // phare : trou circulaire central (pas de tenon)
-                painter.circle(
-                    egui::pos2(sx(w as f32 / 2.0), sy(h as f32 / 2.0)),
-                    (0.2 * w.min(h) as f32 * cell).max(2.0),
-                    fond,
-                    stylo_fin,
-                );
+                // phare : trou traversant selon y local, caché vu de dessus
+                let r = 0.2 * wl.min(hl);
+                for lx in [wl / 2.0 - r, wl / 2.0 + r] {
+                    ligne_pointillee(&painter, local(lx, 0.0), local(lx, hl), stylo_fin);
+                }
             } else if a_tenons_dessus(piece_name) {
                 for ix in 0..w {
                     for iy in 0..h {
@@ -3466,6 +3488,25 @@ fn draw_vue_dessus_piece(
                         if kind == Kind::Technic {
                             // tenons creux : trou central
                             painter.circle_filled(cc, stud_r * 0.5, fond);
+                        }
+                    }
+                }
+            }
+            if kind == Kind::Arch || kind == Kind::ArchTall {
+                // arche : arêtes du tunnel traversant (selon x local) cachées
+                // vu de dessus, entre les pieds
+                let rx = ((hl - 2.0) / 2.0).max(0.3);
+                for hy in [hl / 2.0 - rx, hl / 2.0 + rx] {
+                    ligne_pointillee(&painter, local(0.0, hy), local(wl, hy), stylo_fin);
+                }
+            }
+            if kind == Kind::Technic {
+                // trous Technic (selon x local) cachés vu de dessus
+                let r = 0.3 * wl.min(hl);
+                if let Some(dd) = piece_def(piece_name) {
+                    for hy in hole_positions(&dd) {
+                        for yy in [hy - r, hy + r] {
+                            ligne_pointillee(&painter, local(0.0, yy), local(wl, yy), stylo_fin);
                         }
                     }
                 }
@@ -3492,6 +3533,450 @@ fn draw_vue_dessus_piece(
         encre,
         fond,
     );
+}
+
+/// Dessine une tige Technic (Kind::Axle : axe, connecteur, bague) dans une
+/// vue orthographique. Conventions reprises de draw_axle_2d / draw_axle_3d :
+/// demi-envergure la = diam/2, demi-épaisseur d'aileron wa = 0,38·la, tige
+/// posée sur son aileron inférieur (centre vertical = z0 + la en studs).
+/// - vue dans l'axe de la tige → croix de section (+) ; si la butée fait
+///   face à l'observateur elle masque la croix (disque ⌀1 stud), sinon son
+///   disque dépasse autour de la croix ;
+/// - vue perpendiculaire → tige en longueur en 3 bandes (ailerons latéraux
+///   sombres + âme centrale claire) avec arêtes longitudinales à ±la / ±wa,
+///   lignes d'extrémité et butée le cas échéant.
+fn draw_axe_vue(
+    painter: &egui::Painter,
+    p: &Placement,
+    vue: VueOrtho,
+    sx: &impl Fn(f32) -> f32,
+    sy: &impl Fn(f32) -> f32,
+    cell: f32,
+    couleur: Color32,
+) {
+    let (w, h, _) = piece_dims(&p.piece_type, p.rot);
+    let (diam, stop) = axle_spec(&p.piece_type);
+    let la = diam / 2.0;
+    let wa = la * 0.38;
+    let horizontal = w >= h; // tige le long de x si vrai, sinon le long de y
+    let v_centre = p.z0() * LAYER_IN_STUDS + la;
+    let d = piece_def(&p.piece_type).expect("pièce inconnue");
+    // position monde du centre du bout portant la butée (local y = 0)
+    let (bx, by) = rot_map(p.rot, d.w as f32, d.h as f32, d.w as f32 / 2.0, 0.0);
+    let bout = (p.x as f32 + bx, p.y as f32 + by);
+    // centre perpendiculaire monde (cp) et plage axiale monde (t0..t1)
+    let (cp, t0, t1) = if horizontal {
+        (p.y as f32 + h as f32 / 2.0, p.x as f32, p.x as f32 + w as f32)
+    } else {
+        (p.x as f32 + w as f32 / 2.0, p.y as f32, p.y as f32 + h as f32)
+    };
+
+    let sombre = shade(couleur, -16);
+    let clair = shade(couleur, 14);
+    let stylo = Stroke::new(1.0_f32, shade(couleur, -70));
+    let zero = egui::CornerRadius::ZERO;
+
+    // vue dans l'axe de la tige ?
+    let dans_axe = match vue {
+        VueOrtho::Face => !horizontal,                    // observateur −y
+        VueOrtho::Gauche | VueOrtho::Droite => horizontal, // observateurs ±x
+    };
+
+    if dans_axe {
+        // croix de section ; u = x (Face), −y (Gauche), y (Droite)
+        let u_centre = match vue {
+            VueOrtho::Face => cp,
+            VueOrtho::Gauche => -cp,
+            VueOrtho::Droite => cp,
+        };
+        let centre = egui::pos2(sx(u_centre), sy(v_centre));
+        let mid = (t0 + t1) / 2.0;
+        let bout_proche = match vue {
+            VueOrtho::Face => bout.1 < mid,   // observateur −y : y petit = proche
+            VueOrtho::Gauche => bout.0 < mid, // observateur −x
+            VueOrtho::Droite => bout.0 > mid, // observateur +x
+        };
+        if stop && !bout_proche {
+            // butée à l'arrière : son disque dépasse autour de la croix
+            painter.circle(centre, 0.5 * cell, sombre, stylo);
+        }
+        if stop && bout_proche {
+            // butée devant : disque plein qui masque la croix
+            painter.circle(centre, 0.5 * cell, clair, stylo);
+        } else {
+            let cross = axle_cross(wa, la);
+            let pts: Vec<Pos2> = cross
+                .iter()
+                .map(|(a, b)| egui::pos2(sx(u_centre + a), sy(v_centre + b)))
+                .collect();
+            painter.add(egui::Shape::convex_polygon(pts, clair, stylo));
+        }
+        return;
+    }
+
+    // vue perpendiculaire : tige en longueur. Plage axiale dans l'écran u
+    // (u = x pour Face, −y pour Gauche, y pour Droite).
+    let (ua, ub) = match vue {
+        VueOrtho::Face => (t0, t1),
+        VueOrtho::Gauche => (-t1, -t0),
+        VueOrtho::Droite => (t0, t1),
+    };
+    // rectangle en coordonnées vue (u horizontal, v vertical vers le haut)
+    let rect_uv = |u_a: f32, u_b: f32, v_a: f32, v_b: f32| -> egui::Rect {
+        egui::Rect::from_min_max(
+            egui::pos2(sx(u_a.min(u_b)), sy(v_a.max(v_b))),
+            egui::pos2(sx(u_a.max(u_b)), sy(v_a.min(v_b))),
+        )
+    };
+    // 3 bandes : ailerons latéraux (sombres) + âme centrale (claire)
+    painter.rect_filled(rect_uv(ua, ub, v_centre - la, v_centre - wa), zero, sombre);
+    painter.rect_filled(rect_uv(ua, ub, v_centre - wa, v_centre + wa), zero, clair);
+    painter.rect_filled(rect_uv(ua, ub, v_centre + wa, v_centre + la), zero, sombre);
+    // arêtes longitudinales à ±la / ±wa et lignes d'extrémité
+    for v in [
+        v_centre - la,
+        v_centre - wa,
+        v_centre + wa,
+        v_centre + la,
+    ] {
+        painter.line_segment(
+            [egui::pos2(sx(ua), sy(v)), egui::pos2(sx(ub), sy(v))],
+            stylo,
+        );
+    }
+    for u in [ua, ub] {
+        painter.line_segment(
+            [
+                egui::pos2(sx(u), sy(v_centre - la)),
+                egui::pos2(sx(u), sy(v_centre + la)),
+            ],
+            stylo,
+        );
+    }
+    // butée d'arrêt : bande perpendiculaire à l'extrémité qui la porte
+    if stop {
+        let u_bout = match vue {
+            VueOrtho::Face => bout.0,   // u = x
+            VueOrtho::Gauche => -bout.1, // u = −y
+            VueOrtho::Droite => bout.1,  // u = y
+        };
+        let (u_a, u_b) = if u_bout <= (ua + ub) / 2.0 {
+            (u_bout, u_bout + 0.16)
+        } else {
+            (u_bout - 0.16, u_bout)
+        };
+        let r = rect_uv(u_a, u_b, v_centre - 0.5, v_centre + 0.5);
+        painter.rect_filled(r, zero, clair);
+        painter.rect_stroke(r, zero, stylo, egui::StrokeKind::Middle);
+    }
+}
+
+/// Dessine une pièce dans une vue latérale de la page Création en tenant
+/// compte de sa géométrie réelle (conventions reprises des rendus 2D/3D
+/// existants) : boîte + tenons pour les pièces pleines, croix de section
+/// pour les tiges et pins vus dans leur axe, 3 bandes sinon, profil de
+/// pente, dents de crémaillère, ouverture d'arche, trou de phare, trous
+/// Technic, ouverture de fenêtre. `proj` porte la projection (boîte
+/// englobante, cadrage, tri), `p` la pièce elle-même.
+#[allow(clippy::too_many_arguments)]
+fn draw_piece_vue_complete(
+    painter: &egui::Painter,
+    proj: &PieceProj,
+    p: &Placement,
+    vue: VueOrtho,
+    sx: &impl Fn(f32) -> f32,
+    sy: &impl Fn(f32) -> f32,
+    cell: f32,
+    encre: Color32,
+    zero: egui::CornerRadius,
+) {
+    let Some(d) = piece_def(&p.piece_type) else {
+        return;
+    };
+    let kind = d.kind;
+    let couleur = eclaircir(proj.couleur, 0.55);
+    let (wl, hl) = (d.w as f32, d.h as f32);
+    let z0 = p.z0();
+    let bh = piece_height_of(&p.piece_type);
+    let z1 = z0 + bh;
+    // local -> u écran (u = x monde pour Face, −y pour Gauche, y pour Droite)
+    let w2u = |lx: f32, ly: f32| -> f32 {
+        let (bx, by) = rot_map(p.rot, wl, hl, lx, ly);
+        let (wx, wy) = (p.x as f32 + bx, p.y as f32 + by);
+        match vue {
+            VueOrtho::Face => wx,
+            VueOrtho::Gauche => -wy,
+            VueOrtho::Droite => wy,
+        }
+    };
+    let z2v = |z: f32| z * LAYER_IN_STUDS;
+    // la vue regarde-t-elle dans l'axe local x / y ?
+    let (axx, axy) = rot_normal(p.rot, 1.0, 0.0);
+    let (ayx, ayy) = rot_normal(p.rot, 0.0, 1.0);
+    let (vx, vy) = match vue {
+        VueOrtho::Face => (0.0, 1.0),
+        VueOrtho::Gauche => (1.0, 0.0),
+        VueOrtho::Droite => (-1.0, 0.0),
+    };
+    let long_x = (vx * axx + vy * axy).abs() > 0.5;
+    let long_y = (vx * ayx + vy * ayy).abs() > 0.5;
+    // rectangle en coordonnées vue (u horizontal, v vertical vers le haut)
+    let rect_uv = |u_a: f32, u_b: f32, v_a: f32, v_b: f32| -> egui::Rect {
+        egui::Rect::from_min_max(
+            egui::pos2(sx(u_a.min(u_b)), sy(v_a.max(v_b))),
+            egui::pos2(sx(u_a.max(u_b)), sy(v_a.min(v_b))),
+        )
+    };
+    let sombre = shade(couleur, -16);
+    let clair = shade(couleur, 14);
+    let stylo = Stroke::new(1.0_f32, shade(couleur, -70));
+    let stylo_fin = Stroke::new(1.0_f32, encre);
+    let trou = Color32::from_rgb(0x40, 0x40, 0x40);
+
+    // ----- rendus de remplacement (la boîte générique ne convient pas) -----
+    match kind {
+        Kind::Axle => {
+            draw_axe_vue(painter, p, vue, sx, sy, cell, couleur);
+            return;
+        }
+        Kind::Pin => {
+            // axe local y à mi-hauteur (z0 + 0,5 brique), profil de révolution
+            let v_c = z2v(z0 + 0.5);
+            if long_y {
+                // vue dans l'axe : disque de l'extrémité la plus proche
+                let (hx, hy) = rot_map(p.rot, wl, hl, wl / 2.0, 0.0);
+                let (tx, ty) = rot_map(p.rot, wl, hl, wl / 2.0, hl);
+                let (hx, hy) = (p.x as f32 + hx, p.y as f32 + hy);
+                let (tx, ty) = (p.x as f32 + tx, p.y as f32 + ty);
+                let tete_proche = match vue {
+                    VueOrtho::Face => hy < ty, // observateur −y
+                    VueOrtho::Gauche => hx < tx, // observateur −x
+                    VueOrtho::Droite => hx > tx, // observateur +x
+                };
+                let centre = egui::pos2(sx(w2u(wl / 2.0, 0.0)), sy(v_c));
+                if tete_proche {
+                    painter.circle(centre, PIN_HEAD_R * cell, clair, stylo);
+                } else {
+                    // tête à l'arrière : elle dépasse autour du bout chanfreiné
+                    painter.circle(centre, PIN_HEAD_R * cell, sombre, stylo);
+                    painter.circle(centre, PIN_TIP_R * cell, clair, stylo);
+                }
+            } else {
+                // vue perpendiculaire : profil de révolution (trapèze par
+                // segment + arêtes aux points de rupture)
+                let prof = pin_profile(hl);
+                for win in prof.windows(2) {
+                    let (t1, r1) = win[0];
+                    let (t2, r2) = win[1];
+                    let quad = [
+                        egui::pos2(sx(w2u(wl / 2.0, t1)), sy(v_c + r1)),
+                        egui::pos2(sx(w2u(wl / 2.0, t2)), sy(v_c + r2)),
+                        egui::pos2(sx(w2u(wl / 2.0, t2)), sy(v_c - r2)),
+                        egui::pos2(sx(w2u(wl / 2.0, t1)), sy(v_c - r1)),
+                    ];
+                    painter.add(egui::Shape::convex_polygon(quad.to_vec(), couleur, stylo));
+                }
+                for &(t, r) in &prof {
+                    painter.line_segment(
+                        [
+                            egui::pos2(sx(w2u(wl / 2.0, t)), sy(v_c - r)),
+                            egui::pos2(sx(w2u(wl / 2.0, t)), sy(v_c + r)),
+                        ],
+                        stylo,
+                    );
+                }
+            }
+            return;
+        }
+        Kind::Slope | Kind::SlopeInv if long_x => {
+            // vue perpendiculaire à la rampe : profil en pentagone
+            let inv = kind == Kind::SlopeInv;
+            let t = 1.0_f32.min(hl);
+            let run = (hl - t).max(0.0);
+            let drop = bh * (1.0 - SLOPE_LIP).min(run * SLOPE_MAX_DROP);
+            let z_lip = z1 - drop;
+            let mz = |z: f32| if inv { z0 + z1 - z } else { z };
+            let pts: Vec<Pos2> = [(0.0, z0), (0.0, z1), (t, z1), (hl, z_lip), (hl, z0)]
+                .iter()
+                .map(|&(ly, z)| egui::pos2(sx(w2u(0.0, ly)), sy(z2v(mz(z)))))
+                .collect();
+            painter.add(egui::Shape::convex_polygon(pts, couleur, stylo));
+            // tenons sur le dessus plat (bande arrière, ou tout le dessus
+            // pour la pente inversée)
+            let colonnes = if inv { hl as i32 } else { t as i32 };
+            for ly in 0..colonnes.max(0) {
+                let uc = w2u(0.0, ly as f32 + 0.5);
+                let r = rect_uv(
+                    uc - STUD_RADIUS_STUDS,
+                    uc + STUD_RADIUS_STUDS,
+                    z2v(z1),
+                    z2v(z1 + STUD_HEIGHT_LAYERS),
+                );
+                painter.rect_filled(r, zero, clair);
+                painter.rect_stroke(r, zero, stylo, egui::StrokeKind::Middle);
+            }
+            return;
+        }
+        _ => {}
+    }
+
+    // ----- boîte générique + tenons -----
+    let corps = egui::Rect::from_min_max(
+        egui::pos2(sx(proj.u0), sy(proj.v_corps)),
+        egui::pos2(sx(proj.u1), sy(proj.v0)),
+    );
+    painter.rect_filled(corps, zero, couleur);
+    painter.rect_stroke(corps, zero, Stroke::new(1.5_f32, encre), egui::StrokeKind::Middle);
+    for &uc in &proj.tenons {
+        let tenon = egui::Rect::from_min_max(
+            egui::pos2(sx(uc - STUD_RADIUS_STUDS), sy(proj.v1)),
+            egui::pos2(sx(uc + STUD_RADIUS_STUDS), sy(proj.v_corps)),
+        );
+        painter.rect_filled(tenon, zero, couleur);
+        painter.rect_stroke(tenon, zero, stylo_fin, egui::StrokeKind::Middle);
+    }
+
+    // ----- surcouches : dents, ouvertures, trous -----
+    match kind {
+        Kind::Rack => {
+            let zb = z2v(z1);
+            let zt = z2v(z1 + RACK_TOOTH_H);
+            if long_y {
+                // vue dans l'axe de la barre : la dent la plus proche de face
+                let r = rect_uv(w2u(0.0, 0.0), w2u(wl, 0.0), zb, zt);
+                painter.rect_filled(r, zero, clair);
+                painter.rect_stroke(r, zero, stylo, egui::StrokeKind::Middle);
+            } else {
+                // vue de côté : profil des dents (parallélogrammes inclinés)
+                for y0 in rack_teeth(hl) {
+                    let pts = [
+                        egui::pos2(sx(w2u(0.0, y0)), sy(zb)),
+                        egui::pos2(sx(w2u(0.0, y0 + RACK_TOOTH_T)), sy(zb)),
+                        egui::pos2(sx(w2u(0.0, y0 + RACK_TOOTH_T + RACK_TOOTH_LEAN)), sy(zt)),
+                        egui::pos2(sx(w2u(0.0, y0 + RACK_TOOTH_LEAN)), sy(zt)),
+                    ];
+                    painter.add(egui::Shape::convex_polygon(pts.to_vec(), clair, stylo));
+                }
+            }
+        }
+        Kind::Arch | Kind::ArchTall => {
+            // tunnel traversant selon x local, arc centré entre les pieds
+            let rx = ((hl - 2.0) / 2.0).max(0.3);
+            let rz_v = rx.min(bh * 0.75 * LAYER_IN_STUDS); // rayon vertical (studs)
+            let u_c = w2u(0.0, hl / 2.0);
+            let v_base = z2v(z0);
+            if long_x {
+                // vue dans l'axe du tunnel : ouverture en arc visible
+                let pts: Vec<Pos2> = (0..=20)
+                    .map(|i| {
+                        let a = i as f32 / 20.0 * std::f32::consts::PI;
+                        egui::pos2(sx(u_c + rx * a.cos()), sy(v_base + rz_v * a.sin()))
+                    })
+                    .collect();
+                painter.add(egui::Shape::convex_polygon(pts, trou, stylo));
+            } else {
+                // vue perpendiculaire : tunnel caché (pointillés)
+                let v_haut = v_base + rz_v;
+                let (u0, u1) = (w2u(0.0, 0.0), w2u(wl, 0.0));
+                ligne_pointillee(
+                    painter,
+                    egui::pos2(sx(u0), sy(v_haut)),
+                    egui::pos2(sx(u1), sy(v_haut)),
+                    stylo,
+                );
+                for u in [u0, u1] {
+                    ligne_pointillee(
+                        painter,
+                        egui::pos2(sx(u), sy(v_base)),
+                        egui::pos2(sx(u), sy(v_haut)),
+                        stylo,
+                    );
+                }
+            }
+        }
+        Kind::Headlight => {
+            // trou traversant selon y local, centré à mi-hauteur
+            let r = 0.2 * wl.min(hl);
+            let v_c = z2v((z0 + z1) / 2.0);
+            if long_y {
+                // vue dans l'axe du trou : disque visible
+                painter.circle(
+                    egui::pos2(sx(w2u(wl / 2.0, 0.0)), sy(v_c)),
+                    r * cell,
+                    trou,
+                    stylo,
+                );
+            } else {
+                // vue perpendiculaire : trou caché (pointillés)
+                let (u0, u1) = (w2u(0.0, 0.0), w2u(0.0, hl));
+                for v in [v_c - r, v_c + r] {
+                    ligne_pointillee(
+                        painter,
+                        egui::pos2(sx(u0), sy(v)),
+                        egui::pos2(sx(u1), sy(v)),
+                        stylo,
+                    );
+                }
+                for u in [u0, u1] {
+                    ligne_pointillee(
+                        painter,
+                        egui::pos2(sx(u), sy(v_c - r)),
+                        egui::pos2(sx(u), sy(v_c + r)),
+                        stylo,
+                    );
+                }
+            }
+        }
+        Kind::Technic => {
+            // trous traversant selon x local, entre les tenons
+            let r = 0.3 * wl.min(hl);
+            let v_c = z2v((z0 + z1) / 2.0);
+            if long_x {
+                // vue dans l'axe des trous : disques visibles
+                for hy in hole_positions(&d) {
+                    painter.circle(
+                        egui::pos2(sx(w2u(0.0, hy)), sy(v_c)),
+                        r * cell,
+                        trou,
+                        stylo,
+                    );
+                }
+            } else {
+                // vue perpendiculaire : trous cachés (pointillés)
+                let (u0, u1) = (w2u(0.0, 0.0), w2u(wl, 0.0));
+                for v in [v_c - r, v_c + r] {
+                    ligne_pointillee(
+                        painter,
+                        egui::pos2(sx(u0), sy(v)),
+                        egui::pos2(sx(u1), sy(v)),
+                        stylo,
+                    );
+                }
+                for u in [u0, u1] {
+                    ligne_pointillee(
+                        painter,
+                        egui::pos2(sx(u), sy(v_c - r)),
+                        egui::pos2(sx(u), sy(v_c + r)),
+                        stylo,
+                    );
+                }
+            }
+        }
+        Kind::Window => {
+            // ouverture carrée sur chaque face latérale : visible de tout côté
+            let zh = 0.3 * bh * LAYER_IN_STUDS; // demi-hauteur (studs)
+            let v_c = z2v((z0 + z1) / 2.0);
+            let u_c = if long_x {
+                w2u(0.0, hl / 2.0)
+            } else {
+                w2u(wl / 2.0, 0.0)
+            };
+            let r = rect_uv(u_c - 0.25, u_c + 0.25, v_c - zh, v_c + zh);
+            painter.rect_filled(r, zero, trou);
+            painter.rect_stroke(r, zero, stylo, egui::StrokeKind::Middle);
+        }
+        _ => {}
+    }
 }
 
 /// Dessine une vue orthographique projetée style dessin technique :
@@ -3561,22 +4046,7 @@ fn draw_vue_ortho(
 
     // pièces : du plus lointain au plus proche (le proche recouvre le loin)
     for p in &pieces {
-        let corps = egui::Rect::from_min_max(
-            egui::pos2(sx(p.u0), sy(p.v_corps)),
-            egui::pos2(sx(p.u1), sy(p.v0)),
-        );
-        let remplir = eclaircir(p.couleur, 0.55);
-        painter.rect_filled(corps, zero, remplir);
-        painter.rect_stroke(corps, zero, Stroke::new(1.5_f32, encre), egui::StrokeKind::Middle);
-        // tenons du dessus : petits rectangles au-dessus du corps
-        for &uc in &p.tenons {
-            let tenon = egui::Rect::from_min_max(
-                egui::pos2(sx(uc - STUD_RADIUS_STUDS), sy(p.v1)),
-                egui::pos2(sx(uc + STUD_RADIUS_STUDS), sy(p.v_corps)),
-            );
-            painter.rect_filled(tenon, zero, remplir);
-            painter.rect_stroke(tenon, zero, Stroke::new(1.0_f32, encre), egui::StrokeKind::Middle);
-        }
+        draw_piece_vue_complete(&painter, p, &model[p.idx], vue, &sx, &sy, cell, encre, zero);
     }
 
     // arêtes cachées : contours pointillés par-dessus tout

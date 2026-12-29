@@ -31,9 +31,10 @@ use crate::{
 const FLOATS_PER_VERTEX: usize = 9;
 
 /// Direction de la lumière dans l'espace de vue (x = droite écran,
-/// y = haut écran, z = vers la caméra) : éclairée depuis la gauche, le
-/// haut et l'avant, comme une lampe frontale.
-const LIGHT_VIEW: [f32; 3] = [-0.41, 0.55, 0.73];
+/// y = haut écran, z = vers la caméra) : lampe frontale depuis le
+/// haut-gauche, proche de l'axe de vue pour que les parois visibles
+/// restent claires (sinon les pièces paraissent enfoncées dans le plateau).
+const LIGHT_VIEW: [f32; 3] = [-0.20, 0.30, 0.93];
 
 // ---------------------------------------------------------------------------
 // Matrices 4x4 column-major (convention OpenGL)
@@ -229,7 +230,17 @@ impl MeshBuilder {
 
     /// Triangle avec enroulement automatique : CCW vu depuis le côté de la
     /// normale (le backface culling GL élimine ensuite les faces cachées).
-    fn tri(&mut self, a: [f32; 3], b: [f32; 3], c: [f32; 3], n: [f32; 3], col: [f32; 3]) {
+    /// Couleurs par sommet (ca, cb, cc) pour les dégradés d'ombre portée.
+    fn tri3(
+        &mut self,
+        a: [f32; 3],
+        b: [f32; 3],
+        c: [f32; 3],
+        n: [f32; 3],
+        ca: [f32; 3],
+        cb: [f32; 3],
+        cc: [f32; 3],
+    ) {
         let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
         let ac = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
         let cross = [
@@ -239,19 +250,40 @@ impl MeshBuilder {
         ];
         let d = cross[0] * n[0] + cross[1] * n[1] + cross[2] * n[2];
         if d >= 0.0 {
-            self.vert(a, n, col);
-            self.vert(b, n, col);
-            self.vert(c, n, col);
+            self.vert(a, n, ca);
+            self.vert(b, n, cb);
+            self.vert(c, n, cc);
         } else {
-            self.vert(a, n, col);
-            self.vert(c, n, col);
-            self.vert(b, n, col);
+            self.vert(a, n, ca);
+            self.vert(c, n, cc);
+            self.vert(b, n, cb);
         }
+    }
+
+    fn tri(&mut self, a: [f32; 3], b: [f32; 3], c: [f32; 3], n: [f32; 3], col: [f32; 3]) {
+        self.tri3(a, b, c, n, col, col, col);
     }
 
     fn quad(&mut self, a: [f32; 3], b: [f32; 3], c: [f32; 3], d: [f32; 3], n: [f32; 3], col: [f32; 3]) {
         self.tri(a, b, c, n, col);
         self.tri(a, c, d, n, col);
+    }
+
+    /// Quad à couleurs par sommet (dégradé d'ombre portée), même enroulement.
+    fn quad3(
+        &mut self,
+        a: [f32; 3],
+        b: [f32; 3],
+        c: [f32; 3],
+        d: [f32; 3],
+        n: [f32; 3],
+        ca: [f32; 3],
+        cb: [f32; 3],
+        cc: [f32; 3],
+        cd: [f32; 3],
+    ) {
+        self.tri3(a, b, c, n, ca, cb, cc);
+        self.tri3(a, c, d, n, ca, cc, cd);
     }
 
     /// Polygone convexe en éventail depuis pts[0].
@@ -262,13 +294,27 @@ impl MeshBuilder {
     }
 }
 
+/// Multiplie une couleur par un facteur (ombre portée), borné à [0,1].
+fn mul_col(col: [f32; 3], f: f32) -> [f32; 3] {
+    [
+        (col[0] * f).clamp(0.0, 1.0),
+        (col[1] * f).clamp(0.0, 1.0),
+        (col[2] * f).clamp(0.0, 1.0),
+    ]
+}
+
 fn add_box(mb: &mut MeshBuilder, x: f32, y: f32, z0: f32, wf: f32, hf: f32, z1: f32, col: [f32; 3]) {
+    // Ombre portée : bas des parois assombri, dessus plein, dessous sombre.
+    // Sans ce dégradé, les pièces paraissent enfoncées dans le plateau.
+    let wall_b = mul_col(col, 0.78);
+    let wall_t = col;
+    let bottom = mul_col(col, 0.55);
     mb.quad([x, y, z1], [x + wf, y, z1], [x + wf, y + hf, z1], [x, y + hf, z1], [0.0, 0.0, 1.0], col);
-    mb.quad([x, y, z0], [x + wf, y, z0], [x + wf, y + hf, z0], [x, y + hf, z0], [0.0, 0.0, -1.0], col);
-    mb.quad([x + wf, y, z0], [x + wf, y + hf, z0], [x + wf, y + hf, z1], [x + wf, y, z1], [1.0, 0.0, 0.0], col);
-    mb.quad([x, y, z0], [x, y + hf, z0], [x, y + hf, z1], [x, y, z1], [-1.0, 0.0, 0.0], col);
-    mb.quad([x, y + hf, z0], [x + wf, y + hf, z0], [x + wf, y + hf, z1], [x, y + hf, z1], [0.0, 1.0, 0.0], col);
-    mb.quad([x, y, z0], [x + wf, y, z0], [x + wf, y, z1], [x, y, z1], [0.0, -1.0, 0.0], col);
+    mb.quad([x, y, z0], [x + wf, y, z0], [x + wf, y + hf, z0], [x, y + hf, z0], [0.0, 0.0, -1.0], bottom);
+    mb.quad3([x + wf, y, z0], [x + wf, y + hf, z0], [x + wf, y + hf, z1], [x + wf, y, z1], [1.0, 0.0, 0.0], wall_b, wall_b, wall_t, wall_t);
+    mb.quad3([x, y, z0], [x, y + hf, z0], [x, y + hf, z1], [x, y, z1], [-1.0, 0.0, 0.0], wall_b, wall_b, wall_t, wall_t);
+    mb.quad3([x, y + hf, z0], [x + wf, y + hf, z0], [x + wf, y + hf, z1], [x, y + hf, z1], [0.0, 1.0, 0.0], wall_b, wall_b, wall_t, wall_t);
+    mb.quad3([x, y, z0], [x + wf, y, z0], [x + wf, y, z1], [x, y, z1], [0.0, -1.0, 0.0], wall_b, wall_b, wall_t, wall_t);
 }
 
 fn add_stud(mb: &mut MeshBuilder, cx: f32, cy: f32, z_top: f32, col: [f32; 3]) {
@@ -276,18 +322,26 @@ fn add_stud(mb: &mut MeshBuilder, cx: f32, cy: f32, z_top: f32, col: [f32; 3]) {
     let zs = z_top + STUD_HEIGHT_LAYERS;
     let n = STUD_SEGMENTS;
     let tau = std::f32::consts::TAU;
+    // Dégradé pour que le tenon se lise comme une bosse en relief :
+    // base assombrie (ombre portée), dessus légèrement éclairci.
+    let wall_b = mul_col(col, 0.70);
+    let wall_t = col;
+    let cap = mul_col(col, 1.12);
     for i in 0..n {
         let t0 = i as f32 / n as f32 * tau;
         let t1 = (i + 1) as f32 / n as f32 * tau;
         let tm = (t0 + t1) / 2.0;
         let nrm = [tm.cos(), tm.sin(), 0.0];
-        mb.quad(
+        mb.quad3(
             [cx + r * t0.cos(), cy + r * t0.sin(), z_top],
             [cx + r * t1.cos(), cy + r * t1.sin(), z_top],
             [cx + r * t1.cos(), cy + r * t1.sin(), zs],
             [cx + r * t0.cos(), cy + r * t0.sin(), zs],
             nrm,
-            col,
+            wall_b,
+            wall_b,
+            wall_t,
+            wall_t,
         );
     }
     // dessus du tenon (éventail)
@@ -300,7 +354,7 @@ fn add_stud(mb: &mut MeshBuilder, cx: f32, cy: f32, z_top: f32, col: [f32; 3]) {
             [cx + r * t0.cos(), cy + r * t0.sin(), zs],
             [cx + r * t1.cos(), cy + r * t1.sin(), zs],
             [0.0, 0.0, 1.0],
-            col,
+            cap,
         );
     }
 }

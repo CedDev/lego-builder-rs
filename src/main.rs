@@ -1509,8 +1509,14 @@ impl LegoApp {
                     match rotate_at(&mut self.model, x, y, self.layer, GRID_W, GRID_H) {
                         Some((idx, new_rot)) => {
                             let name = self.model[idx].piece_type.clone();
+                            // la rotation appliquée est conservée pour la
+                            // prochaine pièce à poser
+                            self.rot = new_rot;
                             self.set_status(
-                                format!("{} pivotée à {}° autour de z", name, new_rot),
+                                format!(
+                                    "{} pivotée à {}° autour de z — rotation conservée pour la prochaine pièce",
+                                    name, new_rot
+                                ),
                                 false,
                             );
                         }
@@ -2528,35 +2534,99 @@ impl LegoApp {
         ui.add_space(10.0);
         let piece_name = self.selected_piece();
         let color = self.selected_color().to_string();
-        let (pw, ph, pkind) = piece_dims(&piece_name, self.rot);
+        let (pw, ph, _pkind) = piece_dims(&piece_name, self.rot);
+        let rot = self.rot;
+        let couleur = hex_to_color32(color_hex(&color));
+        // pièce synthétique à l'origine : support des projections orthographiques
+        let modele_piece = vec![Placement {
+            id: String::new(),
+            piece_type: piece_name.clone(),
+            color: color.clone(),
+            x: 0,
+            y: 0,
+            layer: 0,
+            sub: 0,
+            rot,
+        }];
+        let emprise = emprise_modele(&modele_piece);
+        // échelle commune aux vues FACE / GAUCHE / DROITE (mêmes proportions)
+        const TAILLE_VUE: f32 = 230.0;
+        let cell_proj = match emprise {
+            Some(e) => {
+                let fit = |larg: f32| {
+                    ((TAILLE_VUE - MARGE_COTE_H) / larg.max(0.5))
+                        .min((TAILLE_VUE - MARGE_COTE_V) / e.hauteur_studs().max(0.5))
+                };
+                fit(pw as f32).min(fit(ph as f32)).clamp(2.0, 64.0)
+            }
+            None => 12.0,
+        };
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
-                ui.label(egui::RichText::new("Vue 2D (dessus)").strong());
-                let (rect, _) =
-                    ui.allocate_exact_size(egui::vec2(300.0, 300.0), egui::Sense::hover());
-                ui.painter().rect_filled(
-                    rect,
-                    egui::CornerRadius::ZERO,
-                    Color32::from_rgb(0x21, 0x21, 0x21),
+                ui.label(
+                    egui::RichText::new("Dessin technique — 4 vues orthographiques").strong(),
                 );
-                draw_piece_preview(
-                    ui,
-                    rect,
-                    pw,
-                    ph,
-                    pkind,
-                    hex_to_color32(color_hex(&color)),
-                    self.rot,
-                    piece_smooth(&piece_name),
-                    &piece_name,
-                );
+                ui.add_space(4.0);
+                // ligne 1 : DESSUS (haut-gauche) et DROITE (haut-droit)
+                ui.horizontal(|ui| {
+                    let (r_dessus, _) = ui.allocate_exact_size(
+                        egui::vec2(TAILLE_VUE, TAILLE_VUE),
+                        egui::Sense::hover(),
+                    );
+                    draw_vue_dessus_piece(ui, r_dessus, &piece_name, couleur, rot);
+                    ui.add_space(6.0);
+                    let (r_droite, _) = ui.allocate_exact_size(
+                        egui::vec2(TAILLE_VUE, TAILLE_VUE),
+                        egui::Sense::hover(),
+                    );
+                    draw_vue_ortho(
+                        ui,
+                        r_droite,
+                        VueOrtho::Droite,
+                        "DROITE",
+                        &modele_piece,
+                        emprise,
+                        cell_proj,
+                    );
+                });
+                ui.add_space(6.0);
+                // ligne 2 : FACE (bas-gauche) et GAUCHE (bas-droit, à droite de la face)
+                ui.horizontal(|ui| {
+                    let (r_face, _) = ui.allocate_exact_size(
+                        egui::vec2(TAILLE_VUE, TAILLE_VUE),
+                        egui::Sense::hover(),
+                    );
+                    draw_vue_ortho(
+                        ui,
+                        r_face,
+                        VueOrtho::Face,
+                        "FACE",
+                        &modele_piece,
+                        emprise,
+                        cell_proj,
+                    );
+                    ui.add_space(6.0);
+                    let (r_gauche, _) = ui.allocate_exact_size(
+                        egui::vec2(TAILLE_VUE, TAILLE_VUE),
+                        egui::Sense::hover(),
+                    );
+                    draw_vue_ortho(
+                        ui,
+                        r_gauche,
+                        VueOrtho::Gauche,
+                        "GAUCHE",
+                        &modele_piece,
+                        emprise,
+                        cell_proj,
+                    );
+                });
             });
             ui.add_space(24.0);
             ui.vertical(|ui| {
                 ui.label(egui::RichText::new("Vue 3D").strong());
                 let (rect, _) =
                     ui.allocate_exact_size(egui::vec2(430.0, 300.0), egui::Sense::hover());
-                show_brick_3d_preview(ui, rect, &piece_name, &color, self.rot);
+                show_brick_3d_preview(ui, rect, &piece_name, &color, rot);
             });
         });
         ui.add_space(10.0);
@@ -2900,6 +2970,651 @@ fn fill_quad(painter: &egui::Painter, quad: [Pos2; 4], color: Color32) {
     }
     mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
     painter.add(egui::Shape::Mesh(Arc::new(mesh)));
+}
+
+// ----- Dessin technique : vues orthographiques projetées et cotées -----
+
+/// Marges réservées aux cotes dans les vues projetées (pixels) : total
+/// horizontal (cote verticale à gauche + respirations) et vertical
+/// (titre en haut + cote horizontale en bas).
+const MARGE_COTE_H: f32 = 76.0;
+const MARGE_COTE_V: f32 = 80.0;
+
+/// Fond clair et bordure communs aux vues « dessin technique » de la page
+/// Création (4 vues orthographiques + Vue 3D).
+const FOND_TECHNIQUE: Color32 = Color32::from_rgb(0xFA, 0xF8, 0xF2);
+const BORDURE_TECHNIQUE: Color32 = Color32::from_rgb(0x99, 0x99, 0x99);
+
+/// Peint le fond clair + la bordure d'une vue « dessin technique ».
+fn fond_vue_technique(painter: &egui::Painter, rect: egui::Rect) {
+    painter.rect_filled(rect, egui::CornerRadius::ZERO, FOND_TECHNIQUE);
+    painter.rect_stroke(
+        rect,
+        egui::CornerRadius::ZERO,
+        Stroke::new(1.0_f32, BORDURE_TECHNIQUE),
+        egui::StrokeKind::Middle,
+    );
+}
+
+/// Vue orthographique projetée (observateur à l'infini).
+#[derive(Clone, Copy, PartialEq)]
+enum VueOrtho {
+    /// Observateur devant (−y, regardant +y) : écran = (x, z), x à droite.
+    Face,
+    /// Observateur à gauche (−x, regardant +x) : écran = (−y, z) — le devant
+    /// (y petit) apparaît à droite, comme vu depuis la gauche.
+    Gauche,
+    /// Observateur à droite (+x, regardant −x) : écran = (y, z) — le devant
+    /// (y petit) apparaît à gauche, comme vu depuis la droite.
+    Droite,
+}
+
+/// Emprise du modèle : cases de grille en x/y, sommet z1 en briques.
+#[derive(Clone, Copy)]
+struct EmpriseModele {
+    x0: i32,
+    y0: i32,
+    x1: i32, // exclus
+    y1: i32, // exclus
+    z1: f32, // sommet le plus haut (briques), tenons compris
+}
+
+impl EmpriseModele {
+    /// Hauteur totale en studs verticaux (1 brique = 1,2 stud = 9,6 mm).
+    fn hauteur_studs(&self) -> f32 {
+        self.z1 * LAYER_IN_STUDS
+    }
+}
+
+/// Calcule l'emprise du modèle (None si modèle vide). Le sommet z1 inclut
+/// la hauteur des tenons (1,8 mm) des pièces qui en portent.
+fn emprise_modele(model: &[Placement]) -> Option<EmpriseModele> {
+    let mut e: Option<EmpriseModele> = None;
+    for p in model {
+        let (w, h, _) = piece_dims(&p.piece_type, p.rot);
+        let haut = p.z0()
+            + piece_height_of(&p.piece_type)
+            + if a_tenons_dessus(&p.piece_type) {
+                STUD_HEIGHT_LAYERS
+            } else {
+                0.0
+            };
+        match &mut e {
+            Some(e) => {
+                e.x0 = e.x0.min(p.x);
+                e.y0 = e.y0.min(p.y);
+                e.x1 = e.x1.max(p.x + w);
+                e.y1 = e.y1.max(p.y + h);
+                e.z1 = e.z1.max(haut);
+            }
+            None => {
+                e = Some(EmpriseModele {
+                    x0: p.x,
+                    y0: p.y,
+                    x1: p.x + w,
+                    y1: p.y + h,
+                    z1: haut,
+                });
+            }
+        }
+    }
+    e
+}
+
+/// Une pièce porte-t-elle des tenons sur son dessus ? (cohérent avec les
+/// vues 2D/3D existantes : pas de tenons sur phares, engrenages, axes,
+/// pins, crémaillères, ni sur les variantes lisses).
+fn a_tenons_dessus(piece_type: &str) -> bool {
+    match piece_def(piece_type) {
+        Some(d) => {
+            !d.smooth
+                && !matches!(
+                    d.kind,
+                    Kind::Headlight | Kind::Gear | Kind::Axle | Kind::Pin | Kind::Rack
+                )
+        }
+        None => false,
+    }
+}
+
+/// Pièce projetée dans une vue orthographique (coordonnées en studs).
+struct PieceProj {
+    u0: f32,
+    u1: f32, // bande horizontale occupée
+    v0: f32,
+    v1: f32, // bande verticale (v1 = sommet, tenons compris)
+    v_corps: f32, // sommet du corps (sans tenons)
+    prof: f32, // profondeur : plus petit = plus proche de l'observateur
+    couleur: Color32,
+    tenons: Vec<f32>, // centres u des tenons du dessus
+}
+
+/// Projette toutes les pièces dans le plan de la vue, triées du plus
+/// lointain au plus proche (algorithme du peintre) ; à profondeur égale,
+/// du bas vers le haut.
+fn projeter_pieces(model: &[Placement], vue: VueOrtho) -> Vec<PieceProj> {
+    let mut liste = Vec::new();
+    for p in model {
+        let (w, h, _) = piece_dims(&p.piece_type, p.rot);
+        let z0 = p.z0();
+        let v0 = z0 * LAYER_IN_STUDS;
+        let v_corps = (z0 + piece_height_of(&p.piece_type)) * LAYER_IN_STUDS;
+        let avec_tenons = a_tenons_dessus(&p.piece_type);
+        let v1 = v_corps
+            + if avec_tenons {
+                STUD_HEIGHT_LAYERS * LAYER_IN_STUDS
+            } else {
+                0.0
+            };
+        let (u0, u1, prof, tenons) = match vue {
+            VueOrtho::Face => (
+                p.x as f32,
+                (p.x + w) as f32,
+                p.y as f32,
+                (0..w).map(|i| p.x as f32 + i as f32 + 0.5).collect(),
+            ),
+            VueOrtho::Gauche => (
+                -(p.y + h) as f32,
+                -(p.y as f32),
+                p.x as f32,
+                (0..h).map(|j| -(p.y as f32 + j as f32 + 0.5)).collect(),
+            ),
+            VueOrtho::Droite => (
+                p.y as f32,
+                (p.y + h) as f32,
+                -(p.x as f32),
+                (0..h).map(|j| p.y as f32 + j as f32 + 0.5).collect(),
+            ),
+        };
+        liste.push(PieceProj {
+            u0,
+            u1,
+            v0,
+            v1,
+            v_corps,
+            prof,
+            couleur: hex_to_color32(color_hex(&p.color)),
+            tenons: if avec_tenons { tenons } else { Vec::new() },
+        });
+    }
+    liste.sort_by(|a, b| b.prof.total_cmp(&a.prof).then(a.v0.total_cmp(&b.v0)));
+    liste
+}
+
+/// Une pièce projetée est-elle entièrement cachée par une pièce strictement
+/// plus proche dont le contour la contient ? (approximation des arêtes
+/// cachées, suffisante pour un dessin technique d'atelier).
+fn est_cachee(liste: &[PieceProj], i: usize) -> bool {
+    let a = &liste[i];
+    liste.iter().enumerate().any(|(j, b)| {
+        j != i
+            && b.prof < a.prof - 0.001
+            && b.u0 <= a.u0 + 0.01
+            && b.u1 >= a.u1 - 0.01
+            && b.v0 <= a.v0 + 0.01
+            && b.v1 >= a.v1 - 0.01
+    })
+}
+
+/// Éclaircit une couleur vers le blanc (part = 0..1) : remplissages
+/// pastel des vues techniques.
+fn eclaircir(c: Color32, part: f32) -> Color32 {
+    let f = |v: u8| (v as f32 + (255.0 - v as f32) * part).round() as u8;
+    Color32::from_rgb(f(c.r()), f(c.g()), f(c.b()))
+}
+
+/// Ligne pointillée (arêtes cachées) entre deux points écran.
+fn ligne_pointillee(painter: &egui::Painter, a: Pos2, b: Pos2, stylo: Stroke) {
+    let d = b - a;
+    let len = d.length();
+    if len < 1.0 {
+        return;
+    }
+    let dir = d / len;
+    let (dash, gap) = (5.0_f32, 3.0_f32);
+    let mut t = 0.0_f32;
+    while t < len {
+        let t2 = (t + dash).min(len);
+        painter.line_segment([a + dir * t, a + dir * t2], stylo);
+        t = t2 + gap;
+    }
+}
+
+/// Cote style dessin technique entre deux points écran `a` et `b` :
+/// lignes d'attache, ligne de cote décalée de `deport` pixels le long de
+/// la perpendiculaire (−d.y, d.x), flèches pleines aux deux extrémités et
+/// texte centré (horizontal) sur pastille de fond.
+fn draw_cote(
+    painter: &egui::Painter,
+    a: Pos2,
+    b: Pos2,
+    deport: f32,
+    texte: &str,
+    col: Color32,
+    fond: Color32,
+) {
+    let d = b - a;
+    let len = d.length();
+    if len < 2.0 || deport.abs() < 1.0 {
+        return;
+    }
+    let dir = d / len;
+    let perp = egui::vec2(-dir.y, dir.x);
+    let a2 = a + perp * deport;
+    let b2 = b + perp * deport;
+    let stylo = Stroke::new(1.0_f32, col);
+    let signe = deport.signum();
+    // lignes d'attache : petit jeu près de la pièce, dépassement après la cote
+    painter.line_segment([a + perp * (signe * 2.0), a2 + perp * (signe * 4.0)], stylo);
+    painter.line_segment([b + perp * (signe * 2.0), b2 + perp * (signe * 4.0)], stylo);
+    // ligne de cote
+    painter.line_segment([a2, b2], stylo);
+    // flèches : triangles pleins dont la pointe touche la ligne d'attache
+    let fleche = |pointe: Pos2, vers_interieur: egui::Vec2| {
+        let base = pointe + vers_interieur * 7.0;
+        painter.add(egui::Shape::convex_polygon(
+            vec![pointe, base + perp * 2.2, base - perp * 2.2],
+            col,
+            Stroke::NONE,
+        ));
+    };
+    fleche(a2, dir);
+    fleche(b2, -dir);
+    // texte centré sur pastille de fond ; pivoté à 90° pour les cotes
+    // verticales (convention dessin technique : lecture de bas en haut)
+    let galley = painter.layout(
+        texte.to_string(),
+        egui::FontId::proportional(11.0),
+        col,
+        f32::INFINITY,
+    );
+    let milieu = a2 + (b2 - a2) / 2.0;
+    let gsz = galley.size();
+    if dir.y.abs() > dir.x.abs() {
+        // cote verticale : texte pivoté de −90° centré sur le milieu
+        let angle = -std::f32::consts::FRAC_PI_2;
+        let pos = milieu
+            - egui::emath::Rot2::from_angle(angle) * egui::vec2(gsz.x / 2.0, gsz.y / 2.0);
+        // empreinte tournée : largeur et hauteur échangées
+        let pastille =
+            egui::Rect::from_center_size(milieu, egui::vec2(gsz.y + 2.0, gsz.x + 6.0));
+        painter.rect_filled(pastille, egui::CornerRadius::ZERO, fond);
+        let mut forme = egui::epaint::TextShape::new(pos, galley, col);
+        forme.angle = angle;
+        painter.add(egui::Shape::Text(forme));
+    } else {
+        let pastille =
+            egui::Rect::from_center_size(milieu, gsz + egui::vec2(6.0, 2.0));
+        painter.rect_filled(pastille, egui::CornerRadius::ZERO, fond);
+        painter.text(
+            milieu,
+            egui::Align2::CENTER_CENTER,
+            texte,
+            egui::FontId::proportional(11.0),
+            col,
+        );
+    }
+}
+
+/// Texte d'une cote horizontale en tenons (1 tenon = 8 mm), avec accord.
+fn texte_cote_tenons(n: i32) -> String {
+    format!(
+        "{} tenon{} — {} mm",
+        n,
+        if n > 1 { "s" } else { "" },
+        n * 8
+    )
+}
+
+/// Texte de la cote verticale : hauteur en briques (9,6 mm) et en mm.
+fn texte_cote_hauteur(z1_briques: f32) -> String {
+    let mm = z1_briques * 9.6;
+    let mm_txt = if (mm - mm.round()).abs() < 0.05 {
+        format!("{:.0}", mm)
+    } else {
+        format!("{:.1}", mm)
+    }
+    .replace('.', ",");
+    let b = z1_briques.round() as i32;
+    if (z1_briques - z1_briques.round()).abs() < 0.01 && z1_briques >= 0.999 {
+        format!(
+            "{} brique{} — {} mm",
+            b,
+            if b > 1 { "s" } else { "" },
+            mm_txt
+        )
+    } else {
+        format!("{} mm", mm_txt)
+    }
+}
+
+/// Vue de dessus technique d'une pièce (page Création) : contour projeté
+/// dans le plan (x, y) — emprise tournée selon `rot` —, tenons en cercles,
+/// contours spécifiques par kind (ellipse, engrenage, axe, pin, crémaillère,
+/// rampe de pente), et cotes largeur/profondeur en tenons. Style dessin
+/// technique : fond clair, traits sombres.
+fn draw_vue_dessus_piece(
+    ui: &mut egui::Ui,
+    rect: egui::Rect,
+    piece_name: &str,
+    couleur: Color32,
+    rot: i32,
+) {
+    let painter = ui.painter().with_clip_rect(rect);
+    let zero = egui::CornerRadius::ZERO;
+    let fond = FOND_TECHNIQUE;
+    let encre = Color32::from_rgb(0x33, 0x33, 0x33);
+    fond_vue_technique(&painter, rect);
+    painter.text(
+        rect.left_top() + egui::vec2(10.0, 7.0),
+        egui::Align2::LEFT_TOP,
+        "DESSUS",
+        egui::FontId::proportional(13.0),
+        encre,
+    );
+
+    let (w, h, kind) = piece_dims(piece_name, rot);
+    // zone utile (hors titre et cotes), mêmes marges que les autres vues
+    let zone = egui::Rect::from_min_max(
+        rect.left_top() + egui::vec2(56.0, 28.0),
+        rect.right_bottom() - egui::vec2(20.0, 52.0),
+    );
+    let cell = (zone.width() / w as f32)
+        .min(zone.height() / h as f32)
+        .clamp(4.0, 64.0);
+    // origine = coin haut-gauche de l'emprise tournée (x → droite, y → bas)
+    let ox = zone.center().x - w as f32 * cell / 2.0;
+    let oy = zone.center().y - h as f32 * cell / 2.0;
+    let sx = |x: f32| ox + x * cell;
+    let sy = |y: f32| oy + y * cell;
+    let remplir = eclaircir(couleur, 0.55);
+    let stylo = Stroke::new(1.5_f32, encre);
+    let stylo_fin = Stroke::new(1.0_f32, encre);
+    let stud_r = cell * STUD_RADIUS_STUDS;
+    // mapping local (non tourné) → emprise tournée, pour les kinds asymétriques
+    let d = piece_def(piece_name);
+    let (wl, hl) = d.map(|d| (d.w as f32, d.h as f32)).unwrap_or((w as f32, h as f32));
+    let local = |lx: f32, ly: f32| {
+        let (bx, by) = rot_map(rot, wl, hl, lx, ly);
+        egui::pos2(sx(bx), sy(by))
+    };
+
+    match kind {
+        Kind::Round | Kind::RoundPlate => {
+            // cylindre vu de dessus : ellipse inscrite dans l'emprise
+            let ccx = sx(w as f32 / 2.0);
+            let ccy = sy(h as f32 / 2.0);
+            let ra = (w as f32 * cell / 2.0 - 2.0).max(2.0);
+            let rb = (h as f32 * cell / 2.0 - 2.0).max(2.0);
+            let ellipse: Vec<Pos2> = (0..32)
+                .map(|i| {
+                    let t = i as f32 / 32.0 * std::f32::consts::TAU;
+                    egui::pos2(ccx + ra * t.cos(), ccy + rb * t.sin())
+                })
+                .collect();
+            painter.add(egui::Shape::convex_polygon(ellipse, remplir, stylo));
+            if is_tire(piece_name) {
+                // pneu : trou central (anneau)
+                let inner: Vec<Pos2> = (0..32)
+                    .map(|i| {
+                        let t = i as f32 / 32.0 * std::f32::consts::TAU;
+                        egui::pos2(ccx + ra * 0.55 * t.cos(), ccy + rb * 0.55 * t.sin())
+                    })
+                    .collect();
+                painter.add(egui::Shape::convex_polygon(inner, fond, stylo_fin));
+            } else if a_tenons_dessus(piece_name) {
+                // tenon central
+                painter.circle(egui::pos2(ccx, ccy), stud_r, remplir, stylo_fin);
+            }
+        }
+        Kind::Gear => {
+            // engrenage vu de dessus : contour denté, moyeu, croix d'axe, trous
+            let g = gear_geom(w.max(1));
+            let ccx = sx(w as f32 / 2.0);
+            let ccy = sy(h as f32 / 2.0);
+            // mise à l'échelle pour que les dents tiennent dans l'emprise
+            let sc = cell * w as f32 / (2.0 * g.r_tip);
+            let pts: Vec<Pos2> = gear_outline(&g)
+                .iter()
+                .map(|(px, py)| egui::pos2(ccx + px * sc, ccy + py * sc))
+                .collect();
+            painter.add(egui::Shape::convex_polygon(pts, remplir, stylo));
+            for (dx, dy, r) in gear_lightening_holes(w.max(1)) {
+                painter.circle(
+                    egui::pos2(ccx + dx * sc, ccy + dy * sc),
+                    (r * sc).max(1.0),
+                    fond,
+                    stylo_fin,
+                );
+            }
+            painter.circle(egui::pos2(ccx, ccy), g.r_hub * sc, remplir, stylo_fin);
+            let cross: Vec<Pos2> = axle_cross(0.09, 0.28)
+                .iter()
+                .map(|(px, py)| egui::pos2(ccx + px * sc, ccy + py * sc))
+                .collect();
+            painter.add(egui::Shape::convex_polygon(cross, encre, Stroke::NONE));
+        }
+        Kind::Axle => {
+            // tige Technic vue de dessus : baguette le long du grand axe + croix
+            let (diam, _stop) = axle_spec(piece_name);
+            let demi = diam / 2.0;
+            let corners = [
+                local(wl / 2.0 - demi, 0.0),
+                local(wl / 2.0 + demi, 0.0),
+                local(wl / 2.0 + demi, hl),
+                local(wl / 2.0 - demi, hl),
+            ];
+            painter.add(egui::Shape::convex_polygon(corners.to_vec(), remplir, stylo));
+            let cc = local(wl / 2.0, hl / 2.0);
+            let cross: Vec<Pos2> = axle_cross(0.09, 0.28)
+                .iter()
+                .map(|(px, py)| egui::pos2(cc.x + px * cell, cc.y + py * cell))
+                .collect();
+            painter.add(egui::Shape::convex_polygon(cross, encre, Stroke::NONE));
+        }
+        Kind::Pin => {
+            // pin à friction vu de dessus : tige + tête à une extrémité
+            let corners = [
+                local(wl / 2.0 - PIN_SHAFT_R, 0.0),
+                local(wl / 2.0 + PIN_SHAFT_R, 0.0),
+                local(wl / 2.0 + PIN_SHAFT_R, hl),
+                local(wl / 2.0 - PIN_SHAFT_R, hl),
+            ];
+            painter.add(egui::Shape::convex_polygon(corners.to_vec(), remplir, stylo));
+            let tete = local(wl / 2.0, 0.0);
+            painter.circle(tete, PIN_HEAD_R * cell, remplir, stylo);
+        }
+        Kind::Rack => {
+            // crémaillière vue de dessus : barre + dents traversantes
+            let corners = [
+                local(0.0, 0.0),
+                local(wl, 0.0),
+                local(wl, hl),
+                local(0.0, hl),
+            ];
+            painter.add(egui::Shape::convex_polygon(corners.to_vec(), remplir, stylo));
+            for y in rack_teeth(hl) {
+                painter.line_segment([local(0.0, y), local(wl, y)], stylo_fin);
+            }
+        }
+        _ => {
+            // pièce rectangulaire : emprise tournée + tenons en cercles
+            let r = egui::Rect::from_min_max(
+                egui::pos2(sx(0.0), sy(0.0)),
+                egui::pos2(sx(w as f32), sy(h as f32)),
+            );
+            painter.rect_filled(r, zero, remplir);
+            painter.rect_stroke(r, zero, stylo, egui::StrokeKind::Middle);
+            if kind == Kind::Slope || kind == Kind::SlopeInv {
+                // stylo marquant le début de la rampe (à 1 stud du bord arrière)
+                let t = 1.0_f32.min(hl);
+                painter.line_segment([local(0.0, t), local(wl, t)], stylo_fin);
+            }
+            if kind == Kind::Headlight {
+                // phare : trou circulaire central (pas de tenon)
+                painter.circle(
+                    egui::pos2(sx(w as f32 / 2.0), sy(h as f32 / 2.0)),
+                    (0.2 * w.min(h) as f32 * cell).max(2.0),
+                    fond,
+                    stylo_fin,
+                );
+            } else if a_tenons_dessus(piece_name) {
+                for ix in 0..w {
+                    for iy in 0..h {
+                        let cc = egui::pos2(sx(ix as f32 + 0.5), sy(iy as f32 + 0.5));
+                        painter.circle(cc, stud_r, remplir, stylo_fin);
+                        if kind == Kind::Technic {
+                            // tenons creux : trou central
+                            painter.circle_filled(cc, stud_r * 0.5, fond);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // cotes : largeur (x) sous la vue, profondeur (y) à gauche
+    draw_cote(
+        &painter,
+        egui::pos2(sx(0.0), sy(h as f32)),
+        egui::pos2(sx(w as f32), sy(h as f32)),
+        (rect.bottom() - 24.0) - sy(h as f32),
+        &texte_cote_tenons(w),
+        encre,
+        fond,
+    );
+    draw_cote(
+        &painter,
+        egui::pos2(sx(0.0), sy(0.0)),
+        egui::pos2(sx(0.0), sy(h as f32)),
+        sx(0.0) - (rect.left() + 30.0),
+        &texte_cote_tenons(h),
+        encre,
+        fond,
+    );
+}
+
+/// Dessine une vue orthographique projetée style dessin technique :
+/// fond clair, contours sombres, tenons en relief sur le dessus des
+/// pièces, arêtes cachées en pointillés, ligne de sol et cotes
+/// (largeur/profondeur en tenons, hauteur en briques et mm).
+fn draw_vue_ortho(
+    ui: &mut egui::Ui,
+    rect: egui::Rect,
+    vue: VueOrtho,
+    titre: &str,
+    model: &[Placement],
+    emprise: Option<EmpriseModele>,
+    cell: f32,
+) {
+    let painter = ui.painter().with_clip_rect(rect);
+    let zero = egui::CornerRadius::ZERO;
+    let fond = FOND_TECHNIQUE;
+    let encre = Color32::from_rgb(0x33, 0x33, 0x33);
+    fond_vue_technique(&painter, rect);
+    painter.text(
+        rect.left_top() + egui::vec2(10.0, 7.0),
+        egui::Align2::LEFT_TOP,
+        titre,
+        egui::FontId::proportional(13.0),
+        encre,
+    );
+
+    let Some(e) = emprise else {
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "Modèle vide",
+            egui::FontId::proportional(12.0),
+            Color32::from_rgb(0x88, 0x88, 0x88),
+        );
+        return;
+    };
+
+    // zone de dessin utile (hors titre et cotes)
+    let zone = egui::Rect::from_min_max(
+        rect.left_top() + egui::vec2(56.0, 28.0),
+        rect.right_bottom() - egui::vec2(20.0, 52.0),
+    );
+    let pieces = projeter_pieces(model, vue);
+    let u_min = pieces.iter().map(|p| p.u0).fold(f32::INFINITY, f32::min);
+    let u_max = pieces
+        .iter()
+        .map(|p| p.u1)
+        .fold(f32::NEG_INFINITY, f32::max);
+    let v_max = e.hauteur_studs();
+    let larg_px = (u_max - u_min) * cell;
+    let haut_px = v_max * cell;
+    let cx = zone.center().x;
+    let cy = zone.center().y;
+    let sx = |u: f32| cx - larg_px / 2.0 + (u - u_min) * cell;
+    let sy = |v: f32| cy + haut_px / 2.0 - v * cell;
+
+    // ligne de sol (z = 0)
+    painter.line_segment(
+        [
+            egui::pos2(sx(u_min) - 8.0, sy(0.0)),
+            egui::pos2(sx(u_max) + 8.0, sy(0.0)),
+        ],
+        Stroke::new(1.5_f32, encre),
+    );
+
+    // pièces : du plus lointain au plus proche (le proche recouvre le loin)
+    for p in &pieces {
+        let corps = egui::Rect::from_min_max(
+            egui::pos2(sx(p.u0), sy(p.v_corps)),
+            egui::pos2(sx(p.u1), sy(p.v0)),
+        );
+        let remplir = eclaircir(p.couleur, 0.55);
+        painter.rect_filled(corps, zero, remplir);
+        painter.rect_stroke(corps, zero, Stroke::new(1.5_f32, encre), egui::StrokeKind::Middle);
+        // tenons du dessus : petits rectangles au-dessus du corps
+        for &uc in &p.tenons {
+            let tenon = egui::Rect::from_min_max(
+                egui::pos2(sx(uc - STUD_RADIUS_STUDS), sy(p.v1)),
+                egui::pos2(sx(uc + STUD_RADIUS_STUDS), sy(p.v_corps)),
+            );
+            painter.rect_filled(tenon, zero, remplir);
+            painter.rect_stroke(tenon, zero, Stroke::new(1.0_f32, encre), egui::StrokeKind::Middle);
+        }
+    }
+
+    // arêtes cachées : contours pointillés par-dessus tout
+    let pointille = Stroke::new(1.0_f32, Color32::from_rgb(0x77, 0x77, 0x77));
+    for (i, p) in pieces.iter().enumerate() {
+        if est_cachee(&pieces, i) {
+            let r = egui::Rect::from_min_max(
+                egui::pos2(sx(p.u0), sy(p.v_corps)),
+                egui::pos2(sx(p.u1), sy(p.v0)),
+            );
+            ligne_pointillee(&painter, r.left_top(), r.right_top(), pointille);
+            ligne_pointillee(&painter, r.right_top(), r.right_bottom(), pointille);
+            ligne_pointillee(&painter, r.right_bottom(), r.left_bottom(), pointille);
+            ligne_pointillee(&painter, r.left_bottom(), r.left_top(), pointille);
+        }
+    }
+
+    // cote horizontale sous la vue : largeur (FACE) ou profondeur (côtés)
+    let n = (u_max - u_min).round() as i32;
+    draw_cote(
+        &painter,
+        egui::pos2(sx(u_min), sy(0.0)),
+        egui::pos2(sx(u_max), sy(0.0)),
+        (rect.bottom() - 24.0) - sy(0.0),
+        &texte_cote_tenons(n),
+        encre,
+        fond,
+    );
+    // cote verticale à gauche : hauteur totale (tenons compris)
+    draw_cote(
+        &painter,
+        egui::pos2(sx(u_min), sy(0.0)),
+        egui::pos2(sx(u_min), sy(v_max)),
+        (rect.left() + 30.0) - sx(u_min),
+        &texte_cote_hauteur(e.z1),
+        encre,
+        fond,
+    );
 }
 
 /// Vue de dessus (ou de face) d'un engrenage : contour denté, trous
@@ -4334,7 +5049,7 @@ impl eframe::App for LegoApp {
                                     let rot_fill = if self.tool == Tool::Rotate { bl(BL_GREEN) } else { idle };
                                     if ui
                                         .add_sized([105.0, 34.0], egui::Button::new("🔄 Pivoter").fill(rot_fill))
-                                        .on_hover_text("Clic sur une pièce posée : +90° (0→90→180→270→0) · clic sur une case vide : +90° sur l'orientation de la prochaine pièce à poser")
+                                        .on_hover_text("Clic sur une pièce posée : +90° (rotation conservée pour la prochaine pièce) · clic sur une case vide : +90° sur l'orientation de la prochaine pièce à poser")
                                         .clicked()
                                     {
                                         self.tool = Tool::Rotate;
@@ -4364,7 +5079,7 @@ impl eframe::App for LegoApp {
                             if self.tool == Tool::Rotate {
                                 ui.label(
                                     egui::RichText::new(
-                                        "Pivoter : clic sur une pièce posée → +90° ; clic sur une case vide → +90° sur l'orientation de la prochaine pièce à poser.",
+                                        "Pivoter : clic sur une pièce posée → +90° (rotation conservée pour la prochaine pièce) ; clic sur une case vide → +90° sur l'orientation de la prochaine pièce.",
                                     )
                                     .small()
                                     .italics(),
@@ -5591,8 +6306,8 @@ fn show_brick_3d_preview(
     rot: i32,
 ) {
     let painter = ui.painter_at(rect);
-    let zero = egui::CornerRadius::ZERO;
-    painter.rect_filled(rect, zero, bl(BL_BLACK));
+    // même fond clair que les 4 vues techniques, sur toute la surface
+    fond_vue_technique(&painter, rect);
     let (w, h, _) = piece_dims(piece_name, rot);
     let bh = piece_height_of(piece_name);
     let ztop = bh + STUD_HEIGHT_LAYERS;

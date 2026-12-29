@@ -1315,6 +1315,9 @@ struct LegoApp {
     color_idx: usize,
     rot: i32,
     layer: i32,
+    /// Pièce mise en évidence depuis l'inventaire (indice dans le modèle) :
+    /// contour jaune dans la vue 2D, effacé au prochain clic sur la grille.
+    focus: Option<usize>,
     /// Pièce en cours de déplacement : (id, décalage x, décalage y du clic
     /// de saisie par rapport à l'origine de la pièce).
     moving: Option<(String, i32, i32)>,
@@ -1382,6 +1385,7 @@ impl LegoApp {
             color_idx: 0, // Rouge
             rot: 0,
             layer: 0,
+            focus: None,
             moving: None,
             view_3d: false,
             board_angle: 0.0,
@@ -2473,6 +2477,28 @@ impl LegoApp {
             );
         }
 
+        // pièce focus (cliquée dans l'inventaire) : contour jaune épais
+        // par-dessus le dessin, tant qu'elle est sur une couche visible
+        if let Some(idx) = self.focus {
+            if let Some(p) = self.model.get(idx) {
+                if p.z3() <= self.layer {
+                    let (w, h, _) = piece_dims(&p.piece_type, p.rot);
+                    let x0 = origin.x + p.x as f32 * cell;
+                    let y0 = origin.y + p.y as f32 * cell;
+                    let corners = piece_corners(x0, y0, w, h, cell, center, ang);
+                    painter.add(egui::Shape::convex_polygon(
+                        corners.clone(),
+                        Color32::TRANSPARENT,
+                        Stroke::new(3.0_f32, bl(BL_YELLOW)),
+                    ));
+                    // petits repères aux coins pour bien voir le contour
+                    for c in &corners {
+                        painter.circle_filled(*c, 3.0_f32, bl(BL_YELLOW));
+                    }
+                }
+            }
+        }
+
         // transformation inverse : écran -> cellule de la grille
         let to_grid = |pos: Pos2| -> Option<(i32, i32)> {
             let un = rotate_pt(pos, center, -ang);
@@ -2614,6 +2640,8 @@ impl LegoApp {
 
         // clic : pose ou retrait instantané
         if response.clicked() {
+            // un clic sur la grille efface le focus inventaire
+            self.focus = None;
             if let Some(pos) = response.interact_pointer_pos() {
                 if let Some((gx, gy)) = to_grid(pos) {
                     self.click_cell(gx, gy);
@@ -5970,15 +5998,26 @@ impl eframe::App for LegoApp {
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.label(egui::RichText::new("📚 Couche").strong());
+                            // navigation par pas de 1/3 de brique (1 plaque) :
+                            // boutons − / +, sans curseur
                             ui.scope(|ui| {
                                 ui.style_mut().visuals.widgets.inactive.bg_fill = bl(BL_DBG);
                                 ui.style_mut().visuals.widgets.hovered.bg_fill = bl(BL_YELLOW);
                                 ui.style_mut().visuals.widgets.active.bg_fill = bl(BL_YELLOW);
-                                ui.add_sized(
-                                    [90.0, 22.0],
-                                    egui::Slider::new(&mut self.layer, 0..=n_layers)
-                                        .show_value(false),
-                                );
+                                if ui
+                                    .add_sized([26.0, 22.0], egui::Button::new("−"))
+                                    .on_hover_text("Couche précédente (pas de 1/3)")
+                                    .clicked()
+                                {
+                                    self.layer = (self.layer - 1).max(0);
+                                }
+                                if ui
+                                    .add_sized([26.0, 22.0], egui::Button::new("+"))
+                                    .on_hover_text("Couche suivante (pas de 1/3)")
+                                    .clicked()
+                                {
+                                    self.layer += 1;
+                                }
                             });
                             ui.label(format!(
                                 "{} / {}",
@@ -6606,14 +6645,49 @@ impl eframe::App for LegoApp {
                                         ui.strong("Position");
                                         ui.strong("Couche");
                                         ui.end_row();
-                                        let mut sorted: Vec<&Placement> =
-                                            self.model.iter().collect();
-                                        sorted.sort_by_key(|p| (p.z3(), p.y, p.x));
-                                        for p in sorted {
-                                            ui.label(&p.piece_type);
-                                            ui.label(&p.color);
-                                            ui.label(format!("{},{}", p.x, p.y));
-                                            ui.label(format_layer(p.z3()));
+                                        // copie possédée (pour pouvoir muter self
+                                        // pendant la boucle) : (idx, nom, couleur,
+                                        // x, y, z3)
+                                        let mut sorted: Vec<(usize, String, String, i32, i32, i32)> =
+                                            self.model
+                                                .iter()
+                                                .enumerate()
+                                                .map(|(i, p)| {
+                                                    (
+                                                        i,
+                                                        p.piece_type.clone(),
+                                                        p.color.clone(),
+                                                        p.x,
+                                                        p.y,
+                                                        p.z3(),
+                                                    )
+                                                })
+                                                .collect();
+                                        sorted.sort_by_key(|t| (t.5, t.4, t.3));
+                                        for (idx, nom, couleur, px, py, z3) in sorted {
+                                            // ligne cliquable : montre la pièce
+                                            // dans la vue 2D (couche active +
+                                            // contour jaune de repérage)
+                                            let sel = self.focus == Some(idx);
+                                            let mut clicked = false;
+                                            clicked |= ui
+                                                .selectable_label(sel, &nom)
+                                                .on_hover_text(
+                                                    "Cliquez pour montrer cette pièce dans la vue 2D",
+                                                )
+                                                .clicked();
+                                            clicked |= ui.selectable_label(sel, &couleur).clicked();
+                                            clicked |= ui
+                                                .selectable_label(sel, format!("{},{}", px, py))
+                                                .clicked();
+                                            clicked |= ui
+                                                .selectable_label(sel, format_layer(z3))
+                                                .clicked();
+                                            if clicked {
+                                                self.focus = Some(idx);
+                                                self.layer = z3; // la vue suit la couche
+                                                self.view_3d = false; // et passe en 2D
+                                            }
                                             ui.end_row();
                                         }
                                     });

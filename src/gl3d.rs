@@ -18,12 +18,12 @@ use glow::HasContext;
 
 use crate::lego_builder::{
     axle_cross, axle_spec, color_hex, gear_geom, gear_lightening_holes, gear_outline, hole_positions,
-    is_tire, piece_def, piece_dims, piece_height_of, piece_smooth, pin_profile, rack_teeth, wheel_holes,
-    norm_rot, rot_normal, wheel_outline, Kind, Placement, GRID_H, GRID_W, LAYER_IN_STUDS, PIN_HEAD_R, PIN_TIP_R,
-    RACK_TOOTH_H, RACK_TOOTH_LEAN, RACK_TOOTH_T,
+    is_tire, piece_def, piece_dims, piece_height_of, piece_smooth, pin_profile, rack_teeth, slope_angle_of,
+    wheel_holes, norm_rot, rot_normal, wheel_outline, Kind, Placement, GRID_H, GRID_W, LAYER_IN_STUDS,
+    PIN_HEAD_R, PIN_TIP_R, RACK_TOOTH_H, RACK_TOOTH_LEAN, RACK_TOOTH_T,
 };
 use crate::{
-    hex_to_color32, slope_map, BL_LBG, ISO_B, ISO_D, SLOPE_LIP, SLOPE_MAX_DROP,
+    hex_to_color32, slope_drop, slope_map, BL_LBG, ISO_B, ISO_D,
     STUD_HEIGHT_LAYERS, STUD_RADIUS_STUDS, STUD_SEGMENTS, VIEW_Z,
 };
 
@@ -402,7 +402,7 @@ fn add_slope(mb: &mut MeshBuilder, p: &Placement, wl: i32, hl: i32, z0: f32, z1:
     let t = 1.0_f32.min(hl as f32);
     let bh = z1 - z0;
     let run = (hl as f32 - t).max(0.0);
-    let drop = bh * (1.0 - SLOPE_LIP).min(run * SLOPE_MAX_DROP);
+    let drop = slope_drop(bh, run, slope_angle_of(&p.piece_type));
     let z_lip = z1 - drop;
     let wlf = wl as f32;
     let hlf = hl as f32;

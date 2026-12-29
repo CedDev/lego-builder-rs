@@ -245,9 +245,13 @@ fn strip_height_suffix(name: &str) -> Option<(&str, f32)> {
 }
 
 /// Hauteur d'une pièce en briques (1,0 = 1 brique) : suffixe « h<N> » du nom
-/// s'il est présent, sinon hauteur par défaut du kind.
+/// s'il est présent (après retrait du suffixe d'angle « a<N> »), sinon
+/// hauteur par défaut du kind.
 pub fn piece_height_of(piece_type: &str) -> f32 {
-    if let Some((_, h)) = strip_height_suffix(piece_type) {
+    let name = strip_angle_suffix(piece_type)
+        .map(|(n, _)| n)
+        .unwrap_or(piece_type);
+    if let Some((_, h)) = strip_height_suffix(name) {
         return h;
     }
     piece_def(piece_type)
@@ -268,9 +272,47 @@ pub fn format_height_suffix(h: f32) -> String {
     }
 }
 
+/// Angle de rampe par défaut des pentes (°) : tan(32°) / 1,2 ≈ 0,521,
+/// lhistorique SLOPE_MAX_DROP.
+pub const SLOPE_ANGLE_DEFAULT: f32 = 32.0;
+
+/// Suffixe « a<N> » (angle de rampe en degrés) : parse le dernier token.
+fn strip_angle_suffix(name: &str) -> Option<(&str, f32)> {
+    let (head, suffix) = name.rsplit_once(' ')?;
+    let num = suffix.strip_prefix('a')?;
+    let a: f32 = num.parse().ok()?;
+    if !(15.0..=85.0).contains(&a) {
+        return None;
+    }
+    Some((head, a))
+}
+
+/// Angle de rampe d'une pente (°) : suffixe « a<N> » du nom s'il est
+/// présent, sinon 32° (comportement historique).
+pub fn slope_angle_of(piece_type: &str) -> f32 {
+    strip_angle_suffix(piece_type)
+        .map(|(_, a)| a)
+        .unwrap_or(SLOPE_ANGLE_DEFAULT)
+}
+
+/// Suffixe « a<N> » à ajouter à un nom de pente pour un angle différent de
+/// 32° (chaîne vide sinon, afin de préserver les noms existants).
+pub fn format_angle_suffix(angle: f32) -> String {
+    if (angle - SLOPE_ANGLE_DEFAULT).abs() < 0.5 {
+        return String::new();
+    }
+    format!(" a{}", angle.round() as i32)
+}
+
 /// Parse un nom de pièce à taille libre du type « Brique 3x5 ».
 /// Permet de saisir des dimensions arbitraires (1 à 32 studs, taille de la grille).
 fn parse_piece_name(name: &str) -> Option<PieceDef> {
+    // suffixes optionnels en fin de nom : « … a65 » (angle de rampe) puis
+    // « … h2 » (hauteur) — lus aussi via slope_angle_of / piece_height_of
+    let name = match strip_angle_suffix(name) {
+        Some((n, _)) => n,
+        None => name,
+    };
     // suffixe de hauteur optionnel : « Pente 2x3 h2 » (lu via piece_height_of)
     let name = match strip_height_suffix(name) {
         Some((n, _)) => n,
@@ -2009,5 +2051,29 @@ mod tests {
         assert_eq!(n, "Pente inversée 2x2 h2.5");
         assert_eq!(piece_height_of(&n), 2.5);
         assert_eq!(piece_dims(&n, 0), (2, 2, Kind::SlopeInv));
+    }
+
+    #[test]
+    fn test_slope_angle_suffix() {
+        // défaut 32° sans suffixe
+        assert_eq!(slope_angle_of("Sloped Brick 2x2"), 32.0);
+        assert_eq!(slope_angle_of("Pente 1x2 h3"), 32.0);
+        assert_eq!(slope_angle_of("Brique 2x4"), 32.0);
+        // suffixe « a<N> » seul ou après le suffixe de hauteur
+        assert_eq!(slope_angle_of("Pente 1x2 a65"), 65.0);
+        assert_eq!(slope_angle_of("Pente 1x2 h3 a65"), 65.0);
+        assert_eq!(slope_angle_of("Pente inversée 2x2 a70"), 70.0);
+        // hors plage -> suffixe ignoré (défaut)
+        assert_eq!(slope_angle_of("Pente 1x2 a120"), 32.0);
+        // formatage (vide pour 32° : noms existants préservés)
+        assert_eq!(format_angle_suffix(32.0), "");
+        assert_eq!(format_angle_suffix(65.0), " a65");
+        // aller-retour nom -> angle + hauteur -> nom
+        let n = format!("Pente 1x2{}{}", format_height_suffix(3.0), format_angle_suffix(65.0));
+        assert_eq!(n, "Pente 1x2 h3 a65");
+        assert_eq!(slope_angle_of(&n), 65.0);
+        assert_eq!(piece_height_of(&n), 3.0);
+        assert_eq!(piece_dims(&n, 0), (1, 2, Kind::Slope));
+        assert!(piece_def(&n).is_some());
     }
 }

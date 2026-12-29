@@ -23,10 +23,15 @@ const STUD_SEGMENTS: usize = 12;
 const ISO_B: f32 = 0.306;
 const ISO_D: f32 = 0.52;
 const VIEW_Z: f32 = 2.0 * ISO_B / ISO_D;
-/// Dénivellation max d'une rampe de pente par stud de longueur, en couches
-/// (tan 32° / 1,2) : plafonne l'angle des rampes pour qu'elles restent
-/// visibles sous la caméra (élévation 45°) à tous les angles de plateau.
-const SLOPE_MAX_DROP: f32 = 0.521;
+/// Lèvre avant d'une pente : 1,6 mm / 9,6 mm (1 couche = 1 brique) = 1/6.
+pub const SLOPE_LIP: f32 = 1.0 / 6.0;
+
+/// Descente de la rampe d'une pente (en briques) : plafonnée par la lèvre
+/// (1/6 de la hauteur) et par l'angle de rampe (tan(angle)/1,2 par stud de
+/// course). À 32° et bh = 1, identique à lhistorique SLOPE_MAX_DROP.
+pub fn slope_drop(bh: f32, run: f32, angle_deg: f32) -> f32 {
+    (bh * (1.0 - SLOPE_LIP)).min(run * angle_deg.to_radians().tan() / LAYER_IN_STUDS)
+}
 
 // ----- Palette BrickLink (guide des couleurs) -----
 const BL_RED: &str = "#D82424"; // Red
@@ -146,11 +151,8 @@ fn slope_map(x: i32, y: i32, prot: i32, wl: i32, hl: i32, lx: f32, ly: f32) -> (
     (x as f32 + ox, y as f32 + oy)
 }
 
-/// Lèvre avant d'une pente : 1,6 mm / 9,6 mm (1 couche = 1 brique) = 1/6,
-/// sauf si la dénivellation est plafonnée (SLOPE_MAX_DROP) pour les rampes
-/// courtes. Sans plafond : rampe de 2 studs (16 mm) et dénivellation de 8 mm
-/// → angle 26,565° (pente 2x3) ; 1 stud de rampe → 45° (plafonné à 32°).
-pub const SLOPE_LIP: f32 = 1.0 / 6.0;
+/// Lèvre avant d'une pente : 1,6 mm / 9,6 mm (1 couche = 1 brique) = 1/6
+/// (définie plus haut, près de slope_drop).
 
 /// Faces 3D d'une pente : (normale, polygone) en coordonnées plateau.
 /// Géométrie locale (d'après le plan « Sloped Bricks ») : dos vertical en y=0,
@@ -172,7 +174,7 @@ fn slope_faces_3d(
     // dénivellation proportionnelle à la hauteur : la forme de la pente
     // 1 brique est mise à l'échelle verticalement (à bh = 1, identique à
     // avant) ; le plafond par run garde la rampe visible sous la caméra
-    let drop = bh * (1.0 - SLOPE_LIP).min(run * SLOPE_MAX_DROP);
+    let drop = slope_drop(bh, run, slope_angle_of(&p.piece_type));
     let z_lip = z1 - drop;
     let wlf = wl as f32;
     let hlf = hl as f32;
@@ -276,7 +278,7 @@ fn draw_slope_texture_3d(
         return;
     }
     let bh = z1 - z0;
-    let drop = bh * (1.0 - SLOPE_LIP).min(run * SLOPE_MAX_DROP);
+    let drop = slope_drop(bh, run, slope_angle_of(&p.piece_type));
     let z_lip = z1 - drop;
     // pente inversée : la rampe est en sous-face, jamais visible depuis la
     // caméra (toujours au-dessus) — pas de texture pointillée
@@ -1161,6 +1163,8 @@ struct LegoApp {
     custom_active: bool,
     /// Hauteur paramétrée des pentes (en briques, 1,0 = 1 brique).
     custom_height: f32,
+    /// Angle de rampe paramétré des pentes (degrés, 32° par défaut).
+    custom_angle: f32,
     /// Variante inversée de la pente en saisie libre.
     custom_inv: bool,
     plate_mode: bool,
@@ -1229,6 +1233,7 @@ impl LegoApp {
             custom_h: 4,
             custom_active: false,
             custom_height: 1.0,
+            custom_angle: SLOPE_ANGLE_DEFAULT,
             custom_inv: false,
             plate_mode: false,
             lisse: false,
@@ -1330,7 +1335,8 @@ impl LegoApp {
                 ""
             };
             // pentes : variante inversée + hauteur paramétrée (« h<N> » en briques)
-            let (prefix, hauteur_inf) = if ck == Kind::Slope {
+            // + angle de rampe (« a<N> » en degrés, omis si 32°)
+            let (prefix, hauteur_inf, angle_inf) = if ck == Kind::Slope {
                 (
                     if self.custom_inv {
                         kind_prefix(Kind::SlopeInv)
@@ -1338,11 +1344,15 @@ impl LegoApp {
                         self.current_prefix()
                     },
                     format_height_suffix(self.custom_height),
+                    format_angle_suffix(self.custom_angle),
                 )
             } else {
-                (self.current_prefix(), String::new())
+                (self.current_prefix(), String::new(), String::new())
             };
-            format!("{}{} {}x{}{}{}", prefix, lisse_inf, w, h, trous_inf, hauteur_inf)
+            format!(
+                "{}{} {}x{}{}{}{}",
+                prefix, lisse_inf, w, h, trous_inf, hauteur_inf, angle_inf
+            )
         } else {
             PIECES[self.piece_idx].0.to_string()
         }
@@ -3470,9 +3480,15 @@ fn draw_vue_dessus_piece(
             painter.rect_filled(r, zero, remplir);
             painter.rect_stroke(r, zero, stylo, egui::StrokeKind::Middle);
             if kind == Kind::Slope || kind == Kind::SlopeInv {
-                // trait marquant le début de la rampe (à 1 stud du bord arrière)
+                // trait marquant le début de la rampe (à 1 stud du bord
+                // arrière) : visible pour une pente normale, caché sous le
+                // dessus plein d'une pente inversée (pointillés)
                 let t = 1.0_f32.min(hl);
-                painter.line_segment([local(0.0, t), local(wl, t)], stylo_fin);
+                if kind == Kind::SlopeInv {
+                    ligne_pointillee(&painter, local(0.0, t), local(wl, t), stylo_fin);
+                } else {
+                    painter.line_segment([local(0.0, t), local(wl, t)], stylo_fin);
+                }
             }
             if kind == Kind::Headlight {
                 // phare : trou traversant selon y local, caché vu de dessus
@@ -3481,13 +3497,33 @@ fn draw_vue_dessus_piece(
                     ligne_pointillee(&painter, local(lx, 0.0), local(lx, hl), stylo_fin);
                 }
             } else if a_tenons_dessus(piece_name) {
-                for ix in 0..w {
-                    for iy in 0..h {
-                        let cc = egui::pos2(sx(ix as f32 + 0.5), sy(iy as f32 + 0.5));
-                        painter.circle(cc, stud_r, remplir, stylo_fin);
-                        if kind == Kind::Technic {
-                            // tenons creux : trou central
-                            painter.circle_filled(cc, stud_r * 0.5, fond);
+                if kind == Kind::Slope || kind == Kind::SlopeInv {
+                    // pentes : tenons uniquement sur la bande plate arrière
+                    // (ly < t) ; pente inversée = dessus plein, les tenons
+                    // avant sont creux (anneaux, la rampe passe en sous-face)
+                    let t = 1.0_f32.min(hl);
+                    for ix in 0..wl as i32 {
+                        for iy in 0..hl as i32 {
+                            let ly = iy as f32 + 0.5;
+                            if kind == Kind::Slope && ly >= t {
+                                continue; // rampe : pas de tenon
+                            }
+                            let cc = local(ix as f32 + 0.5, ly);
+                            painter.circle(cc, stud_r, remplir, stylo_fin);
+                            if kind == Kind::SlopeInv && ly >= t {
+                                painter.circle_filled(cc, stud_r * 0.5, fond);
+                            }
+                        }
+                    }
+                } else {
+                    for ix in 0..w {
+                        for iy in 0..h {
+                            let cc = egui::pos2(sx(ix as f32 + 0.5), sy(iy as f32 + 0.5));
+                            painter.circle(cc, stud_r, remplir, stylo_fin);
+                            if kind == Kind::Technic {
+                                // tenons creux : trou central
+                                painter.circle_filled(cc, stud_r * 0.5, fond);
+                            }
                         }
                     }
                 }
@@ -3808,7 +3844,7 @@ fn draw_piece_vue_complete(
             let inv = kind == Kind::SlopeInv;
             let t = 1.0_f32.min(hl);
             let run = (hl - t).max(0.0);
-            let drop = bh * (1.0 - SLOPE_LIP).min(run * SLOPE_MAX_DROP);
+            let drop = slope_drop(bh, run, slope_angle_of(&p.piece_type));
             let z_lip = z1 - drop;
             let mz = |z: f32| if inv { z0 + z1 - z } else { z };
             let pts: Vec<Pos2> = [(0.0, z0), (0.0, z1), (t, z1), (hl, z_lip), (hl, z0)]
@@ -5810,6 +5846,7 @@ impl eframe::App for LegoApp {
                                 self.custom_inv =
                                     PIECES[self.piece_idx].1.kind == Kind::SlopeInv;
                                 self.custom_height = 1.0;
+                                self.custom_angle = SLOPE_ANGLE_DEFAULT;
                             }
 
                             ui.add_space(8.0);
@@ -5884,6 +5921,27 @@ impl eframe::App for LegoApp {
                                         }
                                         self.custom_active = true;
                                     }
+                                });
+                                // angle de rampe paramétrable (pentes raides type 45° et +)
+                                ui.horizontal(|ui| {
+                                    ui.label("Angle rampe");
+                                    let resp = ui.add(
+                                        egui::DragValue::new(&mut self.custom_angle)
+                                            .range(15.0..=85.0)
+                                            .speed(1.0),
+                                    );
+                                    if resp.changed() {
+                                        self.custom_angle = self.custom_angle.round();
+                                        if !self.custom_active {
+                                            // synchroniser la taille avec le preset courant
+                                            let (w, h, _) =
+                                                piece_dims(&PIECES[self.piece_idx].0, 0);
+                                            self.custom_w = w;
+                                            self.custom_h = h;
+                                        }
+                                        self.custom_active = true;
+                                    }
+                                    ui.label("°");
                                 });
                             }
                             // hauteur figée par le mode brique/plaque (catégories fusionnées)
@@ -6203,6 +6261,7 @@ impl eframe::App for LegoApp {
                 self.trous2 = PIECES[i].1.stud_holes;
                 self.custom_inv = PIECES[i].1.kind == Kind::SlopeInv;
                 self.custom_height = 1.0;
+                self.custom_angle = SLOPE_ANGLE_DEFAULT;
                 self.custom_active = false;
                 self.size_popup_open = false;
             } else {

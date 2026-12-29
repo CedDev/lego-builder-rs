@@ -953,8 +953,8 @@ fn draw_piece_preview(
         return;
     }
     if kind == Kind::Pin {
-        // pin à friction vu de dessus
-        draw_pin_2d(ui.painter(), pr.min.x, pr.min.y, dw, dh, scale, color, rect.center(), 0.0, rot);
+        // pin vu de dessus (friction ou connecteur double embout)
+        draw_pin_2d(ui.painter(), pr.min.x, pr.min.y, dw, dh, scale, color, rect.center(), 0.0, rot, name);
         return;
     }
     if kind == Kind::Rack {
@@ -1087,8 +1087,8 @@ fn draw_piece_preview(
             Stroke::new(1.0_f32, shade(color, -40)),
         ));
     } else if kind == Kind::Pin {
-        // aperçu pin à friction : emprise + corps (bandes du profil)
-        draw_pin_2d(ui.painter(), pr.min.x, pr.min.y, dw, dh, scale, color, pr.center(), 0.0, rot);
+        // aperçu pin : emprise + corps (bandes du profil)
+        draw_pin_2d(ui.painter(), pr.min.x, pr.min.y, dw, dh, scale, color, pr.center(), 0.0, rot, name);
     } else if kind == Kind::Rack {
         // aperçu crémaillière : rectangle + dents traversantes
         draw_rack_2d(ui.painter(), pr.min.x, pr.min.y, dw, dh, scale, color, pr.center(), 0.0, rot);
@@ -1435,6 +1435,16 @@ impl LegoApp {
     /// Briques & Plaques, le mode brique/plaque décide du préfixe (et donc
     /// de la hauteur figée : 1 ou 1/3).
     fn current_prefix(&self) -> &'static str {
+        // variante « Pin connecteur » (3673) préservée en saisie libre :
+        // si le preset choisi est un connecteur, le préfixe le reste
+        if self.current_kind() == Kind::Pin
+            && PIECES
+                .get(self.piece_idx)
+                .map(|(n, _)| is_connecteur(n))
+                .unwrap_or(false)
+        {
+            return "Pin connecteur";
+        }
         kind_prefix(self.current_kind())
     }
 
@@ -2259,8 +2269,8 @@ impl LegoApp {
                     smooth,
                 );
             } else if kind == Kind::Pin {
-                // pin à friction vu de dessus
-                draw_pin_2d(&painter, x0, y0, w, h, cell, color, center, ang, p.rot);
+                // pin vu de dessus (friction ou connecteur)
+                draw_pin_2d(&painter, x0, y0, w, h, cell, color, center, ang, p.rot, &p.piece_type);
             } else if kind == Kind::Rack {
                 // crémaillière vue de dessus : barre + dents traversantes
                 draw_rack_2d(&painter, x0, y0, w, h, cell, color, center, ang, p.rot);
@@ -3665,8 +3675,8 @@ fn draw_vue_dessus_piece(
             );
         }
         Kind::Pin => {
-            // pin à friction vu de dessus : reprise de draw_pin_2d (tige,
-            // tête, épaulement) — le profil se voit dans les vues de côté
+            // pin vu de dessus : reprise de draw_pin_2d (tige, tête,
+            // épaulement) — le profil se voit dans les vues de côté
             draw_pin_2d(
                 &painter,
                 sx(0.0),
@@ -3678,6 +3688,7 @@ fn draw_vue_dessus_piece(
                 rect.center(),
                 0.0,
                 rot,
+                piece_name,
             );
         }
         Kind::Rack => {
@@ -4050,6 +4061,7 @@ fn draw_piece_vue_complete(
         Kind::Pin => {
             // axe local y à mi-hauteur (z0 + 0,5 brique), profil de révolution
             let v_c = z2v(z0 + 0.5);
+            let connecteur = is_connecteur(&p.piece_type);
             if long_y {
                 // vue dans l'axe : disque de l'extrémité la plus proche
                 let (hx, hy) = rot_map(p.rot, wl, hl, wl / 2.0, 0.0);
@@ -4062,7 +4074,14 @@ fn draw_piece_vue_complete(
                     VueOrtho::Droite => hx > tx, // observateur +x
                 };
                 let centre = egui::pos2(sx(w2u(wl / 2.0, 0.0)), sy(v_c));
-                if tete_proche {
+                if connecteur {
+                    // double embout symétrique : la collerette centrale
+                    // (r=0,40) dépasse autour de l'embout proche (r=0,315),
+                    // qui est creux (alésage r=0,19)
+                    painter.circle(centre, PIN_HEAD_R * cell, sombre, stylo);
+                    painter.circle(centre, 0.315 * cell, clair, stylo);
+                    painter.circle_filled(centre, PIN_BORE_R * cell, trou);
+                } else if tete_proche {
                     painter.circle(centre, PIN_HEAD_R * cell, clair, stylo);
                 } else {
                     // tête à l'arrière : elle dépasse autour du bout chanfreiné
@@ -4072,7 +4091,7 @@ fn draw_piece_vue_complete(
             } else {
                 // vue perpendiculaire : profil de révolution (trapèze par
                 // segment + arêtes aux points de rupture)
-                let prof = pin_profile(hl);
+                let prof = pin_profile_of(&p.piece_type, hl);
                 for win in prof.windows(2) {
                     let (t1, r1) = win[0];
                     let (t2, r2) = win[1];
@@ -4092,6 +4111,21 @@ fn draw_piece_vue_complete(
                         ],
                         stylo,
                     );
+                }
+                if connecteur {
+                    // alésages des embouts (cachés) en pointillés : r=0,19
+                    // sur 0,425 stud depuis chaque bout
+                    let prof_bore = 0.425_f32.min(hl as f32 / 2.0);
+                    for (t_a, t_b) in [(0.0, prof_bore), (hl as f32 - prof_bore, hl as f32)] {
+                        for dr in [-PIN_BORE_R, PIN_BORE_R] {
+                            ligne_pointillee(
+                                painter,
+                                egui::pos2(sx(w2u(wl / 2.0, t_a)), sy(v_c + dr)),
+                                egui::pos2(sx(w2u(wl / 2.0, t_b)), sy(v_c + dr)),
+                                stylo_fin,
+                            );
+                        }
+                    }
                 }
             }
             return;
@@ -4638,6 +4672,7 @@ fn draw_pin_2d(
     center: Pos2,
     ang: f32,
     prot: i32,
+    name: &str,
 ) {
     let rot = |p: Pos2| rotate_pt(p, center, ang);
     // 180/270 : l'axe est mirroré (tête à l'autre extrémité)
@@ -4651,7 +4686,7 @@ fn draw_pin_2d(
     let len = if axis_y { h } else { w } as f32;
     let (cx, cy) = (ox + w as f32 * cell / 2.0, oy + h as f32 * cell / 2.0);
     let dark = shade(color, -70); // contraste marqué pour lire le profil vu de dessus
-    let prof = pin_profile(len);
+    let prof = pin_profile_of(name, len);
     for win in prof.windows(2) {
         let (t1, r1) = win[0];
         let (t2, r2) = win[1];
@@ -4726,18 +4761,18 @@ fn draw_pin_3d(
     let mut faces: Vec<(f32, Face)> = Vec::new();
     const N: usize = 16;
     let tau = std::f32::consts::TAU;
-    let prof = pin_profile(len);
+    let connecteur = is_connecteur(&p.piece_type);
+    let prof = pin_profile_of(&p.piece_type, len);
     {
         let mut add_quad = |n: [f32; 3], q: [[f32; 3]; 4]| {
             let dot = view(n[0], n[1], n[2]);
             if dot <= 0.0 {
                 return;
             }
-            let pts = q.map(|q| {
-                let m = map3(q[0], q[1], q[2]);
-                iso(m[0], m[1], m[2])
-            });
-            let d = q.iter().map(|q| depth(map3(q[0], q[1], q[2]))).sum::<f32>() / 4.0;
+            // q vient de surf() : coordonnées monde déjà transformées par
+            // map3 — ne pas ré-appliquer map3 (sinon double décalage)
+            let pts = q.map(|q| iso(q[0], q[1], q[2]));
+            let d = q.iter().map(|q| depth(*q)).sum::<f32>() / 4.0;
             faces.push((d, Face::Quad(pts, face_col(dot))));
         };
         for win in prof.windows(2) {
@@ -4764,7 +4799,15 @@ fn draw_pin_3d(
         }
     }
     // calottes : disque arrière de la tête (t=0, normale −y) et disque de bout
-    for (t, r, ny) in [(0.0f32, PIN_HEAD_R, -1.0f32), (len, PIN_TIP_R, 1.0f32)] {
+    // ; pour un connecteur double embout, les deux embouts ont le rayon de
+    // lèvre et sont creux (alésage sombre par-dessus le disque)
+    let caps: Vec<(f32, f32, f32)> = if connecteur {
+        let r_bout = prof.first().map(|(_, r)| *r).unwrap_or(0.315);
+        vec![(0.0, r_bout, -1.0), (len, r_bout, 1.0)]
+    } else {
+        vec![(0.0, PIN_HEAD_R, -1.0), (len, PIN_TIP_R, 1.0)]
+    };
+    for (t, r, ny) in caps {
         let dot = view(0.0, ny, 0.0);
         if dot <= 0.0 {
             continue;
@@ -4779,6 +4822,22 @@ fn draw_pin_3d(
             })
             .collect();
         faces.push((depth(c3), Face::Disc(ctr, rim, face_col(dot))));
+        if connecteur {
+            // embout creux : alésage sombre (légèrement plus proche pour
+            // passer par-dessus le disque de la calotte au tri en profondeur)
+            let ctr_b = ctr;
+            let rim_b: Vec<Pos2> = (0..N)
+                .map(|i| {
+                    let th = i as f32 / N as f32 * tau;
+                    let m = surf(t, PIN_BORE_R, th);
+                    iso(m[0], m[1], m[2])
+                })
+                .collect();
+            faces.push((
+                depth(c3) + 0.01,
+                Face::Disc(ctr_b, rim_b, shade(color, -70)),
+            ));
+        }
     }
     faces.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
     for (_, f) in &faces {
@@ -5412,9 +5471,10 @@ fn draw_piece_front(painter: &egui::Painter, rect: egui::Rect, piece_type: &str,
     }
 
     if def.kind == Kind::Pin {
-        // pin vu de côté : silhouette du profil (tête, tige, épaulement, bout)
+        // pin vu de côté : silhouette du profil (tête, tige, épaulement, bout
+        // ; connecteur : collerette centrale et lèvres aux deux embouts)
         let len = l; // longueur = grand côté (en pas)
-        let prof = pin_profile(len);
+        let prof = pin_profile_of(piece_type, len);
         let sc = ((rect.width() - 16.0) / len)
             .min((rect.height() - 16.0) / (2.0 * PIN_HEAD_R))
             .min(MAX_S)

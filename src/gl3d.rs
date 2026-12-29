@@ -18,9 +18,10 @@ use glow::HasContext;
 
 use crate::lego_builder::{
     axle_cross, axle_spec, color_hex, gear_geom, gear_lightening_holes, gear_outline, hole_positions,
-    is_tire, piece_def, piece_dims, piece_height_of, piece_smooth, pin_profile, rack_teeth, slope_angle_of,
+    is_connecteur, is_tire, piece_def, piece_dims, piece_height_of, piece_smooth, pin_profile_of,
+    rack_teeth, slope_angle_of,
     wheel_holes, norm_rot, rot_normal, wheel_outline, Kind, Placement, GRID_H, GRID_W, LAYER_IN_STUDS,
-    PIN_HEAD_R, PIN_TIP_R, RACK_TOOTH_H, RACK_TOOTH_LEAN, RACK_TOOTH_T,
+    PIN_BORE_R, PIN_HEAD_R, PIN_TIP_R, RACK_TOOTH_H, RACK_TOOTH_LEAN, RACK_TOOTH_T,
 };
 use crate::{
     hex_to_color32, slope_corner_applicable, slope_corner_dims, slope_corner_hip, slope_drop,
@@ -1085,7 +1086,8 @@ fn add_pin(mb: &mut MeshBuilder, p: &Placement, wl: i32, hl: i32, z0: f32, col: 
     };
     const N: usize = 16;
     let tau = std::f32::consts::TAU;
-    let prof = pin_profile(len);
+    let connecteur = is_connecteur(&p.piece_type);
+    let prof = pin_profile_of(&p.piece_type, len);
     for win in prof.windows(2) {
         let (t1, r1) = win[0];
         let (t2, r2) = win[1];
@@ -1109,17 +1111,40 @@ fn add_pin(mb: &mut MeshBuilder, p: &Placement, wl: i32, hl: i32, z0: f32, col: 
             mb.quad(q[3], q[2], q[1], q[0], n, col); // enroulement inverse
         }
     }
-    // calottes : disque arrière de la tête et disque de bout (éventails)
-    for (t, r, ny) in [(0.0f32, PIN_HEAD_R, -1.0f32), (len, PIN_TIP_R, 1.0f32)] {
+    // calottes : disque arrière de la tête et disque de bout (éventails) ;
+    // pour un connecteur double embout, les deux embouts ont le rayon de
+    // lèvre et sont creux : anneau (alésage..lèvre) + disque sombre de
+    // l'alésage dans le même plan (régions complémentaires, pas de z-fight)
+    let caps: Vec<(f32, f32, f32)> = if connecteur {
+        let r_bout = prof.first().map(|(_, r)| *r).unwrap_or(0.315);
+        vec![(0.0, r_bout, -1.0), (len, r_bout, 1.0)]
+    } else {
+        vec![(0.0, PIN_HEAD_R, -1.0), (len, PIN_TIP_R, 1.0)]
+    };
+    for (t, r, ny) in caps {
         let n = map_n(0.0, ny, 0.0);
         let c3 = map_pt(lxc, t, zc);
         for i in 0..N {
             let th0 = i as f32 / N as f32 * tau;
             let th1 = (i + 1) as f32 / N as f32 * tau;
-            let a = surf(t, r, th0);
-            let b = surf(t, r, th1);
-            mb.tri(c3, a, b, n, col);
-            mb.tri(c3, b, a, n, col); // enroulement inverse
+            if connecteur {
+                let a0 = surf(t, PIN_BORE_R, th0);
+                let a1 = surf(t, PIN_BORE_R, th1);
+                let b0 = surf(t, r, th0);
+                let b1 = surf(t, r, th1);
+                // anneau de la face d'embout
+                mb.quad(a0, a1, b1, b0, n, col);
+                mb.quad(b0, b1, a1, a0, n, col); // enroulement inverse
+                // alésage : disque sombre
+                let dark = [col[0] * 0.15, col[1] * 0.15, col[2] * 0.15];
+                mb.tri(c3, a0, a1, n, dark);
+                mb.tri(c3, a1, a0, n, dark); // enroulement inverse
+            } else {
+                let a = surf(t, r, th0);
+                let b = surf(t, r, th1);
+                mb.tri(c3, a, b, n, col);
+                mb.tri(c3, b, a, n, col); // enroulement inverse
+            }
         }
     }
 }

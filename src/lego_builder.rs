@@ -179,6 +179,9 @@ pub const PIECES: &[(&str, PieceDef)] = &[
     // charnières de château : mâle (tige) et femelle (douille) qui se lient
     ("Charnière à tige 1x2", PieceDef { w: 1, h: 2, kind: Kind::HingeMale, smooth: false, stud_holes: false }),
     ("Charnière à douille 1x2", PieceDef { w: 1, h: 2, kind: Kind::HingeFemale, smooth: false, stud_holes: false }),
+    // connecteur double embout type 3673 : collerette centrale qui se coince
+    // entre deux pièces, embouts creux à lèvres de retenue (lie deux pièces)
+    ("Pin connecteur 1x2", PieceDef { w: 1, h: 2, kind: Kind::Pin, smooth: true, stud_holes: false }),
 ];
 
 pub fn color_hex(name: &str) -> &'static str {
@@ -384,7 +387,7 @@ fn parse_piece_name(name: &str) -> Option<PieceDef> {
         "Technic" | "Technic Bar" => Kind::Technic,
         "Engrenage" => Kind::Gear,
         "Crémaillière" => Kind::Rack,
-        "Pin" | "Pin à friction" => Kind::Pin,
+        "Pin" | "Pin à friction" | "Pin connecteur" => Kind::Pin,
         "Axe" | "Axe Technic" | "Connecteur" | "Connecteur Technic" | "Bague" | "Bague Technic" => {
             Kind::Axle
         }
@@ -684,6 +687,53 @@ pub fn pin_profile(len: f32) -> Vec<(f32, f32)> {
         (len - tip, PIN_SHAFT_R),
         (len, PIN_TIP_R),
     ]
+}
+
+/// Vrai pour un connecteur double embout type 3673 (nom commençant par
+/// « Pin connecteur ») : collerette centrale qui se coince entre deux
+/// pièces, deux tiges symétriques à lèvres de retenue, embouts creux.
+pub fn is_connecteur(name: &str) -> bool {
+    name.starts_with("Pin connecteur")
+}
+
+/// Rayon de l'alésage des embouts du connecteur (studs) : ⌀0,38 (3 mm).
+pub const PIN_BORE_R: f32 = 0.19;
+
+/// Profil d'un connecteur double embout (type 3673) de longueur `len`
+/// studs : symétrique de l'embout t=0 à l'embout t=len. Dimensions du
+/// modèle LDraw (connect.dat, 1 stud = 20 LDU) : collerette centrale
+/// ⌀0,8 stud (r = PIN_HEAD_R) large de 0,2, tiges ⌀0,6 (r=0,30), lèvres
+/// de retenue ⌀0,63 (r=0,315) sur les 0,1 derniers studs de chaque
+/// embout. Les embouts sont creux (alésage r = PIN_BORE_R) : les
+/// calottes d'extrémité sont des anneaux, pas des disques pleins.
+pub fn pin_profile_connecteur(len: f32) -> Vec<(f32, f32)> {
+    let half = len / 2.0;
+    let collar_hw = 0.10_f32.min(half * 0.6); // demi-largeur de la collerette
+    let lip = 0.10_f32.min(half * 0.6); // longueur de la lèvre d'embout
+    let (r_shaft, r_lip, r_collar) = (0.30, 0.315, PIN_HEAD_R);
+    vec![
+        (0.0, r_lip),
+        (lip, r_lip),
+        (lip, r_shaft),
+        (half - collar_hw, r_shaft),
+        (half - collar_hw, r_collar),
+        (half + collar_hw, r_collar),
+        (half + collar_hw, r_shaft),
+        (len - lip, r_shaft),
+        (len - lip, r_lip),
+        (len, r_lip),
+    ]
+}
+
+/// Profil d'un pin selon sa variante : connecteur double embout (3673)
+/// si le nom commence par « Pin connecteur », pin à friction classique
+/// (tête + cran + bout chanfreiné) sinon.
+pub fn pin_profile_of(name: &str, len: f32) -> Vec<(f32, f32)> {
+    if is_connecteur(name) {
+        pin_profile_connecteur(len)
+    } else {
+        pin_profile(len)
+    }
 }
 
 /// Vrai pour un pneu (anneau avec trou central) — nom commençant par « Pneu ».
@@ -2138,5 +2188,39 @@ mod tests {
         assert_eq!(slope_angle_of(&n), 65.0);
         assert_eq!(piece_height_of(&n), 3.0);
         assert_eq!(piece_dims(&n, 0), (2, 2, Kind::Slope));
+    }
+
+    #[test]
+    fn test_pin_connecteur() {
+        // variante détectée par le préfixe du nom
+        assert!(is_connecteur("Pin connecteur 1x2"));
+        assert!(!is_connecteur("Pin à friction 1x2"));
+        assert!(!is_connecteur("Connecteur 1x4")); // axe, pas un pin
+        // preset et parsing
+        assert_eq!(piece_dims("Pin connecteur 1x2", 0), (1, 2, Kind::Pin));
+        assert_eq!(piece_dims("Pin connecteur 1x2", 90), (2, 1, Kind::Pin));
+        assert!(piece_def("Pin connecteur 1x2").is_some());
+        assert!(piece_def("Pin connecteur 1x3").is_some()); // taille libre
+        // profil symétrique : collerette centrale, lèvres aux embouts
+        let prof = pin_profile_connecteur(2.0);
+        assert_eq!(prof.first().unwrap().1, 0.315); // lèvre à t=0
+        assert_eq!(prof.last().unwrap().1, 0.315); // lèvre à t=len
+        let collar: Vec<&(f32, f32)> = prof.iter().filter(|(_, r)| *r == PIN_HEAD_R).collect();
+        assert_eq!(collar.len(), 2); // deux points à rayon collerette
+        assert_eq!(collar[0].0, 0.9);
+        assert_eq!(collar[1].0, 1.1);
+        // symétrie du profil (chaque point (t, r) a son miroir (len−t, r)))
+        for (t, r) in &prof {
+            assert!(
+                prof
+                    .iter()
+                    .any(|(t2, r2)| (*t2 - (2.0 - t)).abs() < 1e-6 && r2 == r),
+                "profil non symétrique en t={}",
+                t
+            );
+        }
+        // aiguillage du profil selon la variante
+        assert_eq!(pin_profile_of("Pin connecteur 1x2", 2.0), prof);
+        assert_eq!(pin_profile_of("Pin à friction 1x2", 2.0), pin_profile(2.0));
     }
 }

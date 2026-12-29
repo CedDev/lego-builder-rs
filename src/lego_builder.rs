@@ -12,6 +12,13 @@ pub const GRID_H: i32 = 32;
 
 pub const BRICK_HEIGHT: f32 = 1.0;
 pub const PLATE_HEIGHT: f32 = 1.0 / 3.0;
+/// Tolérance verticale (en briques) pour les comparaisons de frontières de
+/// couches : les sommes f32 (ex. 1 + 1/3 + 1/3) peuvent dépasser la
+/// frontière exacte de ~1e-7, ce qui faisait croire à un chevauchement
+/// une pièce posée exactement au-dessus d'une autre (ex. brique sur plaque
+/// en 4/3 repoussée en 2 au lieu de 5/3). 1e-4 brique ≈ 0,001 mm — très
+/// inférieur au plus petit vrai chevauchement possible (1/3 de brique).
+pub const Z_EPS: f32 = 1e-4;
 /// Ratio d'unités : 1 couche (hauteur de brique = 9,6 mm) = 1,2 stud (pas de
 /// 8 mm). Les rayons verticaux (axe z, en couches) d'un cercle physiquement
 /// rond doivent être divisés par ce ratio par rapport à son rayon horizontal
@@ -905,7 +912,9 @@ pub fn overlapping_z<'a>(
         .filter(|p| {
             let pz0 = p.z0();
             let pz1 = pz0 + piece_height_of(&p.piece_type);
-            if z1 <= pz0 || pz1 <= z0 {
+            // tolérance Z_EPS : une frontière exacte peut être dépassée de
+            // ~1e-7 par les arrondis f32 (voir Z_EPS)
+            if z1 <= pz0 + Z_EPS || pz1 <= z0 + Z_EPS {
                 return false;
             }
             let (pw, ph, _) = piece_dims(&p.piece_type, p.rot);
@@ -1053,7 +1062,7 @@ pub fn move_piece(
         }
         let qz0 = q.z0();
         let qz1 = qz0 + piece_height_of(&q.piece_type);
-        if pz1 <= qz0 || qz1 <= pz0 {
+        if pz1 <= qz0 + Z_EPS || qz1 <= pz0 + Z_EPS {
             return true;
         }
         let (qw, qh, qkind) = piece_dims(&q.piece_type, q.rot);
@@ -1116,7 +1125,7 @@ pub fn rotate_at(
         }
         let qz0 = q.z0();
         let qz1 = qz0 + piece_height_of(&q.piece_type);
-        if pz1 <= qz0 || qz1 <= pz0 {
+        if pz1 <= qz0 + Z_EPS || qz1 <= pz0 + Z_EPS {
             return true;
         }
         let (qw, qh, qkind) = piece_dims(&q.piece_type, q.rot);
@@ -1710,6 +1719,49 @@ mod tests {
             stack_target_layer(&model, "Brique 2x4", 0, GRID_W - 1, 0, 0, GRID_W, GRID_H),
             None
         );
+    }
+
+    #[test]
+    fn test_stack_target_layer_frontieres_tiers() {
+        // régression : les arrondis f32 aux frontières de tiers (1 + 1/3 + 1/3
+        // dépasse 5/3 de ~1e-7) ne doivent pas faire croire à un chevauchement.
+        // Plaque en 4/3 + brique dessus -> 5/3 (avant le correctif : 2).
+        // Une pièce plus haute ailleurs porte le sommet du modèle à 6 tiers,
+        // comme dans un modèle réel (sinon la recherche s'arrête à 5 et
+        // renvoie None au lieu de décaler la brique à 6).
+        let mut model = vec![];
+        add_piece(&mut model, "Plaque 2x2", "Rouge", 11, 28, 4, 0, false);
+        add_piece(&mut model, "Brique 1x1", "Bleu", 20, 20, 3, 0, false);
+        assert_eq!(
+            stack_target_layer(&model, "Brique 1x2", 0, 11, 28, 4, GRID_W, GRID_H),
+            Some(5)
+        );
+        // plaque en 1/3 + brique -> 2/3
+        let mut model = vec![];
+        add_piece(&mut model, "Plaque 2x2", "Rouge", 0, 0, 1, 0, false);
+        assert_eq!(
+            stack_target_layer(&model, "Brique 1x1", 0, 0, 0, 1, GRID_W, GRID_H),
+            Some(2)
+        );
+        // plaque en 2/3 + brique -> 1
+        let mut model = vec![];
+        add_piece(&mut model, "Plaque 2x2", "Rouge", 0, 0, 2, 0, false);
+        assert_eq!(
+            stack_target_layer(&model, "Brique 1x1", 0, 0, 0, 2, GRID_W, GRID_H),
+            Some(3)
+        );
+        // plaque sur brique : frontière exacte 1, pas de dérive
+        let mut model = vec![];
+        add_piece(&mut model, "Brique 2x2", "Rouge", 0, 0, 0, 0, false);
+        assert_eq!(
+            stack_target_layer(&model, "Plaque 2x2", 0, 0, 0, 3, GRID_W, GRID_H),
+            Some(3)
+        );
+        // un vrai chevauchement (brique sur plaque à la même couche) reste refusé
+        let mut model = vec![];
+        add_piece(&mut model, "Plaque 2x2", "Rouge", 0, 0, 4, 0, false);
+        assert!(!fits(&model, "Brique 1x1", 0, 0, 0, 4, GRID_W, GRID_H));
+        assert!(fits(&model, "Brique 1x1", 0, 0, 0, 5, GRID_W, GRID_H));
     }
 
     #[test]

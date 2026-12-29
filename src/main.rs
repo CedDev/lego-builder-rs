@@ -6637,60 +6637,75 @@ impl eframe::App for LegoApp {
                             if self.model.is_empty() {
                                 ui.label("Aucune pièce pour le moment. Choisissez une pièce et cliquez sur la grille !");
                             } else {
-                                egui::Grid::new("pieces_grid")
-                                    .striped(true)
-                                    .show(ui, |ui| {
-                                        ui.strong("Pièce");
-                                        ui.strong("Couleur");
-                                        ui.strong("Position");
-                                        ui.strong("Couche");
-                                        ui.end_row();
-                                        // copie possédée (pour pouvoir muter self
-                                        // pendant la boucle) : (idx, nom, couleur,
-                                        // x, y, z3)
-                                        let mut sorted: Vec<(usize, String, String, i32, i32, i32)> =
-                                            self.model
-                                                .iter()
-                                                .enumerate()
-                                                .map(|(i, p)| {
-                                                    (
-                                                        i,
-                                                        p.piece_type.clone(),
-                                                        p.color.clone(),
-                                                        p.x,
-                                                        p.y,
-                                                        p.z3(),
-                                                    )
-                                                })
-                                                .collect();
-                                        sorted.sort_by_key(|t| (t.5, t.4, t.3));
-                                        for (idx, nom, couleur, px, py, z3) in sorted {
-                                            // ligne cliquable : montre la pièce
-                                            // dans la vue 2D (couche active +
-                                            // contour jaune de repérage)
-                                            let sel = self.focus == Some(idx);
-                                            let mut clicked = false;
-                                            clicked |= ui
-                                                .selectable_label(sel, &nom)
-                                                .on_hover_text(
-                                                    "Cliquez pour montrer cette pièce dans la vue 2D",
-                                                )
-                                                .clicked();
-                                            clicked |= ui.selectable_label(sel, &couleur).clicked();
-                                            clicked |= ui
-                                                .selectable_label(sel, format!("{},{}", px, py))
-                                                .clicked();
-                                            clicked |= ui
-                                                .selectable_label(sel, format_layer(z3))
-                                                .clicked();
-                                            if clicked {
-                                                self.focus = Some(idx);
-                                                self.layer = z3; // la vue suit la couche
-                                                self.view_3d = false; // et passe en 2D
-                                            }
-                                            ui.end_row();
-                                        }
-                                    });
+                                // regroupement par couche (z3 en tiers de
+                                // brique) : chaque groupe est dépliable /
+                                // repliable (état mémorisé par egui via
+                                // id_salt, tous dépliés au départ)
+                                let mut groups: std::collections::BTreeMap<
+                                    i32,
+                                    Vec<(usize, String, String, i32, i32)>,
+                                > = std::collections::BTreeMap::new();
+                                for (i, p) in self.model.iter().enumerate() {
+                                    groups.entry(p.z3()).or_default().push((
+                                        i,
+                                        p.piece_type.clone(),
+                                        p.color.clone(),
+                                        p.x,
+                                        p.y,
+                                    ));
+                                }
+                                for (z3, mut pieces) in groups {
+                                    pieces.sort_by_key(|t| (t.4, t.3)); // y puis x
+                                    let header = format!(
+                                        "📚 Couche {} — {} pièce{}",
+                                        format_layer(z3),
+                                        pieces.len(),
+                                        if pieces.len() > 1 { "s" } else { "" }
+                                    );
+                                    egui::CollapsingHeader::new(header)
+                                        .default_open(true)
+                                        .id_salt(("inventaire_couche", z3))
+                                        .show(ui, |ui| {
+                                            egui::Grid::new(("pieces_grid", z3))
+                                                .striped(true)
+                                                .show(ui, |ui| {
+                                                    ui.strong("Pièce");
+                                                    ui.strong("Couleur");
+                                                    ui.strong("Position");
+                                                    ui.end_row();
+                                                    for (idx, nom, couleur, px, py) in pieces {
+                                                        // ligne cliquable :
+                                                        // montre la pièce dans
+                                                        // la vue 2D (couche
+                                                        // active + contour
+                                                        // jaune de repérage)
+                                                        let sel = self.focus == Some(idx);
+                                                        let mut clicked = false;
+                                                        clicked |= ui
+                                                            .selectable_label(sel, &nom)
+                                                            .on_hover_text(
+                                                                "Cliquez pour montrer cette pièce dans la vue 2D",
+                                                            )
+                                                            .clicked();
+                                                        clicked |= ui
+                                                            .selectable_label(sel, &couleur)
+                                                            .clicked();
+                                                        clicked |= ui
+                                                            .selectable_label(
+                                                                sel,
+                                                                format!("{},{}", px, py),
+                                                            )
+                                                            .clicked();
+                                                        if clicked {
+                                                            self.focus = Some(idx);
+                                                            self.layer = z3; // la vue suit la couche
+                                                            self.view_3d = false; // et passe en 2D
+                                                        }
+                                                        ui.end_row();
+                                                    }
+                                                });
+                                        });
+                                }
                             }
                         }
                         ListView::Used => {

@@ -3511,6 +3511,21 @@ fn draw_vue_dessus_piece(
                     }
                 }
             }
+            if kind == Kind::HingeMale || kind == Kind::HingeFemale {
+                // barillet vertical planté au coin, qui dépasse de l'emprise :
+                // disque plein r=0,41 (mâle, dessus du barillet) ou anneau de
+                // douille r=0,3..0,4 ouvert en haut (femelle)
+                if let Some(dd) = d {
+                    let (alx, aly) = hinge_anchor_local(kind, &dd);
+                    let cc = local(alx, aly);
+                    if kind == Kind::HingeMale {
+                        painter.circle(cc, 0.41 * cell, remplir, stylo_fin);
+                    } else {
+                        painter.circle(cc, 0.4 * cell, remplir, stylo_fin);
+                        painter.circle(cc, 0.3 * cell, fond, stylo_fin);
+                    }
+                }
+            }
         }
     }
 
@@ -3974,6 +3989,59 @@ fn draw_piece_vue_complete(
             let r = rect_uv(u_c - 0.25, u_c + 0.25, v_c - zh, v_c + zh);
             painter.rect_filled(r, zero, trou);
             painter.rect_stroke(r, zero, stylo, egui::StrokeKind::Middle);
+        }
+        Kind::HingeMale | Kind::HingeFemale => {
+            // barillet vertical planté au coin (géométrie 3830/3831) :
+            // mâle = tige r=0,29 (deux tiers bas) + disque r=0,41 (tiers
+            // haut) ; femelle = tube creux r=0,3..0,4 pleine hauteur.
+            // Contour plein si le barillet est du côté de l'observateur,
+            // pointillé s'il est derrière le corps.
+            if let Some((bx, by)) = hinge_barrel_pos(p) {
+                let (w, h, _) = piece_dims(&p.piece_type, p.rot);
+                let (cx, cy) = (p.x as f32 + w as f32 / 2.0, p.y as f32 + h as f32 / 2.0);
+                let proche = match vue {
+                    VueOrtho::Face => by < cy,
+                    VueOrtho::Gauche => bx < cx,
+                    VueOrtho::Droite => bx > cx,
+                };
+                let u_c = match vue {
+                    VueOrtho::Face => bx,
+                    VueOrtho::Gauche => -by,
+                    VueOrtho::Droite => by,
+                };
+                let contour = |r: egui::Rect| {
+                    if proche {
+                        painter.rect_stroke(r, zero, stylo, egui::StrokeKind::Middle);
+                    } else {
+                        ligne_pointillee(painter, r.left_top(), r.right_top(), stylo);
+                        ligne_pointillee(painter, r.right_top(), r.right_bottom(), stylo);
+                        ligne_pointillee(painter, r.right_bottom(), r.left_bottom(), stylo);
+                        ligne_pointillee(painter, r.left_bottom(), r.left_top(), stylo);
+                    }
+                };
+                if kind == Kind::HingeMale {
+                    let v_mid = z2v(z0 + 0.667 * bh);
+                    let tige = rect_uv(u_c - 0.29, u_c + 0.29, z2v(z0), v_mid);
+                    painter.rect_filled(tige, zero, couleur);
+                    contour(tige);
+                    let disque = rect_uv(u_c - 0.41, u_c + 0.41, v_mid, z2v(z1 + 0.02));
+                    painter.rect_filled(disque, zero, clair);
+                    contour(disque);
+                } else {
+                    let tube = rect_uv(u_c - 0.4, u_c + 0.4, z2v(z0), z2v(z1));
+                    painter.rect_filled(tube, zero, couleur);
+                    contour(tube);
+                    // trou de la douille caché vu de côté
+                    for u in [u_c - 0.3, u_c + 0.3] {
+                        ligne_pointillee(
+                            painter,
+                            egui::pos2(sx(u), sy(z2v(z0))),
+                            egui::pos2(sx(u), sy(z2v(z1))),
+                            stylo,
+                        );
+                    }
+                }
+            }
         }
         _ => {}
     }

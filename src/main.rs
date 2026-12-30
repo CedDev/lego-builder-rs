@@ -1611,47 +1611,58 @@ impl LegoApp {
                 }
                 // empilement automatique : si la case est occupée sur la couche
                 // active, la pièce se pose sur la première couche libre au-dessus.
-                // Cas particulier du pin : il s'ancre dans le trou de la pièce
-                // Technic du dessous (même couche que la barre, axe aligné).
+                // Cas particulier du pin : il s'ancre dans les trous de la
+                // pièce Technic du dessous — couche de la barre (axe du pin
+                // aligné sur l'axe des trous) et position calée pour être
+                // centré sur la ligne de trou la plus proche.
                 let (_, _, kind) = piece_dims(&piece, self.rot);
                 let anchor = if kind == Kind::Pin {
-                    pin_anchor_layer(&self.model, &piece, self.rot, x, y, self.layer).filter(|l| {
-                        fits(&self.model, &piece, self.rot, x, y, *l, GRID_W, GRID_H)
+                    pin_anchor(&self.model, &piece, self.rot, x, y, self.layer).filter(|a| {
+                        fits(&self.model, &piece, self.rot, a.x, a.y, a.layer, GRID_W, GRID_H)
                     })
                 } else {
                     None
                 };
-                let target = anchor.or_else(|| {
-                    stack_target_layer(
-                        &self.model,
-                        &piece,
-                        self.rot,
-                        x,
-                        y,
-                        self.layer,
-                        GRID_W,
-                        GRID_H,
-                    )
-                });
+                let target = anchor
+                    .as_ref()
+                    .map(|a| (a.layer, a.x, a.y))
+                    .or_else(|| {
+                        stack_target_layer(
+                            &self.model,
+                            &piece,
+                            self.rot,
+                            x,
+                            y,
+                            self.layer,
+                            GRID_W,
+                            GRID_H,
+                        )
+                        .map(|l| (l, x, y))
+                    });
                 match target {
-                    Some(target) => {
-                        add_piece(&mut self.model, &piece, &color, x, y, target, self.rot, false);
+                    Some((target, tx, ty)) => {
+                        add_piece(&mut self.model, &piece, &color, tx, ty, target, self.rot, false);
                         let stacked = target != self.layer;
                         self.layer = target; // la vue suit la nouvelle couche
+                        let centre = anchor
+                            .as_ref()
+                            .map(|a| a.x != x || a.y != y)
+                            .unwrap_or(false);
                         self.set_status(
                             format!(
-                                "{} {} posée en ({}, {}) — couche {}{}{}",
+                                "{} {} posée en ({}, {}) — couche {}{}{}{}",
                                 piece,
                                 color,
-                                x,
-                                y,
+                                tx,
+                                ty,
                                 format_layer(target),
                                 if stacked { " (empilée automatiquement)" } else { "" },
                                 if anchor.is_some() {
                                     " (ancré dans le trou Technic)"
                                 } else {
                                     ""
-                                }
+                                },
+                                if centre { " (centré sur le trou)" } else { "" }
                             ),
                             false,
                         );
@@ -4160,13 +4171,16 @@ fn draw_piece_vue_complete(
             return;
         }
         Kind::Pin => {
-            // axe local y à mi-hauteur (z0 + 0,5 brique), profil de révolution
+            // axe local y à mi-hauteur (z0 + 0,5 brique), profil de révolution ;
+            // l'axe est sur le bord local x=0 (coordonnée entière) — même
+            // convention que draw_pin_3d/draw_pin_2d — pour pouvoir coïncider
+            // avec les trous Technic, qui sont entre les tenons
             let v_c = z2v(z0 + 0.5);
             let connecteur = is_connecteur(&p.piece_type);
             if long_y {
                 // vue dans l'axe : disque de l'extrémité la plus proche
-                let (hx, hy) = rot_map(p.rot, wl, hl, wl / 2.0, 0.0);
-                let (tx, ty) = rot_map(p.rot, wl, hl, wl / 2.0, hl);
+                let (hx, hy) = rot_map(p.rot, wl, hl, 0.0, 0.0);
+                let (tx, ty) = rot_map(p.rot, wl, hl, 0.0, hl);
                 let (hx, hy) = (p.x as f32 + hx, p.y as f32 + hy);
                 let (tx, ty) = (p.x as f32 + tx, p.y as f32 + ty);
                 let tete_proche = match vue {
@@ -4174,7 +4188,7 @@ fn draw_piece_vue_complete(
                     VueOrtho::Gauche => hx < tx, // observateur −x
                     VueOrtho::Droite => hx > tx, // observateur +x
                 };
-                let centre = egui::pos2(sx(w2u(wl / 2.0, 0.0)), sy(v_c));
+                let centre = egui::pos2(sx(w2u(0.0, 0.0)), sy(v_c));
                 if connecteur {
                     // double embout symétrique : la collerette centrale
                     // (r=0,40) dépasse autour de l'embout proche (r=0,315),
@@ -4197,18 +4211,18 @@ fn draw_piece_vue_complete(
                     let (t1, r1) = win[0];
                     let (t2, r2) = win[1];
                     let quad = [
-                        egui::pos2(sx(w2u(wl / 2.0, t1)), sy(v_c + r1)),
-                        egui::pos2(sx(w2u(wl / 2.0, t2)), sy(v_c + r2)),
-                        egui::pos2(sx(w2u(wl / 2.0, t2)), sy(v_c - r2)),
-                        egui::pos2(sx(w2u(wl / 2.0, t1)), sy(v_c - r1)),
+                        egui::pos2(sx(w2u(0.0, t1)), sy(v_c + r1)),
+                        egui::pos2(sx(w2u(0.0, t2)), sy(v_c + r2)),
+                        egui::pos2(sx(w2u(0.0, t2)), sy(v_c - r2)),
+                        egui::pos2(sx(w2u(0.0, t1)), sy(v_c - r1)),
                     ];
                     painter.add(egui::Shape::convex_polygon(quad.to_vec(), couleur, stylo));
                 }
                 for &(t, r) in &prof {
                     painter.line_segment(
                         [
-                            egui::pos2(sx(w2u(wl / 2.0, t)), sy(v_c - r)),
-                            egui::pos2(sx(w2u(wl / 2.0, t)), sy(v_c + r)),
+                            egui::pos2(sx(w2u(0.0, t)), sy(v_c - r)),
+                            egui::pos2(sx(w2u(0.0, t)), sy(v_c + r)),
                         ],
                         stylo,
                     );
@@ -4221,8 +4235,8 @@ fn draw_piece_vue_complete(
                         for dr in [-PIN_BORE_R, PIN_BORE_R] {
                             ligne_pointillee(
                                 painter,
-                                egui::pos2(sx(w2u(wl / 2.0, t_a)), sy(v_c + dr)),
-                                egui::pos2(sx(w2u(wl / 2.0, t_b)), sy(v_c + dr)),
+                                egui::pos2(sx(w2u(0.0, t_a)), sy(v_c + dr)),
+                                egui::pos2(sx(w2u(0.0, t_b)), sy(v_c + dr)),
                                 stylo_fin,
                             );
                         }
@@ -4825,39 +4839,43 @@ fn draw_pin_2d(
     name: &str,
 ) {
     let rot = |p: Pos2| rotate_pt(p, center, ang);
-    // 180/270 : l'axe est mirroré (tête à l'autre extrémité)
-    let flip = matches!(norm_rot(prot), 180 | 270);
     painter.add(egui::Shape::convex_polygon(
         piece_corners(ox, oy, w, h, cell, center, ang),
         color,
         Stroke::new(1.0_f32, bl(BL_BLACK)),
     ));
-    let axis_y = h >= w;
-    let len = if axis_y { h } else { w } as f32;
-    let (cx, cy) = (ox + w as f32 * cell / 2.0, oy + h as f32 * cell / 2.0);
+    // dimensions locales (non tournées) : (w, h) est l'emprise tournée
+    let (wl, hl) = match norm_rot(prot) {
+        90 | 270 => (h, w),
+        _ => (w, h),
+    };
+    let (wlf, hlf) = (wl as f32, hl as f32);
+    // axe du pin : bord local x=0 (même convention que draw_pin_3d) —
+    // coordonnée entière, alignable sur les trous Technic entre les tenons.
+    // Les extrémités de l'axe dans le repère de l'emprise tournée :
+    let (a0, a1) = rot_map(prot, wlf, hlf, 0.0, 0.0);
+    let (b0, b1) = rot_map(prot, wlf, hlf, 0.0, hlf);
+    let pa = egui::pos2(ox + a0 * cell, oy + a1 * cell);
+    let pb = egui::pos2(ox + b0 * cell, oy + b1 * cell);
+    // vecteur unitaire le long de l'axe et perpendiculaire (écran)
+    let (dx, dy) = (pb.x - pa.x, pb.y - pa.y);
+    let lpx = (dx * dx + dy * dy).sqrt().max(1e-6);
+    let (ux, uy) = (dx / lpx, dy / lpx);
+    let (vx, vy) = (-uy, ux);
     let dark = shade(color, -70); // contraste marqué pour lire le profil vu de dessus
-    let prof = pin_profile_of(name, len);
+    let prof = pin_profile_of(name, hlf);
     for win in prof.windows(2) {
         let (t1, r1) = win[0];
         let (t2, r2) = win[1];
-        let (t1, t2) = if flip { (len - t2, len - t1) } else { (t1, t2) };
         let r = r1.max(r2) * cell;
-        let (a, b) = if axis_y {
-            (
-                egui::pos2(cx - r, oy + t1 * cell),
-                egui::pos2(cx + r, oy + t2 * cell),
-            )
-        } else {
-            (
-                egui::pos2(ox + t1 * cell, cy - r),
-                egui::pos2(ox + t2 * cell, cy + r),
-            )
-        };
+        // quad : de t1 à t2 le long de l'axe, ±r perpendiculairement
+        let p1 = egui::pos2(pa.x + ux * t1 * cell, pa.y + uy * t1 * cell);
+        let p2 = egui::pos2(pa.x + ux * t2 * cell, pa.y + uy * t2 * cell);
         let quad = [
-            rot(a),
-            rot(egui::pos2(b.x, a.y)),
-            rot(b),
-            rot(egui::pos2(a.x, b.y)),
+            rot(egui::pos2(p1.x + vx * r, p1.y + vy * r)),
+            rot(egui::pos2(p2.x + vx * r, p2.y + vy * r)),
+            rot(egui::pos2(p2.x - vx * r, p2.y - vy * r)),
+            rot(egui::pos2(p1.x - vx * r, p1.y - vy * r)),
         ];
         painter.add(egui::Shape::convex_polygon(quad.to_vec(), dark, Stroke::NONE));
     }
@@ -4879,9 +4897,11 @@ fn draw_pin_3d(
     c: f32,
     s: f32,
 ) {
-    let wlf = wl as f32;
     let len = hl as f32;
-    let lxc = wlf / 2.0;
+    // axe sur le bord local x=0 (coordonnée entière) : les trous Technic
+    // étant entre les tenons (positions entières), l'axe du pin peut ainsi
+    // coïncider exactement avec l'axe d'un trou (voir pin_anchor)
+    let lxc = 0.0;
     let zc = z0 + 0.5; // mi-hauteur de couche = axe des trous Technic
     let map3 = |lx: f32, ly: f32, z: f32| -> [f32; 3] {
         let (bx, by) = slope_map(p.x, p.y, p.rot, wl, hl, lx, ly);

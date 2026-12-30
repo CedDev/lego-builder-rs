@@ -1068,9 +1068,10 @@ fn add_technic(mb: &mut MeshBuilder, p: &Placement, wl: i32, hl: i32, z0: f32, z
 /// avec le backface culling actif, exactement un des deux est dessiné —
 /// robustesse garantie quel que soit le sens de winding.
 fn add_pin(mb: &mut MeshBuilder, p: &Placement, wl: i32, hl: i32, z0: f32, col: [f32; 3]) {
-    let wlf = wl as f32;
     let len = hl as f32;
-    let lxc = wlf / 2.0;
+    // axe sur le bord local x=0 (même convention que draw_pin_3d) : alignable
+    // sur les trous Technic, qui sont entre les tenons (positions entières)
+    let lxc = 0.0;
     let zc = z0 + 0.5;
     let prot = p.rot;
     let map_pt = |lx: f32, ly: f32, z: f32| -> [f32; 3] {

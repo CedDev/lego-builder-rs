@@ -1051,35 +1051,121 @@ pub fn stack_target_layer(
     None
 }
 
-/// Ancrage d'un pin (Kind::Pin) dans le trou d'une pièce Technic située
-/// en dessous : renvoie la couche (en tiers) de la barre Technic la plus
-/// haute dont l'empreinte recouvre (x, y) et dont le sommet est sous
-/// `from_layer`, ou None si la pièce n'est pas un pin ou si aucune barre
-/// Technic ne se trouve en dessous. L'axe du pin (à mi-hauteur de la
-/// pièce) s'aligne alors sur l'axe du trou de la barre (également à
-/// mi-hauteur).
-pub fn pin_anchor_layer(
+/// Résultat de l'ancrage d'un pin dans les trous d'une pièce Technic.
+pub struct PinAnchor {
+    /// Couche (en tiers) de la pièce Technic : l'axe du pin (mi-hauteur de
+    /// couche) s'aligne alors sur l'axe des trous.
+    pub layer: i32,
+    /// Position calée (en cases) pour que l'axe du pin soit centré sur la
+    /// ligne de trou la plus proche.
+    pub x: i32,
+    pub y: i32,
+}
+
+/// Ancrage d'un pin (Kind::Pin) dans les trous d'une pièce Technic située
+/// en dessous. Convention : l'axe du pin est sur le BORD de son empreinte
+/// (coordonnée entière, voir les rendus draw_pin_*), comme les trous
+/// Technic qui sont entre les tenons (positions entières, cf. hole_positions
+/// et le LDraw 3700) — les deux axes peuvent donc coïncider exactement.
+/// Renvoie None si ce n'est pas un pin, si aucune pièce Technic recouvrante
+/// ne se trouve sous `from_layer`, ou si aucun de ses trous n'est parallèle
+/// à l'axe du pin. Sinon : la couche de la pièce Technic la plus haute et
+/// la position décalée d'un nombre entier de cases pour centrer l'axe du
+/// pin sur la ligne de trou la plus proche.
+pub fn pin_anchor(
     model: &[Placement],
     piece_type: &str,
     rot: i32,
     x: i32,
     y: i32,
     from_layer: i32,
-) -> Option<i32> {
+) -> Option<PinAnchor> {
     let (w, h, kind) = piece_dims(piece_type, rot);
     if kind != Kind::Pin {
         return None;
     }
-    model
-        .iter()
-        .filter(|p| {
-            let (pw, ph, pkind) = piece_dims(&p.piece_type, p.rot);
-            pkind == Kind::Technic
-                && p.z3() <= from_layer
-                && rects_overlap(x, y, w, h, p.x, p.y, pw, ph)
-        })
-        .map(|p| p.z3())
-        .max()
+    // dimensions locales (non tournées) du pin
+    let (wl, hl) = match norm_rot(rot) {
+        90 | 270 => (h, w),
+        _ => (w, h),
+    };
+    let (wlf, hlf) = (wl as f32, hl as f32);
+    // axe du pin : segment local (0,0)-(0,hl) — bord local x=0 — projeté
+    // dans le monde ; direction et coordonnée perpendiculaire (constante)
+    let (a0, a1) = rot_map(rot, wlf, hlf, 0.0, 0.0);
+    let (b0, b1) = rot_map(rot, wlf, hlf, 0.0, hlf);
+    let axis_along_x = (b0 - a0).abs() > (b1 - a1).abs();
+    let pin_perp = if axis_along_x {
+        y as f32 + a1
+    } else {
+        x as f32 + a0
+    };
+    // pièces Technic recouvrantes sous from_layer dont les trous sont
+    // parallèles à l'axe du pin ; on retient la couche la plus haute et
+    // toutes les lignes de trou de cette couche
+    let mut best: Option<(i32, Vec<f32>)> = None;
+    for p in model.iter() {
+        let (pw, ph, pkind) = piece_dims(&p.piece_type, p.rot);
+        if pkind != Kind::Technic || p.z3() > from_layer {
+            continue;
+        }
+        if !rects_overlap(x, y, w, h, p.x, p.y, pw, ph) {
+            continue;
+        }
+        let Some(d) = piece_def(&p.piece_type) else {
+            continue;
+        };
+        // direction des trous (axe local x) dans le monde
+        let (nx, ny) = rot_normal(p.rot, 1.0, 0.0);
+        let hole_along_x = nx.abs() > ny.abs();
+        if hole_along_x != axis_along_x {
+            continue; // trous perpendiculaires : le pin ne peut pas y entrer
+        }
+        // dimensions locales de la barre
+        let (bwl, bhl) = match norm_rot(p.rot) {
+            90 | 270 => (ph, pw),
+            _ => (pw, ph),
+        };
+        // lignes de trou : points locaux (0, hy) projetés dans le monde ;
+        // la coordonnée perpendiculaire est constante le long de la ligne
+        let mut lines = Vec::new();
+        for hy in hole_positions(&d) {
+            let (hx0, hy0) = rot_map(p.rot, bwl as f32, bhl as f32, 0.0, hy);
+            let perp = if hole_along_x {
+                p.y as f32 + hy0
+            } else {
+                p.x as f32 + hx0
+            };
+            lines.push(perp);
+        }
+        if lines.is_empty() {
+            continue;
+        }
+        match &mut best {
+            Some((z3, ls)) if *z3 == p.z3() => ls.extend(lines),
+            Some((z3, _)) if *z3 > p.z3() => {}
+            _ => best = Some((p.z3(), lines)),
+        }
+    }
+    let (z3, lines) = best?;
+    // ligne de trou la plus proche de l'axe du pin -> décalage entier
+    let mut target = lines[0];
+    for &l in &lines {
+        if (l - pin_perp).abs() < (target - pin_perp).abs() {
+            target = l;
+        }
+    }
+    let shift = (target - pin_perp).round() as i32;
+    let (nx, ny) = if axis_along_x {
+        (x, y + shift)
+    } else {
+        (x + shift, y)
+    };
+    Some(PinAnchor {
+        layer: z3,
+        x: nx,
+        y: ny,
+    })
 }
 
 /// Déplace une pièce (repérée par son `id`) vers une nouvelle origine
@@ -2353,45 +2439,51 @@ mod tests {
     }
 
     #[test]
-    fn test_pin_anchor_layer() {
-        // un pin placé au-dessus d'une barre Technic s'ancre dans son trou :
-        // il prend la couche de la barre (axe du pin aligné sur l'axe du
-        // trou, tous deux à mi-hauteur de la pièce)
+    fn test_pin_anchor() {
+        // barre Technic 1x4 en (2,2) rot 0, couche 1 (z3=3) : empreinte
+        // x∈[2,3[, y∈[2,6[ ; trous entre les tenons aux lignes y = 3, 4, 5
+        // (axe des trous selon x, à mi-hauteur z = 1,5)
         let mut model = vec![];
         add_piece(&mut model, "Technic Bar 1x4", "Gris", 2, 2, 3, 0, false);
-        // barre 1x4 en (2,2) couche 1 (3 tiers) : empreinte x∈[2,3[, y∈[2,6[.
-        // le pin 1x2 demandé en (2,3) couche 2 recouvre la barre -> il
-        // s'ancre sur la couche de la barre
-        assert_eq!(
-            pin_anchor_layer(&model, "Pin à friction 1x2", 0, 2, 3, 6),
-            Some(3)
-        );
-        // empreinte du pin à côté de la barre (sans recouvrement) : pas
-        // d'ancrage
-        assert_eq!(
-            pin_anchor_layer(&model, "Pin à friction 1x2", 0, 5, 2, 6),
-            None
-        );
-        // pas de pièce Technic en dessous : pas d'ancrage
-        assert_eq!(
-            pin_anchor_layer(&model, "Pin à friction 1x2", 0, 2, 3, 2),
-            None
-        );
+        // pin 1x2 rot 90 (axe selon x, parallèle aux trous) cliqué en (2,3) :
+        // axe du pin (bord de l'empreinte) déjà sur la ligne de trou y=4
+        let a = pin_anchor(&model, "Pin à friction 1x2", 90, 2, 3, 6).expect("ancrage");
+        assert_eq!((a.layer, a.x, a.y), (3, 2, 3));
+        // cliqué en (2,5) : axe du pin en y=6, ligne de trou la plus proche
+        // y=5 -> décalage d'une case pour centrer l'axe sur le trou
+        let a = pin_anchor(&model, "Pin à friction 1x2", 90, 2, 5, 6).expect("ancrage calé");
+        assert_eq!((a.layer, a.x, a.y), (3, 2, 4));
+        // pin perpendiculaire aux trous (rot 0, axe selon y) : pas d'ancrage
+        assert!(pin_anchor(&model, "Pin à friction 1x2", 0, 2, 3, 6).is_none());
+        // pas de pièce Technic sous from_layer : pas d'ancrage
+        assert!(pin_anchor(&model, "Pin à friction 1x2", 90, 2, 3, 2).is_none());
+        // empreinte sans recouvrement : pas d'ancrage
+        assert!(pin_anchor(&model, "Pin à friction 1x2", 90, 10, 10, 6).is_none());
         // une brique ordinaire ne déclenche pas l'ancrage
-        assert_eq!(
-            pin_anchor_layer(&model, "Brique 1x2", 0, 2, 3, 6),
-            None
-        );
-        // la barre la plus haute sous from_layer l'emporte
+        assert!(pin_anchor(&model, "Brique 1x2", 90, 2, 3, 6).is_none());
+        // la barre la plus haute (avec trous parallèles) l'emporte
         add_piece(&mut model, "Technic Bar 1x4", "Noir", 2, 2, 9, 0, false);
-        assert_eq!(
-            pin_anchor_layer(&model, "Pin à friction 1x2", 0, 2, 3, 12),
-            Some(9)
-        );
+        let a = pin_anchor(&model, "Pin à friction 1x2", 90, 2, 3, 12).expect("ancrage haut");
+        assert_eq!(a.layer, 9);
         // ... mais pas une barre au-dessus de from_layer
-        assert_eq!(
-            pin_anchor_layer(&model, "Pin à friction 1x2", 0, 2, 3, 6),
-            Some(3)
-        );
+        let a = pin_anchor(&model, "Pin à friction 1x2", 90, 2, 3, 6).expect("ancrage bas");
+        assert_eq!(a.layer, 3);
+        // barre rot 90 (trous selon y) + pin rot 0 (axe selon y) : parallèle
+        let mut model = vec![];
+        add_piece(&mut model, "Technic Bar 1x4", "Gris", 2, 2, 0, 90, false);
+        // barre rot 90 en (2,2) : empreinte x∈[2,6[, y∈[2,3[ ; trous aux
+        // lignes x = 3, 4, 5 (axe selon y)
+        let a = pin_anchor(&model, "Pin à friction 1x2", 0, 3, 2, 3).expect("ancrage rot90");
+        assert_eq!(a.layer, 0);
+        // axe du pin rot 0 : bord local x=0 -> x monde = px ; cliqué en px=3,
+        // l'axe est déjà sur la ligne de trou x=3
+        assert_eq!((a.x, a.y), (3, 2));
+        // cliqué en px=5 : axe en x=5... ligne de trou la plus proche x=5
+        let a = pin_anchor(&model, "Pin à friction 1x2", 0, 5, 2, 3).expect("ancrage rot90 bis");
+        assert_eq!((a.x, a.y), (5, 2));
+        // cliqué en px=2 : axe en x=2, ligne de trou la plus proche x=3
+        // -> calage d'une case pour centrer l'axe sur le trou
+        let a = pin_anchor(&model, "Pin à friction 1x2", 0, 2, 2, 3).expect("calage rot90");
+        assert_eq!((a.x, a.y), (3, 2));
     }
 }

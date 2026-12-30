@@ -1348,8 +1348,9 @@ struct LegoApp {
     design_search: String,
     status: String,
     status_error: bool,
-    /// Prototype de rendu 3D GPU (OpenGL via callback egui_glow).
-    gl_gpu: bool,
+    /// Rendu 3D logiciel (peintre egui) au lieu du GPU OpenGL — le GPU
+    /// est le mode par défaut, cette case l'active à la demande.
+    sans_gpu: bool,
     gl_shared: Arc<Mutex<gl3d::Shared>>,
     gl_cb: Arc<dyn std::any::Any + Send + Sync>,
     gl_cache_key: u64,
@@ -1408,7 +1409,7 @@ impl LegoApp {
             design_search: String::new(),
             status: String::new(),
             status_error: false,
-            gl_gpu: false,
+            sans_gpu: false, // GPU par défaut
             gl_shared,
             gl_cb,
             gl_cache_key: 0,
@@ -2792,8 +2793,8 @@ impl LegoApp {
         let unit_cy = (min_uy + max_uy - zmax * ISO_D) / 2.0;
         let origin = rect.center() - egui::vec2(unit_cx * cell, unit_cy * cell);
 
-        if self.gl_gpu {
-            // ----- Prototype 3D GPU : la scène est dessinée par OpenGL -----
+        if !self.sans_gpu {
+            // ----- Rendu 3D GPU (défaut) : la scène est dessinée par OpenGL -----
             // dans un callback de peinture egui (z-buffer, éclairage GPU).
             let key = model_hash(&self.model);
             if key != self.gl_cache_key {
@@ -6095,10 +6096,12 @@ impl eframe::App for LegoApp {
                 ui.selectable_value(&mut self.view_3d, true, "❄ 3D");
                 if self.view_3d {
                     ui.separator();
-                    ui.checkbox(&mut self.gl_gpu, "⚡ 3D GPU (prototype)")
+                    ui.checkbox(&mut self.sans_gpu, "🖥 Sans GPU (rendu logiciel)")
                         .on_hover_text(
-                            "Rendu OpenGL dans un callback egui : z-buffer, éclairage par fragment. \
-                             Prototype : pièces Technic/phares simplifiées en boîtes.",
+                            "Par défaut, la vue 3D utilise le rendu OpenGL GPU (z-buffer, \
+                             éclairage par fragment). Cochez pour revenir au rendu logiciel \
+                             egui (tri peintre). Rendu GPU : prototype, pièces Technic/phares \
+                             simplifiées en boîtes.",
                         );
                 }
                 ui.separator();

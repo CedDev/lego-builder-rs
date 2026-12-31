@@ -7,8 +7,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-pub const GRID_W: i32 = 32;
-pub const GRID_H: i32 = 32;
+// Plateau de construction : 40 x 40 tenons (extensible via ces constantes).
+pub const GRID_W: i32 = 40;
+pub const GRID_H: i32 = 40;
 
 pub const BRICK_HEIGHT: f32 = 1.0;
 pub const PLATE_HEIGHT: f32 = 1.0 / 3.0;
@@ -2080,12 +2081,14 @@ mod tests {
         // noms invalides refusés
         assert!(piece_def("Truc 1x1").is_none());
         assert!(piece_def("Brique 0x3").is_none());
-        assert!(piece_def("Brique 3x33").is_none());
-        assert!(piece_def("Brique 33x3").is_none());
-        // jusqu'à la taille de la grille (32) : plaques grande taille OK
-        assert_eq!(piece_dims("Plaque 32x32", 0), (32, 32, Kind::Plate));
-        assert_eq!(piece_dims("Plaque 32x32", 90), (32, 32, Kind::Plate));
-        assert_eq!(piece_dims("Brique 1x32", 0), (1, 32, Kind::Brick));
+        assert!(piece_def(&format!("Brique 3x{}", GRID_H + 1)).is_none());
+        assert!(piece_def(&format!("Brique {}x3", GRID_W + 1)).is_none());
+        // jusqu'à la taille de la grille : plaques grande taille OK
+        let grande = format!("Plaque {0}x{0}", GRID_W);
+        assert_eq!(piece_dims(&grande, 0), (GRID_W, GRID_W, Kind::Plate));
+        assert_eq!(piece_dims(&grande, 90), (GRID_W, GRID_W, Kind::Plate));
+        let longue = format!("Brique 1x{}", GRID_H);
+        assert_eq!(piece_dims(&longue, 0), (1, GRID_H, Kind::Brick));
         assert!(piece_def("Brique abc").is_none());
         // une pièce à taille libre fonctionne dans le modèle
         let mut model = vec![];

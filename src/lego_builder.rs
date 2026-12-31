@@ -19,6 +19,14 @@ pub const PLATE_HEIGHT: f32 = 1.0 / 3.0;
 /// en 4/3 repoussée en 2 au lieu de 5/3). 1e-4 brique ≈ 0,001 mm — très
 /// inférieur au plus petit vrai chevauchement possible (1/3 de brique).
 pub const Z_EPS: f32 = 1e-4;
+/// Géométrie de la porte (Kind::Door), façon pièce réelle Lego 60596
+/// « Door 1x4x6 » : un cadre (deux montants latéraux + linteau supérieur)
+/// de 1 tenon d'épaisseur, et un panneau central plus fin, en retrait.
+/// Unités : studs pour x (épaisseur) et y (largeur), briques pour z.
+/// L'empreinte grille reste 1×4 (verrouillée par category_rules).
+pub const DOOR_POST_W: f32 = 0.3; // largeur d'un montant latéral (selon y)
+pub const DOOR_LINTEL_H: f32 = 0.34; // hauteur du linteau (en briques)
+pub const DOOR_PANEL_T: f32 = 0.3; // épaisseur du panneau central (selon x)
 /// Ratio d'unités : 1 couche (hauteur de brique = 9,6 mm) = 1,2 stud (pas de
 /// 8 mm). Les rayons verticaux (axe z, en couches) d'un cercle physiquement
 /// rond doivent être divisés par ce ratio par rapport à son rayon horizontal
@@ -2436,6 +2444,19 @@ mod tests {
         let rules = category_rules(Kind::ShutterHolder);
         assert_eq!(rules.lock_width, Some(1));
         assert_eq!(rules.lock_length, Some(1));
+    }
+
+    #[test]
+    fn test_porte_cadre_panneau() {
+        // le cadre + panneau fin tiennent dans l'empreinte 1×4 de la porte
+        assert!(DOOR_PANEL_T > 0.0 && DOOR_PANEL_T < 1.0);
+        let px0 = (1.0 - DOOR_PANEL_T) / 2.0;
+        assert!(px0 > 0.0 && px0 + DOOR_PANEL_T <= 1.0);
+        assert!(2.0 * DOOR_POST_W < 4.0); // place pour le panneau entre montants
+        assert!(DOOR_LINTEL_H > 0.0 && DOOR_LINTEL_H < 6.0);
+        // l'empreinte grille et la hauteur de la porte sont inchangées
+        assert_eq!(piece_dims("Porte 1x4", 0), (1, 4, Kind::Door));
+        assert_eq!(piece_height_of("Porte 1x4"), 6.0 * BRICK_HEIGHT);
     }
 
     #[test]

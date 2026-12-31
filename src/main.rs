@@ -2379,34 +2379,16 @@ impl LegoApp {
                     painter.circle_filled(cc, stud_r * 0.5, Color32::from_rgb(30, 30, 30));
                 }
             } else if kind == Kind::Door {
-                // porte vue de dessus : panneau lisse + rainures + gond
-                let d = piece_def(&p.piece_type).expect("pièce inconnue");
+                // porte vue de dessus : le dessus du linteau couvre toute
+                // l'empreinte (le panneau fin est en retrait dessous) ;
+                // seul le gond du montant -y dépasse et reste visible
                 painter.add(egui::Shape::convex_polygon(
                     piece_corners(x0, y0, w, h, cell, center, ang),
                     color,
                     piece_stroke,
                 ));
                 if is_active {
-                    for k in 1..d.h {
-                        let (bx0, by0) = rot_map(p.rot, d.w as f32, d.h as f32, 0.0, k as f32);
-                        let (bx1, by1) =
-                            rot_map(p.rot, d.w as f32, d.h as f32, d.w as f32, k as f32);
-                        painter.line_segment(
-                            [
-                                rotate_pt(
-                                    origin + egui::vec2((p.x as f32 + bx0) * cell, (p.y as f32 + by0) * cell),
-                                    center,
-                                    ang,
-                                ),
-                                rotate_pt(
-                                    origin + egui::vec2((p.x as f32 + bx1) * cell, (p.y as f32 + by1) * cell),
-                                    center,
-                                    ang,
-                                ),
-                            ],
-                            Stroke::new(1.0_f32, shade(color, -45)),
-                        );
-                    }
+                    let d = piece_def(&p.piece_type).expect("pièce inconnue");
                     let (bx, by) = rot_map(p.rot, d.w as f32, d.h as f32, d.w as f32 / 2.0, 0.0);
                     let cc = rotate_pt(
                         origin + egui::vec2((p.x as f32 + bx) * cell, (p.y as f32 + by) * cell),
@@ -6013,20 +5995,46 @@ fn draw_piece_front(painter: &egui::Painter, rect: egui::Rect, piece_type: &str,
     }
 
     if def.kind == Kind::Door {
-        // porte vue de face : panneau rainuré + gond sur le bord gauche
-        let body =
-            egui::Rect::from_min_max(egui::pos2(x0, y_top), egui::pos2(x0 + l * s, y_bottom));
-        painter.rect_filled(body, zero, col);
-        painter.rect_stroke(body, zero, edge_stroke, egui::StrokeKind::Middle);
-        let nribs = (l * 2.0).round() as usize;
+        // porte vue de face, façon pièce réelle 60596 : cadre (montants
+        // latéraux + linteau supérieur) et panneau central plus fin en
+        // retrait (plus sombre), avec rainures et gond sur le montant gauche
+        let post_px = DOOR_POST_W * s;
+        let lintel_px = DOOR_LINTEL_H * BRICK_H * s; // DOOR_LINTEL_H en briques
+        let x1 = x0 + l * s;
+        // panneau central en retrait, entre les montants et sous le linteau
+        let panel = egui::Rect::from_min_max(
+            egui::pos2(x0 + post_px, y_top + lintel_px),
+            egui::pos2(x1 - post_px, y_bottom),
+        );
+        painter.rect_filled(panel, zero, shade(col, -18));
+        painter.rect_stroke(panel, zero, edge_stroke, egui::StrokeKind::Middle);
+        // rainures verticales du panneau
+        let nribs = ((l - 2.0 * DOOR_POST_W) * 2.0).round() as usize;
         for i in 1..nribs {
-            let rx = x0 + i as f32 * 0.5 * s;
-            painter.line_segment(
-                [egui::pos2(rx, y_top + 2.0), egui::pos2(rx, y_bottom - 2.0)],
-                Stroke::new(1.0_f32, shade(col, -45)),
-            );
+            let rx = x0 + post_px + i as f32 * 0.5 * s;
+            if rx < x1 - post_px {
+                painter.line_segment(
+                    [
+                        egui::pos2(rx, y_top + lintel_px + 2.0),
+                        egui::pos2(rx, y_bottom - 2.0),
+                    ],
+                    Stroke::new(1.0_f32, shade(col, -45)),
+                );
+            }
         }
-        let hc = egui::pos2(x0 - 0.10 * s, (y_top + y_bottom) / 2.0);
+        // cadre par-dessus : montants latéraux + linteau
+        let left_post =
+            egui::Rect::from_min_max(egui::pos2(x0, y_top), egui::pos2(x0 + post_px, y_bottom));
+        let right_post =
+            egui::Rect::from_min_max(egui::pos2(x1 - post_px, y_top), egui::pos2(x1, y_bottom));
+        let lintel =
+            egui::Rect::from_min_max(egui::pos2(x0, y_top), egui::pos2(x1, y_top + lintel_px));
+        for r in [left_post, right_post, lintel] {
+            painter.rect_filled(r, zero, col);
+            painter.rect_stroke(r, zero, edge_stroke, egui::StrokeKind::Middle);
+        }
+        // gond sur le montant gauche, à mi-hauteur
+        let hc = egui::pos2(x0 + post_px / 2.0, (y_top + y_bottom) / 2.0);
         painter.circle_filled(hc, (0.13 * s).max(2.0), shade(col, -25));
         painter.circle_stroke(hc, (0.13 * s).max(2.0), edge_stroke);
         return;
@@ -7109,9 +7117,18 @@ fn draw_window_decals_3d(
 
 /// Décals 3D d'une porte : rainures verticales sur les grandes faces ±x
 /// visibles + pastille de gond sur le bord à mi-hauteur.
-fn draw_door_decals_3d(
+/// Porte (Kind::Door) en vue 3D iso, façon pièce réelle Lego 60596 :
+/// cadre (deux montants latéraux + linteau supérieur, 1 tenon d'épaisseur)
+/// et panneau central plus fin (DOOR_PANEL_T) en retrait, avec rainures
+/// verticales sur le panneau et gond sur le montant -y. Les boîtes sont
+/// dessinées dans le repère local de la pièce (tourné par p.rot), avec le
+/// même culling/ombrage que le chemin générique de draw_piece_3d.
+#[allow(clippy::too_many_arguments)]
+fn draw_door_3d(
     painter: &egui::Painter,
     p: &Placement,
+    wl: i32,
+    hl: i32,
     z0: f32,
     z1: f32,
     color: Color32,
@@ -7120,33 +7137,99 @@ fn draw_door_decals_3d(
     s: f32,
     cell: f32,
 ) {
-    let Some(d) = piece_def(&p.piece_type) else {
-        return;
+    let d = piece_def(&p.piece_type).expect("pièce inconnue");
+    let (wlf, hlf) = (wl as f32, hl as f32);
+    let stroke = Stroke::new(1.0_f32, bl(BL_BLACK));
+    // point local (repère pièce) -> écran
+    let mp = |lx: f32, ly: f32, lz: f32| {
+        let (bx, by) = slope_map(p.x, p.y, p.rot, d.w, d.h, lx, ly);
+        iso(bx, by, lz)
     };
-    let (wl, hl) = (d.w as f32, d.h as f32);
-    for (lx, nx, ny) in [(0.0_f32, -1.0_f32, 0.0_f32), (wl, 1.0, 0.0)] {
-        let rnx = nx * c - ny * s;
-        let rny = nx * s + ny * c;
-        if rnx + rny <= 0.0 {
+    // normale locale -> monde (rotation pièce) puis plateau (c, s) ;
+    // renvoie l'ombrage si la face est tournée vers la caméra
+    let face_shade = |nx: f32, ny: f32, nz: f32| -> Option<i32> {
+        let (rx, ry) = rot_normal(p.rot, nx, ny);
+        let rnx = rx * c - ry * s;
+        let rny = rx * s + ry * c;
+        if rnx + rny + VIEW_Z * nz <= 0.0 {
+            return None;
+        }
+        Some(if nx == 0.0 && ny == 0.0 {
+            0 // dessus plat
+        } else if rnx.abs() >= rny.abs() {
+            -12
+        } else {
+            -25
+        })
+    };
+    // boîte locale axis-alignée : 5 faces (pas de dessous), culling + ombrage
+    let draw_box = |lx0: f32, ly0: f32, lx1: f32, ly1: f32, za: f32, zb: f32, teinte: i32| {
+        let faces: [((f32, f32, f32), [Pos2; 4]); 5] = [
+            (
+                (0.0, 0.0, 1.0),
+                [mp(lx0, ly0, zb), mp(lx1, ly0, zb), mp(lx1, ly1, zb), mp(lx0, ly1, zb)],
+            ),
+            (
+                (1.0, 0.0, 0.0),
+                [mp(lx1, ly0, zb), mp(lx1, ly1, zb), mp(lx1, ly1, za), mp(lx1, ly0, za)],
+            ),
+            (
+                (-1.0, 0.0, 0.0),
+                [mp(lx0, ly0, zb), mp(lx0, ly1, zb), mp(lx0, ly1, za), mp(lx0, ly0, za)],
+            ),
+            (
+                (0.0, 1.0, 0.0),
+                [mp(lx0, ly1, zb), mp(lx1, ly1, zb), mp(lx1, ly1, za), mp(lx0, ly1, za)],
+            ),
+            (
+                (0.0, -1.0, 0.0),
+                [mp(lx0, ly0, zb), mp(lx1, ly0, zb), mp(lx1, ly0, za), mp(lx0, ly0, za)],
+            ),
+        ];
+        for ((nx, ny, nz), quad) in faces {
+            if let Some(sh) = face_shade(nx, ny, nz) {
+                painter.add(egui::Shape::convex_polygon(
+                    quad.to_vec(),
+                    shade(color, sh + teinte),
+                    stroke,
+                ));
+            }
+        }
+    };
+    let post = DOOR_POST_W;
+    let lintel = DOOR_LINTEL_H;
+    let px0 = (wlf - DOOR_PANEL_T) / 2.0;
+    let px1 = wlf - px0;
+    // montants latéraux (sous le linteau) puis linteau pleine empreinte
+    draw_box(0.0, 0.0, wlf, post, z0, z1 - lintel, 0);
+    draw_box(0.0, hlf - post, wlf, hlf, z0, z1 - lintel, 0);
+    draw_box(0.0, 0.0, wlf, hlf, z1 - lintel, z1, 0);
+    // panneau central plus fin, en retrait (un peu plus sombre)
+    draw_box(px0, post, px1, hlf - post, z0, z1 - lintel, -6);
+    // rainures verticales du panneau sur ses faces ±x visibles
+    for (fx, nx) in [(px1, 1.0_f32), (px0, -1.0_f32)] {
+        if face_shade(nx, 0.0, 0.0).is_none() {
             continue;
         }
         let mut k = 1;
-        while (k as f32) * 0.5 < hl {
-            let ly = k as f32 * 0.5;
-            let (bx, by) = slope_map(p.x, p.y, p.rot, d.w, d.h, lx, ly);
-            painter.line_segment(
-                [iso(bx, by, z0 + 0.05), iso(bx, by, z1 - 0.05)],
-                Stroke::new(1.0_f32, shade(color, -45)),
-            );
+        while (k as f32) * 0.5 < hlf - post {
+            let ly = (k as f32) * 0.5;
+            if ly > post && ly < hlf - post {
+                painter.line_segment(
+                    [mp(fx, ly, z0 + 0.05), mp(fx, ly, z1 - lintel - 0.05)],
+                    Stroke::new(1.0_f32, shade(color, -45)),
+                );
+            }
             k += 1;
         }
     }
-    // gond : pastille sur le bord -y à mi-hauteur
-    let (bx, by) = slope_map(p.x, p.y, p.rot, d.w, d.h, wl / 2.0, 0.0);
-    let cc = iso(bx, by, (z0 + z1) / 2.0);
-    let r = (0.12 * cell).max(2.0);
-    painter.circle_filled(cc, r, shade(color, -60));
-    painter.circle_stroke(cc, r, Stroke::new(1.0_f32, shade(color, -90)));
+    // gond : pastille sur la face externe du montant -y, à mi-hauteur
+    if face_shade(0.0, -1.0, 0.0).is_some() {
+        let cc = mp(wlf / 2.0, 0.0, (z0 + z1) / 2.0);
+        let r = (0.12 * cell).max(2.0);
+        painter.circle_filled(cc, r, shade(color, -60));
+        painter.circle_stroke(cc, r, Stroke::new(1.0_f32, shade(color, -90)));
+    }
 }
 
 /// Coin local du barillet d'une charnière : (0,0) pour le mâle (tige),
@@ -7537,6 +7620,12 @@ fn draw_piece_3d(
         return;
     }
 
+    if kind == Kind::Door {
+        let d = piece_def(&p.piece_type).expect("pièce inconnue");
+        draw_door_3d(painter, p, d.w, d.h, z0, z1, color, iso, c, s, cell);
+        return;
+    }
+
     // faces : (normale 3D, polygone) — seules les faces tournées vers
     // la caméra sont dessinées
     let faces: Vec<((f32, f32, f32), Vec<Pos2>)> = if kind == Kind::Slope || kind == Kind::SlopeInv {
@@ -7627,8 +7716,6 @@ fn draw_piece_3d(
         draw_arch_decals_3d(painter, p, z0, z1, iso, c, s);
     } else if kind == Kind::Window {
         draw_window_decals_3d(painter, p, z0, z1, color, iso, c, s);
-    } else if kind == Kind::Door {
-        draw_door_decals_3d(painter, p, z0, z1, color, iso, c, s, cell);
     } else if kind == Kind::ShutterHolder {
         draw_shutter_holder_3d(painter, p, z0, z1, color, iso, c, s);
     }

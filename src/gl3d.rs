@@ -21,6 +21,7 @@ use crate::lego_builder::{
     is_connecteur, is_tire, piece_def, piece_dims, piece_height_of, piece_smooth, pin_profile_of,
     rack_teeth, slope_angle_of,
     wheel_holes, norm_rot, rot_normal, wheel_outline, Kind, Placement, GRID_H, GRID_W, LAYER_IN_STUDS,
+    DOOR_LINTEL_H, DOOR_PANEL_T, DOOR_POST_W,
     PIN_BORE_R, PIN_HEAD_R, PIN_TIP_R, RACK_TOOTH_H, RACK_TOOTH_LEAN, RACK_TOOTH_T,
 };
 use crate::{
@@ -1389,28 +1390,53 @@ pub fn build_mesh(model: &[Placement]) -> Vec<f32> {
                 );
             }
             Kind::Door => {
-                add_box(&mut mb, x, y, z0, wf, hf, z1, col);
-                // rainures verticales sombres sur les grandes faces ±x
+                // porte façon pièce réelle 60596 : cadre (montants latéraux
+                // + linteau, 1 tenon d'épaisseur) + panneau central plus fin
+                // (DOOR_PANEL_T) en retrait, rainures et gond. Boîtes locales
+                // (repère pièce) mappées en monde — rot multiple de 90° donc
+                // les boîtes restent alignées sur les axes.
+                let d = piece_def(&p.piece_type).expect("pièce inconnue");
+                let (wlf, hlf) = (d.w as f32, d.h as f32);
+                let mut add_local = |lx0: f32, ly0: f32, lx1: f32, ly1: f32, za: f32, zb: f32,
+                                     col: [f32; 3]| {
+                    let (ax, ay) = slope_map(p.x, p.y, p.rot, d.w, d.h, lx0, ly0);
+                    let (bx, by) = slope_map(p.x, p.y, p.rot, d.w, d.h, lx1, ly1);
+                    add_box(
+                        &mut mb,
+                        ax.min(bx),
+                        ay.min(by),
+                        za,
+                        (bx - ax).abs(),
+                        (by - ay).abs(),
+                        zb,
+                        col,
+                    );
+                };
+                let post = DOOR_POST_W;
+                let lintel = DOOR_LINTEL_H;
+                let px0 = (wlf - DOOR_PANEL_T) / 2.0;
+                let px1 = wlf - px0;
+                // montants (sous le linteau) + linteau pleine empreinte
+                add_local(0.0, 0.0, wlf, post, z0, z1 - lintel, col);
+                add_local(0.0, hlf - post, wlf, hlf, z0, z1 - lintel, col);
+                add_local(0.0, 0.0, wlf, hlf, z1 - lintel, z1, col);
+                // panneau central plus fin, en retrait (un peu plus sombre)
+                let panel_col = [col[0] * 0.85, col[1] * 0.85, col[2] * 0.85];
+                add_local(px0, post, px1, hlf - post, z0, z1 - lintel, panel_col);
+                // rainures verticales sombres sur les faces ±x du panneau
                 let dark = [col[0] * 0.6, col[1] * 0.6, col[2] * 0.6];
-                for (fx, nx) in [(x, -1.0f32), (x + wf, 1.0f32)] {
-                    let off = if nx > 0.0 { 0.002 } else { -0.002 };
-                    let mut k = 1;
-                    while (k as f32) * 0.5 < hf {
-                        let ly = y + k as f32 * 0.5;
-                        mb.quad(
-                            [fx + off, ly - 0.02, z0 + 0.05],
-                            [fx + off, ly + 0.02, z0 + 0.05],
-                            [fx + off, ly + 0.02, z1 - 0.05],
-                            [fx + off, ly - 0.02, z1 - 0.05],
-                            [nx, 0.0, 0.0],
-                            dark,
-                        );
-                        k += 1;
+                let mut k = 1;
+                while (k as f32) * 0.5 < hlf - post {
+                    let ly = (k as f32) * 0.5;
+                    if ly > post && ly < hlf - post {
+                        add_local(px1, ly - 0.02, px1 + 0.015, ly + 0.02, z0 + 0.05, z1 - lintel - 0.05, dark);
+                        add_local(px0 - 0.015, ly - 0.02, px0, ly + 0.02, z0 + 0.05, z1 - lintel - 0.05, dark);
                     }
+                    k += 1;
                 }
-                // gond : petit bloc qui dépasse sur le bord -y à mi-hauteur
+                // gond : petit bloc qui dépasse du montant -y à mi-hauteur
                 let zc = (z0 + z1) / 2.0;
-                add_box(&mut mb, x + wf / 2.0 - 0.1, y - 0.25, zc - 0.15, 0.2, 0.25, zc + 0.15, col);
+                add_local(wlf / 2.0 - 0.1, -0.15, wlf / 2.0 + 0.1, 0.0, zc - 0.15, zc + 0.15, col);
             }
             Kind::HingeMale | Kind::HingeFemale => {
                 add_box(&mut mb, x, y, z0, wf, hf, z1, col);

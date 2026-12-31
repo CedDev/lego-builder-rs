@@ -104,6 +104,12 @@ pub enum Kind {
     /// des montants d'extrémité et un treillis de barreaux diagonaux à 45°
     /// plus fins, centrés en épaisseur — catégorie Spéciales
     Fence,
+    /// Plaque 2x3 avec trou (ex. 3176 « Plate Modified 2x3 with Hole ») :
+    /// plaque 1/3 de brique dont la dernière rangée (selon y local) est
+    /// arrondie en demi-disque de rayon w/2, avec un trou VERTICAL ⌀ 4,8 mm
+    /// (rayon 0,3 stud, comme les trous Technic) centré dans l'arrondi ;
+    /// tenons sur les rangées plates seulement — catégorie Briques & Plaques
+    PlateHole,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -221,6 +227,7 @@ pub const PIECES: &[(&str, PieceDef)] = &[
     // clôture à treillis 3185 : 1 tenon d'épaisseur, longueur libre,
     // 2 briques de haut — catégorie Spéciales
     ("Clôture 1x4", PieceDef { w: 1, h: 4, kind: Kind::Fence, smooth: true, stud_holes: false }),
+    ("Plaque trouée 2x3", PieceDef { w: 2, h: 3, kind: Kind::PlateHole, smooth: false, stud_holes: false }),
 ];
 
 pub fn color_hex(name: &str) -> &'static str {
@@ -272,6 +279,7 @@ pub fn kind_prefix(kind: Kind) -> &'static str {
         Kind::HingeFemale => "Charnière à douille",
         Kind::ShutterHolder => "Support volet",
         Kind::Fence => "Clôture",
+        Kind::PlateHole => "Plaque trouée",
     }
 }
 
@@ -438,6 +446,7 @@ fn parse_piece_name(name: &str) -> Option<PieceDef> {
         "Porte" => Kind::Door,
         "Support volet" => Kind::ShutterHolder,
         "Clôture" => Kind::Fence,
+        "Plaque trouée" => Kind::PlateHole,
         "Charnière à tige" | "Charnière mâle" => Kind::HingeMale,
         "Charnière à douille" | "Charnière femelle" => Kind::HingeFemale,
         _ => return None,
@@ -534,6 +543,14 @@ pub fn category_rules(kind: Kind) -> CategoryRules {
         // clôture 3185 : épaisseur fixe 1 tenon, longueur libre
         Kind::Fence => CategoryRules {
             lock_width: Some(1),
+            lock_length: None,
+            side_holes: false,
+            hollow_studs: false,
+        },
+        // plaque trouée 3176 : largeur bloquée à 2 studs (partie plate +
+        // arrondi), longueur libre (l'arrondi et le trou s'adaptent)
+        Kind::PlateHole => CategoryRules {
+            lock_width: Some(2),
             lock_length: None,
             side_holes: false,
             hollow_studs: false,
@@ -933,6 +950,7 @@ pub fn piece_height(kind: Kind) -> f32 {
         Kind::Door => 6.0 * BRICK_HEIGHT,
         Kind::ShutterHolder => 2.0 * BRICK_HEIGHT,
         Kind::Fence => 2.0 * BRICK_HEIGHT,
+        Kind::PlateHole => PLATE_HEIGHT,
         _ => BRICK_HEIGHT,
     }
 }
@@ -2516,6 +2534,38 @@ mod tests {
         assert!(FENCE_POST_W > 0.0 && 2.0 * FENCE_POST_W < 4.0);
         assert!(FENCE_BAR_T > 0.0 && FENCE_BAR_T < 1.0); // centré en épaisseur
         assert!(FENCE_BAR_W > 0.0 && FENCE_BAR_W < 1.0);
+    }
+
+    #[test]
+    fn test_plaque_trouee_3176() {
+        // preset présent dans le catalogue, catégorie Briques & Plaques
+        // (fusion avec Kind::Brick / Kind::Plate côté interface)
+        let preset = PIECES
+            .iter()
+            .find(|(n, _)| *n == "Plaque trouée 2x3")
+            .expect("preset Plaque 2x3 trouée absent");
+        assert_eq!(preset.1.kind, Kind::PlateHole);
+        assert_eq!((preset.1.w, preset.1.h), (2, 3));
+        // dimensions et hauteur : empreinte 2x3, 1/3 de brique (plaque) ;
+        // rotation 90 → empreinte 3x2
+        assert_eq!(piece_dims("Plaque trouée 2x3", 0), (2, 3, Kind::PlateHole));
+        assert_eq!(piece_dims("Plaque trouée 2x3", 90), (3, 2, Kind::PlateHole));
+        assert_eq!(piece_height_of("Plaque trouée 2x3"), PLATE_HEIGHT);
+        // préfixe de catégorie et parsing aller-retour
+        assert_eq!(kind_prefix(Kind::PlateHole), "Plaque trouée");
+        assert_eq!(
+            parse_piece_name("Plaque trouée 2x3").map(|d| d.kind),
+            Some(Kind::PlateHole)
+        );
+        // tailles personnalisées : « Plaque trouée 2x5 »
+        assert_eq!(
+            parse_piece_name("Plaque trouée 2x5").map(|d| (d.w, d.h, d.kind)),
+            Some((2, 5, Kind::PlateHole))
+        );
+        // règles de catégorie : largeur verrouillée à 2, longueur libre
+        let rules = category_rules(Kind::PlateHole);
+        assert_eq!(rules.lock_width, Some(2));
+        assert_eq!(rules.lock_length, None);
     }
 
     #[test]

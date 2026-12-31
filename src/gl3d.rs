@@ -1389,6 +1389,69 @@ pub fn build_mesh(model: &[Placement]) -> Vec<f32> {
                     }
                 }
             }
+            Kind::PlateHole => {
+                // plaque trouée 3176 : extrémité arrondie (demi-disque de
+                // rayon w/2 en bout de y local) + trou VERTICAL ⌀4,8 mm
+                // centré dans l'arrondi. Tranches le long de x coupées
+                // autour du trou : vrai vide traversant (z-buffer GPU).
+                let d = piece_def(&p.piece_type).expect("pièce inconnue");
+                let (wlf, hlf) = (d.w as f32, d.h as f32);
+                let r_arr = wlf / 2.0;
+                let y_arr = hlf - r_arr;
+                let r_trou = STUD_RADIUS_STUDS;
+                let y_trou = hlf - r_arr / 2.0;
+                let y_max = |x: f32| -> f32 {
+                    let dx = x - wlf / 2.0;
+                    y_arr + (r_arr * r_arr - dx * dx).max(0.0).sqrt()
+                };
+                let add_local = |mb: &mut MeshBuilder, lx0: f32, ly0: f32, lx1: f32, ly1: f32,
+                                 za: f32, zb: f32| {
+                    let (ax, ay) = slope_map(p.x, p.y, p.rot, d.w, d.h, lx0, ly0);
+                    let (bx, by) = slope_map(p.x, p.y, p.rot, d.w, d.h, lx1, ly1);
+                    add_box(
+                        mb,
+                        ax.min(bx),
+                        ay.min(by),
+                        za,
+                        (bx - ax).abs(),
+                        (by - ay).abs(),
+                        zb,
+                        col,
+                    );
+                };
+                const N: i32 = 48;
+                for i in 0..N {
+                    let xa = wlf * i as f32 / N as f32;
+                    let xb = wlf * (i + 1) as f32 / N as f32;
+                    let xm = (xa + xb) / 2.0;
+                    let ym = y_max(xm);
+                    let dx = xm - wlf / 2.0;
+                    if dx.abs() < r_trou {
+                        let dy = (r_trou * r_trou - dx * dx).sqrt();
+                        if y_trou - dy > 1e-4 {
+                            add_local(&mut mb, xa, 0.0, xb, (y_trou - dy).min(ym), z0, z1);
+                        }
+                        if ym - (y_trou + dy) > 1e-4 {
+                            add_local(&mut mb, xa, y_trou + dy, xb, ym, z0, z1);
+                        }
+                    } else if ym > 1e-4 {
+                        add_local(&mut mb, xa, 0.0, xb, ym, z0, z1);
+                    }
+                }
+                if !smooth {
+                    for sx in 0..d.w {
+                        for sy in 0..d.h {
+                            let lx = sx as f32 + 0.5;
+                            let ly = sy as f32 + 0.5;
+                            if ly >= y_arr {
+                                continue;
+                            }
+                            let (bx, by) = slope_map(p.x, p.y, p.rot, d.w, d.h, lx, ly);
+                            add_stud(&mut mb, bx, by, z1, col);
+                        }
+                    }
+                }
+            }
             Kind::Window => {
                 add_box(&mut mb, x, y, z0, wf, hf, z1, col);
                 // ouvertures carrées sombres sur les 4 faces latérales

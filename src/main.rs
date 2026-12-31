@@ -135,6 +135,7 @@ fn category_indices(kind: Kind) -> Vec<usize> {
         .filter(|(_, (_, d))| {
             d.kind == kind
                 || (kind == Kind::Brick && d.kind == Kind::Plate)
+                || (kind == Kind::Brick && d.kind == Kind::PlateHole)
                 || (kind == Kind::Round && d.kind == Kind::RoundPlate)
                 || (kind == Kind::Arch && d.kind == Kind::ArchTall)
                 || (kind == Kind::Slope && d.kind == Kind::SlopeInv)
@@ -157,6 +158,7 @@ fn stock_cat(kind: Kind) -> Kind {
         Kind::HingeFemale => Kind::HingeMale,
         Kind::ShutterHolder => Kind::Window,
         Kind::Fence => Kind::Headlight,
+        Kind::PlateHole => Kind::Brick,
         k => k,
     }
 }
@@ -181,6 +183,7 @@ fn category_label(kind: Kind) -> &'static str {
         Kind::HingeMale | Kind::HingeFemale => "🔗 Charnières",
         Kind::ShutterHolder => "🪟 Fenêtres",
         Kind::Fence => "✨ Spéciales",
+        Kind::PlateHole => "Briques & Plaques",
     }
 }
 
@@ -1074,6 +1077,41 @@ fn draw_piece_preview(
                 }
             }
         }
+    } else if kind == Kind::PlateHole {
+        // aperçu plaque trouée 3176 : empreinte arrondie (demi-disque en bas),
+        // tenons sur les rangées plates, trou vertical sombre dans l'arrondi
+        let wlf = dw as f32;
+        let hlf = dh as f32;
+        let r_arr = wlf / 2.0;
+        let y_arr = hlf - r_arr;
+        let pt = |lx: f32, ly: f32| egui::pos2(pr.min.x + lx * scale, pr.min.y + ly * scale);
+        let mut poly: Vec<Pos2> = vec![pt(0.0, 0.0), pt(wlf, 0.0), pt(wlf, y_arr)];
+        const NA: i32 = 20;
+        for i in 0..=NA {
+            let a = i as f32 / NA as f32 * std::f32::consts::PI;
+            poly.push(pt(wlf / 2.0 + r_arr * a.cos(), y_arr + r_arr * a.sin()));
+        }
+        poly.push(pt(0.0, y_arr));
+        ui.painter().add(egui::Shape::convex_polygon(poly, color, stroke));
+        if !smooth {
+            for sx in 0..dw {
+                for sy in 0..dh {
+                    let ly = sy as f32 + 0.5;
+                    if ly >= y_arr {
+                        continue;
+                    }
+                    let c = pt(sx as f32 + 0.5, ly);
+                    ui.painter().circle_stroke(
+                        c,
+                        (scale * 0.3).max(2.0),
+                        Stroke::new(1.0_f32, Color32::from_black_alpha(80)),
+                    );
+                }
+            }
+        }
+        let cc = pt(wlf / 2.0, hlf - r_arr / 2.0);
+        ui.painter()
+            .circle_filled(cc, (scale * 0.3).max(2.0), Color32::from_rgb(30, 30, 30));
     } else if kind == Kind::Headlight {
         // aperçu brique phare : carré + trou central sombre
         ui.painter().rect_filled(pr, zero, color);
@@ -1425,7 +1463,12 @@ impl LegoApp {
     fn current_kind(&self) -> Kind {
         match self.category {
             Kind::Brick => {
-                if self.plate_mode {
+                // dans « Briques & Plaques », la plaque trouée 3176 a son
+                // propre type (préfixe, règles, hauteur) dès que son preset
+                // est choisi — comme la clôture dans Spéciales
+                if PIECES.get(self.piece_idx).map(|(_, d)| d.kind) == Some(Kind::PlateHole) {
+                    Kind::PlateHole
+                } else if self.plate_mode {
                     Kind::Plate
                 } else {
                     Kind::Brick
@@ -2547,6 +2590,59 @@ impl LegoApp {
                         painter.circle_filled(cc, stud_r * 0.5, Color32::from_rgb(30, 30, 30));
                     }
                 }
+            } else if kind == Kind::PlateHole {
+                // plaque trouée 3176 vue de dessus : empreinte arrondie
+                // (rectangle + demi-disque de rayon w/2 en bout de y local),
+                // tenons sur les rangées plates et trou vertical ⌀4,8 mm
+                // (cercle sombre, comme les trous Technic)
+                let d = piece_def(&p.piece_type).expect("pièce inconnue");
+                let (wl, hl) = (d.w as f32, d.h as f32);
+                let r_arr = wl / 2.0;
+                let y_arr = hl - r_arr; // centre du demi-disque
+                let pt = |lx: f32, ly: f32| {
+                    let (bx, by) = rot_map(p.rot, wl, hl, lx, ly);
+                    rotate_pt(
+                        origin + egui::vec2((p.x as f32 + bx) * cell, (p.y as f32 + by) * cell),
+                        center,
+                        ang,
+                    )
+                };
+                // polygone de l'empreinte : rectangle puis arc de demi-disque
+                let mut poly: Vec<Pos2> = vec![pt(0.0, 0.0), pt(wl, 0.0), pt(wl, y_arr)];
+                const NA: i32 = 24;
+                for i in 0..=NA {
+                    let a = i as f32 / NA as f32 * std::f32::consts::PI;
+                    poly.push(pt(wl / 2.0 + r_arr * a.cos(), y_arr + r_arr * a.sin()));
+                }
+                poly.push(pt(0.0, y_arr));
+                painter.add(egui::Shape::convex_polygon(poly, color, piece_stroke));
+                if is_active {
+                    // tenons sur les rangées plates (avant l'arrondi)
+                    for sx in 0..d.w {
+                        for sy in 0..d.h {
+                            let lx = sx as f32 + 0.5;
+                            let ly = sy as f32 + 0.5;
+                            if ly >= y_arr {
+                                continue;
+                            }
+                            let cc = pt(lx, ly);
+                            painter.circle(
+                                cc,
+                                stud_r,
+                                shade(color, 10),
+                                Stroke::new(1.0_f32, Color32::from_black_alpha(80)),
+                            );
+                        }
+                    }
+                    // trou vertical dans l'arrondi (cercle sombre + contour)
+                    let cc = pt(wl / 2.0, hl - r_arr / 2.0);
+                    painter.circle_filled(cc, 0.3 * cell, Color32::from_rgb(30, 30, 30));
+                    painter.circle_stroke(
+                        cc,
+                        0.3 * cell,
+                        Stroke::new(1.0_f32, Color32::from_black_alpha(120)),
+                    );
+                }
             } else {
                 painter.add(egui::Shape::convex_polygon(
                     piece_corners(x0, y0, w, h, cell, center, ang),
@@ -2910,16 +3006,27 @@ impl LegoApp {
         ));
 
         // tri « peintre » : profondeur le long de l'axe de vue (1, 1, VIEW_Z),
-        // du plus lointain au plus proche
+        // du plus lointain au plus proche. Clé = coin le plus lointain à z0
+        // (pas le centre) : une pièce posée SUR une autre a toujours un coin
+        // plus proche, donc elle est dessinée après — le tri par centre
+        // dessinlait par exemple une plaque par-dessus la brique posée dessus
+        // quand la plaque dépassait vers l'observateur.
         let mut sorted: Vec<(&Placement, f32)> = self
             .model
             .iter()
             .map(|p| {
                 let (w, h, _) = piece_dims(&p.piece_type, p.rot);
-                let bh = piece_height_of(&p.piece_type);
-                let (rx, ry) = rot(p.x as f32 + w as f32 / 2.0, p.y as f32 + h as f32 / 2.0);
-                let zc = p.z0() + bh / 2.0;
-                (p, rx + ry + VIEW_Z * zc)
+                let mut dmin = f32::INFINITY;
+                for (cx, cy) in [
+                    (p.x as f32, p.y as f32),
+                    (p.x as f32 + w as f32, p.y as f32),
+                    (p.x as f32, p.y as f32 + h as f32),
+                    (p.x as f32 + w as f32, p.y as f32 + h as f32),
+                ] {
+                    let (rx, ry) = rot(cx, cy);
+                    dmin = dmin.min(rx + ry);
+                }
+                (p, dmin + VIEW_Z * p.z0())
             })
             .collect();
         sorted.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
@@ -3514,10 +3621,41 @@ struct PieceProj {
 /// Projette toutes les pièces dans le plan de la vue, triées du plus
 /// lointain au plus proche (algorithme du peintre) ; à profondeur égale,
 /// du bas vers le haut.
+/// Centres u des tenons d'une plaque trouée (Kind::PlateHole) : uniquement
+/// les rangées plates (avant l'arrondi), projetés dans la vue et
+/// dédoublonnés (plusieurs rangées se projettent au même u).
+fn plate_hole_tenons_u(p: &Placement, vue: VueOrtho) -> Vec<f32> {
+    let Some(d) = piece_def(&p.piece_type) else {
+        return Vec::new();
+    };
+    let (wl, hl) = (d.w as f32, d.h as f32);
+    let y_arr = hl - wl / 2.0;
+    let mut us: Vec<f32> = Vec::new();
+    for sx in 0..d.w {
+        for sy in 0..d.h {
+            let ly = sy as f32 + 0.5;
+            if ly >= y_arr {
+                continue;
+            }
+            let (bx, by) = rot_map(p.rot, wl, hl, sx as f32 + 0.5, ly);
+            let (wx, wy) = (p.x as f32 + bx, p.y as f32 + by);
+            let u = match vue {
+                VueOrtho::Face => wx,
+                VueOrtho::Gauche => -wy,
+                VueOrtho::Droite => wy,
+            };
+            if !us.iter().any(|&v| (v - u).abs() < 0.01) {
+                us.push(u);
+            }
+        }
+    }
+    us
+}
+
 fn projeter_pieces(model: &[Placement], vue: VueOrtho) -> Vec<PieceProj> {
     let mut liste = Vec::new();
     for (idx, p) in model.iter().enumerate() {
-        let (w, h, _) = piece_dims(&p.piece_type, p.rot);
+        let (w, h, kind) = piece_dims(&p.piece_type, p.rot);
         let z0 = p.z0();
         let v0 = z0 * LAYER_IN_STUDS;
         let v_corps = (z0 + piece_height_of(&p.piece_type)) * LAYER_IN_STUDS;
@@ -3547,6 +3685,11 @@ fn projeter_pieces(model: &[Placement], vue: VueOrtho) -> Vec<PieceProj> {
                 -(p.x as f32),
                 (0..h).map(|j| p.y as f32 + j as f32 + 0.5).collect(),
             ),
+        };
+        let tenons = if kind == Kind::PlateHole && avec_tenons {
+            plate_hole_tenons_u(p, vue)
+        } else {
+            tenons
         };
         liste.push(PieceProj {
             idx,
@@ -3870,6 +4013,34 @@ fn draw_vue_dessus_piece(
                 0.0,
                 rot,
             );
+        }
+        Kind::PlateHole => {
+            // plaque trouée 3176 vue de dessus : empreinte arrondie
+            // (rectangle + demi-disque de rayon w/2 en bout de y local),
+            // tenons sur les rangées plates, trou vertical visible
+            // (cercle rempli du fond = on voit à travers)
+            let r_arr = wl / 2.0;
+            let y_arr = hl - r_arr;
+            let mut poly: Vec<Pos2> = vec![local(0.0, 0.0), local(wl, 0.0), local(wl, y_arr)];
+            const NA: i32 = 24;
+            for i in 0..=NA {
+                let a = i as f32 / NA as f32 * std::f32::consts::PI;
+                poly.push(local(wl / 2.0 + r_arr * a.cos(), y_arr + r_arr * a.sin()));
+            }
+            poly.push(local(0.0, y_arr));
+            painter.add(egui::Shape::convex_polygon(poly, remplir, stylo));
+            for sx in 0..wl as i32 {
+                for sy in 0..hl as i32 {
+                    let lx = sx as f32 + 0.5;
+                    let ly = sy as f32 + 0.5;
+                    if ly >= y_arr {
+                        continue;
+                    }
+                    painter.circle(local(lx, ly), stud_r, remplir, stylo_fin);
+                }
+            }
+            let cc = local(wl / 2.0, hl - r_arr / 2.0);
+            painter.circle(cc, STUD_RADIUS_STUDS * cell, fond, stylo_fin);
         }
         _ => {
             // pièce rectangulaire : emprise tournée + tenons en cercles
@@ -4691,6 +4862,22 @@ fn draw_piece_vue_complete(
                     painter,
                     egui::pos2(sx(u), sy(v_base)),
                     egui::pos2(sx(u), sy(v_haut)),
+                    stylo,
+                );
+            }
+        }
+        Kind::PlateHole => {
+            // trou VERTICAL ⌀4,8 mm dans l'arrondi : caché dans toutes les
+            // vues latérales → deux lignes pointillées verticales à
+            // u = centre du trou ± rayon
+            let r_arr = wl / 2.0;
+            let y_trou = hl - r_arr / 2.0;
+            let u_c = w2u(wl / 2.0, y_trou);
+            for du in [-STUD_RADIUS_STUDS, STUD_RADIUS_STUDS] {
+                ligne_pointillee(
+                    painter,
+                    egui::pos2(sx(u_c + du), sy(z2v(z0))),
+                    egui::pos2(sx(u_c + du), sy(z2v(z1))),
                     stylo,
                 );
             }
@@ -5794,6 +5981,7 @@ fn draw_piece_front(painter: &egui::Painter, rect: egui::Rect, piece_type: &str,
         // (BRICK_H = hauteur d'1 brique en studs)
         Kind::Slope | Kind::SlopeInv => piece_height_of(piece_type) * BRICK_H,
         Kind::Plate | Kind::RoundPlate => PLATE_H,
+        Kind::PlateHole => PLATE_H,
         Kind::ArchTall => 2.0 * BRICK_H,
         Kind::Door => 6.0 * BRICK_H,
         Kind::Fence => 2.0 * BRICK_H,
@@ -6152,6 +6340,54 @@ fn draw_piece_front(painter: &egui::Painter, rect: egui::Rect, piece_type: &str,
             );
             painter.rect_filled(r, zero, shade(col, 35));
             painter.rect_stroke(r, zero, edge_stroke, egui::StrokeKind::Middle);
+        }
+        return;
+    }
+
+    if def.kind == Kind::PlateHole {
+        // plaque trouée 3176 vue de face (grande face) : plaque 1/3 avec
+        // tenons sur les rangées plates ; le trou vertical est caché →
+        // deux lignes pointillées à la position du trou
+        let body =
+            egui::Rect::from_min_max(egui::pos2(x0, y_top), egui::pos2(x0 + l * s, y_bottom));
+        painter.rect_filled(body, zero, col);
+        painter.rect_stroke(body, zero, edge_stroke, egui::StrokeKind::Middle);
+        // tenons : rangées plates seulement (l'axe horizontal = y local,
+        // l = h car la largeur est verrouillée à 2)
+        let r_arr = def.w as f32 / 2.0;
+        let y_arr = def.h as f32 - r_arr;
+        if studs {
+            let mut us: Vec<f32> = Vec::new();
+            for sy in 0..def.h {
+                let ly = sy as f32 + 0.5;
+                if ly >= y_arr {
+                    continue;
+                }
+                if !us.iter().any(|&v: &f32| (v - ly).abs() < 0.01) {
+                    us.push(ly);
+                }
+            }
+            for ly in us {
+                let cx = x0 + ly * s;
+                let r = egui::Rect::from_min_size(
+                    egui::pos2(cx - STUD_D * s / 2.0, y_top - STUD_H * s),
+                    egui::vec2(STUD_D * s, STUD_H * s + 1.0),
+                );
+                painter.rect_filled(r, zero, shade(col, 35));
+                painter.rect_stroke(r, zero, edge_stroke, egui::StrokeKind::Middle);
+            }
+        }
+        // trou vertical caché : pointillés verticaux à y_trou ± rayon
+        let y_trou = def.h as f32 - r_arr / 2.0;
+        let pointille = Stroke::new(1.0_f32, shade(col, -70));
+        for dy in [-STUD_RADIUS_STUDS, STUD_RADIUS_STUDS] {
+            let cx = x0 + (y_trou + dy) * s;
+            ligne_pointillee(
+                painter,
+                egui::pos2(cx, y_top),
+                egui::pos2(cx, y_bottom),
+                pointille,
+            );
         }
         return;
     }
@@ -7548,6 +7784,201 @@ fn draw_arch_3d(
     }
 }
 
+/// Plaque trouée 3176 (Kind::PlateHole) en vue 3D iso : plaque 1/3 de
+/// brique avec extrémité arrondie (demi-disque de rayon w/2 en bout de y
+/// local) et trou VERTICAL ⌀ 4,8 mm centré dans l'arrondi. Construite en
+/// tranches verticales le long de x (profil du demi-disque, tranches
+/// coupées autour du trou) : le trou est un vrai vide traversant, on voit
+/// le fond à travers.
+fn draw_plate_hole_3d(
+    painter: &egui::Painter,
+    p: &Placement,
+    wl: i32,
+    hl: i32,
+    z0: f32,
+    z1: f32,
+    color: Color32,
+    iso: &impl Fn(f32, f32, f32) -> Pos2,
+    c: f32,
+    s: f32,
+) {
+    let d = piece_def(&p.piece_type).expect("pièce inconnue");
+    let (wlf, hlf) = (wl as f32, hl as f32);
+    let r_arr = wlf / 2.0; // rayon de l'arrondi (demi-disque en bout de y)
+    let y_arr = hlf - r_arr; // centre du demi-disque
+    let r_trou = STUD_RADIUS_STUDS; // 0,3 stud = ⌀ 4,8 mm (trou Technic)
+    let y_trou = hlf - r_arr / 2.0; // centre du trou (milieu de l'arrondi)
+    let mp = |lx: f32, ly: f32, lz: f32| {
+        let (bx, by) = slope_map(p.x, p.y, p.rot, d.w, d.h, lx, ly);
+        iso(bx, by, lz)
+    };
+    let face_shade = |nx: f32, ny: f32, nz: f32| -> Option<i32> {
+        let (rx, ry) = rot_normal(p.rot, nx, ny);
+        let rnx = rx * c - ry * s;
+        let rny = rx * s + ry * c;
+        if rnx + rny + VIEW_Z * nz <= 0.0 {
+            return None;
+        }
+        Some(if nx == 0.0 && ny == 0.0 {
+            0
+        } else if rnx.abs() >= rny.abs() {
+            -12
+        } else {
+            -25
+        })
+    };
+    // boîte locale axis-alignée : 5 faces SANS trait (contour explicite
+    // tracé après, pour éviter les lignes internes entre tranches)
+    let draw_box = |lx0: f32, ly0: f32, lx1: f32, ly1: f32, za: f32, zb: f32| {
+        let faces: [((f32, f32, f32), [Pos2; 4]); 5] = [
+            (
+                (0.0, 0.0, 1.0),
+                [mp(lx0, ly0, zb), mp(lx1, ly0, zb), mp(lx1, ly1, zb), mp(lx0, ly1, zb)],
+            ),
+            (
+                (1.0, 0.0, 0.0),
+                [mp(lx1, ly0, zb), mp(lx1, ly1, zb), mp(lx1, ly1, za), mp(lx1, ly0, za)],
+            ),
+            (
+                (-1.0, 0.0, 0.0),
+                [mp(lx0, ly0, zb), mp(lx0, ly1, zb), mp(lx0, ly1, za), mp(lx0, ly0, za)],
+            ),
+            (
+                (0.0, 1.0, 0.0),
+                [mp(lx0, ly1, zb), mp(lx1, ly1, zb), mp(lx1, ly1, za), mp(lx0, ly1, za)],
+            ),
+            (
+                (0.0, -1.0, 0.0),
+                [mp(lx0, ly0, zb), mp(lx1, ly0, zb), mp(lx1, ly0, za), mp(lx0, ly0, za)],
+            ),
+        ];
+        for ((nx, ny, nz), quad) in faces {
+            if let Some(sh) = face_shade(nx, ny, nz) {
+                painter.add(egui::Shape::convex_polygon(
+                    quad.to_vec(),
+                    shade(color, sh),
+                    Stroke::NONE,
+                ));
+            }
+        }
+    };
+    // profil du dessus : y max à abscisse x (rectangle + demi-disque)
+    let y_max = |x: f32| -> f32 {
+        let dx = x - wlf / 2.0;
+        y_arr + (r_arr * r_arr - dx * dx).max(0.0).sqrt()
+    };
+    // tranches le long de x, coupées autour du trou vertical
+    const N: i32 = 48;
+    let mut boites: Vec<(f32, f32, f32, f32)> = Vec::new(); // (xa, xb, ya, yb)
+    for i in 0..N {
+        let xa = wlf * i as f32 / N as f32;
+        let xb = wlf * (i + 1) as f32 / N as f32;
+        let xm = (xa + xb) / 2.0;
+        let ym = y_max(xm);
+        let dx = xm - wlf / 2.0;
+        if dx.abs() < r_trou {
+            let dy = (r_trou * r_trou - dx * dx).sqrt();
+            if y_trou - dy > 1e-4 {
+                boites.push((xa, xb, 0.0, (y_trou - dy).min(ym)));
+            }
+            if ym - (y_trou + dy) > 1e-4 {
+                boites.push((xa, xb, y_trou + dy, ym));
+            }
+        } else if ym > 1e-4 {
+            boites.push((xa, xb, 0.0, ym));
+        }
+    }
+    // tri du plus lointain au plus proche (profondeur caméra du centre)
+    let depth = |x: f32, y: f32| {
+        let (bx, by) = slope_map(p.x, p.y, p.rot, d.w, d.h, x, y);
+        let rx2 = bx * c - by * s;
+        let ry2 = bx * s + by * c;
+        rx2 + ry2
+    };
+    boites.sort_by(|a, b| {
+        depth((a.0 + a.1) / 2.0, (a.2 + a.3) / 2.0)
+            .total_cmp(&depth((b.0 + b.1) / 2.0, (b.2 + b.3) / 2.0))
+    });
+    for (xa, xb, ya, yb) in &boites {
+        draw_box(*xa, *ya, *xb, *yb, z0, z1);
+    }
+    // contour explicite par-dessus les tranches
+    let stylo = Stroke::new(1.0_f32, bl(BL_BLACK));
+    // bord supérieur de l'empreinte (visible en entier depuis une caméra
+    // au-dessus) : rectangle + arc du demi-disque, à z1
+    let mut bord: Vec<Pos2> = vec![mp(0.0, 0.0, z1), mp(wlf, 0.0, z1), mp(wlf, y_arr, z1)];
+    const NA: i32 = 24;
+    for i in 0..=NA {
+        let a = i as f32 / NA as f32 * std::f32::consts::PI;
+        bord.push(mp(wlf / 2.0 + r_arr * a.cos(), y_arr + r_arr * a.sin(), z1));
+    }
+    bord.push(mp(0.0, y_arr, z1));
+    bord.push(mp(0.0, 0.0, z1));
+    for seg in bord.windows(2) {
+        painter.line_segment([seg[0], seg[1]], stylo);
+    }
+    // cercle du trou sur le dessus (bord du vide)
+    let cercle: Vec<Pos2> = (0..=48)
+        .map(|i| {
+            let a = i as f32 / 48.0 * std::f32::consts::TAU;
+            mp(
+                wlf / 2.0 + r_trou * a.cos(),
+                y_trou + r_trou * a.sin(),
+                z1,
+            )
+        })
+        .collect();
+    for seg in cercle.windows(2) {
+        painter.line_segment([seg[0], seg[1]], stylo);
+    }
+    // arêtes verticales visibles (coin dont une face adjacente est visible)
+    for (cx, cy, nx, ny) in [
+        (0.0_f32, 0.0_f32, -1.0_f32, -1.0_f32),
+        (wlf, 0.0, 1.0, -1.0),
+        (0.0, y_arr, -1.0, 1.0),
+        (wlf, y_arr, 1.0, 1.0),
+    ] {
+        if face_shade(nx, 0.0, 0.0).is_some() || face_shade(0.0, ny, 0.0).is_some() {
+            painter.line_segment([mp(cx, cy, z0), mp(cx, cy, z1)], stylo);
+        }
+    }
+    // bords du bas visibles (à z0)
+    if face_shade(0.0, -1.0, 0.0).is_some() {
+        painter.line_segment([mp(0.0, 0.0, z0), mp(wlf, 0.0, z0)], stylo);
+    }
+    if face_shade(-1.0, 0.0, 0.0).is_some() {
+        painter.line_segment([mp(0.0, 0.0, z0), mp(0.0, y_arr, z0)], stylo);
+    }
+    if face_shade(1.0, 0.0, 0.0).is_some() {
+        painter.line_segment([mp(wlf, 0.0, z0), mp(wlf, y_arr, z0)], stylo);
+    }
+    if face_shade(0.0, 1.0, 0.0).is_some() {
+        let arc: Vec<Pos2> = (0..=NA)
+            .map(|i| {
+                let a = i as f32 / NA as f32 * std::f32::consts::PI;
+                mp(wlf / 2.0 + r_arr * a.cos(), y_arr + r_arr * a.sin(), z0)
+            })
+            .collect();
+        for seg in arc.windows(2) {
+            painter.line_segment([seg[0], seg[1]], stylo);
+        }
+    }
+    // tenons sur les rangées plates (avant l'arrondi)
+    if !d.smooth {
+        for sx in 0..wl {
+            for sy in 0..hl {
+                let lx = sx as f32 + 0.5;
+                let ly = sy as f32 + 0.5;
+                if ly >= y_arr {
+                    continue;
+                }
+                let (bx, by) = slope_map(p.x, p.y, p.rot, d.w, d.h, lx, ly);
+                draw_stud_3d(painter, iso, bx, by, z1, color, c, s, false);
+            }
+        }
+    }
+}
+
 /// Décals 3D d'une fenêtre 1x1 : ouvertures carrées sombres sur les faces
 /// latérales visibles + tenon creux sur le dessus.
 fn draw_window_decals_3d(
@@ -8300,6 +8731,12 @@ fn draw_piece_3d(
     if kind == Kind::Arch || kind == Kind::ArchTall {
         let d = piece_def(&p.piece_type).expect("pièce inconnue");
         draw_arch_3d(painter, p, d.w, d.h, z0, z1, color, iso, c, s);
+        return;
+    }
+
+    if kind == Kind::PlateHole {
+        let d = piece_def(&p.piece_type).expect("pièce inconnue");
+        draw_plate_hole_3d(painter, p, d.w, d.h, z0, z1, color, iso, c, s);
         return;
     }
 

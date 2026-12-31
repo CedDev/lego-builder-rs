@@ -2328,8 +2328,8 @@ impl LegoApp {
                 let (diam, stop) = axle_spec(&p.piece_type);
                 draw_axle_2d(&painter, x0, y0, w, h, cell, diam, stop, color, center, ang, p.rot);
             } else if kind == Kind::Arch || kind == Kind::ArchTall {
-                // arche vue de dessus : empreinte + tenons + bande sombre
-                // marquant le tunnel sous le dessous (entre les pieds)
+                // arche vue de dessus : empreinte + tenons + arêtes du
+                // tunnel cachées en pointillés (entre les pieds)
                 let d = piece_def(&p.piece_type).expect("pièce inconnue");
                 painter.add(egui::Shape::convex_polygon(
                     piece_corners(x0, y0, w, h, cell, center, ang),
@@ -2337,22 +2337,29 @@ impl LegoApp {
                     piece_stroke,
                 ));
                 if is_active {
-                    let band: Vec<Pos2> = [(0.0, 1.0), (d.w as f32, 1.0), (d.w as f32, d.h as f32 - 1.0), (0.0, d.h as f32 - 1.0)]
-                        .iter()
-                        .map(|(lx, ly)| {
-                            let (bx, by) = rot_map(p.rot, d.w as f32, d.h as f32, *lx, *ly);
+                    // arêtes du tunnel (cachées sous le dessus) en pointillés,
+                    // aux lignes où l'arc rejoint le sol (ly = 1 et h - 1)
+                    let pointille = Stroke::new(1.0_f32, Color32::from_black_alpha(120));
+                    for ly in [1.0_f32, d.h as f32 - 1.0] {
+                        let pa = {
+                            let (bx, by) = rot_map(p.rot, d.w as f32, d.h as f32, 0.0, ly);
                             rotate_pt(
                                 origin + egui::vec2((p.x as f32 + bx) * cell, (p.y as f32 + by) * cell),
                                 center,
                                 ang,
                             )
-                        })
-                        .collect();
-                    painter.add(egui::Shape::convex_polygon(
-                        band,
-                        color.linear_multiply(0.55),
-                        Stroke::NONE,
-                    ));
+                        };
+                        let pb = {
+                            let (bx, by) =
+                                rot_map(p.rot, d.w as f32, d.h as f32, d.w as f32, ly);
+                            rotate_pt(
+                                origin + egui::vec2((p.x as f32 + bx) * cell, (p.y as f32 + by) * cell),
+                                center,
+                                ang,
+                            )
+                        };
+                        ligne_pointillee(&painter, pa, pb, pointille);
+                    }
                     for sx in 0..w {
                         for sy in 0..h {
                             let cc = rotate_pt(
@@ -4391,6 +4398,93 @@ fn draw_piece_vue_complete(
             }
             return;
         }
+        Kind::Arch | Kind::ArchTall if long_x => {
+            // vue dans l'axe du tunnel : la face visible est un rectangle
+            // avec une échancrure en arc en bas. Remplissage par tranches
+            // verticales (sans traits internes) + contour, pour que le
+            // tunnel laisse voir ce qui est derrière (plus de fond sombre).
+            let rx = ((hl - 2.0) / 2.0).max(0.3);
+            let rz = (rx / LAYER_IN_STUDS).min(bh * 0.75);
+            let hauteur_arc = |ly: f32| -> f32 {
+                let t = (ly - hl / 2.0) / rx;
+                if t.abs() >= 1.0 {
+                    0.0
+                } else {
+                    rz * (1.0 - t * t).sqrt()
+                }
+            };
+            let u_of = |ly: f32| w2u(0.0, ly);
+            const N: i32 = 48;
+            let y_g = hl / 2.0 - rx;
+            let y_d = hl / 2.0 + rx;
+            let mut tranches: Vec<(f32, f32, f32)> = Vec::new();
+            if y_g > 0.0 {
+                tranches.push((0.0, y_g, z0));
+            }
+            for i in 0..N {
+                let ya = y_g + (y_d - y_g) * i as f32 / N as f32;
+                let yb = y_g + (y_d - y_g) * (i + 1) as f32 / N as f32;
+                tranches.push((ya, yb, z0 + hauteur_arc((ya + yb) / 2.0)));
+            }
+            if y_d < hl {
+                tranches.push((y_d, hl, z0));
+            }
+            for (ya, yb, za) in &tranches {
+                let r = rect_uv(u_of(*ya), u_of(*yb), z2v(*za), z2v(z1));
+                painter.rect_filled(r, zero, couleur);
+            }
+            // contour : dessus, côtés, bas des pieds, arc
+            let contour = Stroke::new(1.5_f32, encre);
+            let (u_g, u_d) = (u_of(0.0), u_of(hl));
+            painter.line_segment(
+                [egui::pos2(sx(u_g), sy(z2v(z1))), egui::pos2(sx(u_d), sy(z2v(z1)))],
+                contour,
+            );
+            for u in [u_g, u_d] {
+                painter.line_segment(
+                    [egui::pos2(sx(u), sy(z2v(z1))), egui::pos2(sx(u), sy(z2v(z0)))],
+                    contour,
+                );
+            }
+            if y_g > 0.0 {
+                painter.line_segment(
+                    [
+                        egui::pos2(sx(u_g), sy(z2v(z0))),
+                        egui::pos2(sx(u_of(y_g)), sy(z2v(z0))),
+                    ],
+                    contour,
+                );
+            }
+            if y_d < hl {
+                painter.line_segment(
+                    [
+                        egui::pos2(sx(u_of(y_d)), sy(z2v(z0))),
+                        egui::pos2(sx(u_d), sy(z2v(z0))),
+                    ],
+                    contour,
+                );
+            }
+            let arc: Vec<Pos2> = (0..=N)
+                .map(|i| {
+                    let a = i as f32 / N as f32 * std::f32::consts::PI;
+                    let ly = hl / 2.0 + rx * a.cos();
+                    egui::pos2(sx(u_of(ly)), sy(z2v(z0 + rz * a.sin())))
+                })
+                .collect();
+            for seg in arc.windows(2) {
+                painter.line_segment([seg[0], seg[1]], contour);
+            }
+            // tenons sur le dessus
+            for &uc in &proj.tenons {
+                let tenon = egui::Rect::from_min_max(
+                    egui::pos2(sx(uc - STUD_RADIUS_STUDS), sy(proj.v1)),
+                    egui::pos2(sx(uc + STUD_RADIUS_STUDS), sy(proj.v_corps)),
+                );
+                painter.rect_filled(tenon, zero, couleur);
+                painter.rect_stroke(tenon, zero, stylo_fin, egui::StrokeKind::Middle);
+            }
+            return;
+        }
         Kind::Slope | Kind::SlopeInv if slope_corner_applicable(&p.piece_type, wl, hl) => {
             // pente « coin » (double rampe) : silhouette en pentagone dans
             // toutes les vues latérales. Construite en orientation « normale »
@@ -4579,38 +4673,26 @@ fn draw_piece_vue_complete(
             }
         }
         Kind::Arch | Kind::ArchTall => {
-            // tunnel traversant selon x local, arc centré entre les pieds
+            // vue perpendiculaire au tunnel : arêtes cachées en pointillés
+            // (la vue dans l'axe est traitée plus haut, face échancrée)
             let rx = ((hl - 2.0) / 2.0).max(0.3);
             let rz_v = rx.min(bh * 0.75 * LAYER_IN_STUDS); // rayon vertical (studs)
-            let u_c = w2u(0.0, hl / 2.0);
             let v_base = z2v(z0);
-            if long_x {
-                // vue dans l'axe du tunnel : ouverture en arc visible
-                let pts: Vec<Pos2> = (0..=20)
-                    .map(|i| {
-                        let a = i as f32 / 20.0 * std::f32::consts::PI;
-                        egui::pos2(sx(u_c + rx * a.cos()), sy(v_base + rz_v * a.sin()))
-                    })
-                    .collect();
-                painter.add(egui::Shape::convex_polygon(pts, trou, stylo));
-            } else {
-                // vue perpendiculaire : tunnel caché (pointillés)
-                let v_haut = v_base + rz_v;
-                let (u0, u1) = (w2u(0.0, 0.0), w2u(wl, 0.0));
+            let v_haut = v_base + rz_v;
+            let (u0, u1) = (w2u(0.0, 0.0), w2u(wl, 0.0));
+            ligne_pointillee(
+                painter,
+                egui::pos2(sx(u0), sy(v_haut)),
+                egui::pos2(sx(u1), sy(v_haut)),
+                stylo,
+            );
+            for u in [u0, u1] {
                 ligne_pointillee(
                     painter,
-                    egui::pos2(sx(u0), sy(v_haut)),
-                    egui::pos2(sx(u1), sy(v_haut)),
+                    egui::pos2(sx(u), sy(v_base)),
+                    egui::pos2(sx(u), sy(v_haut)),
                     stylo,
                 );
-                for u in [u0, u1] {
-                    ligne_pointillee(
-                        painter,
-                        egui::pos2(sx(u), sy(v_base)),
-                        egui::pos2(sx(u), sy(v_haut)),
-                        stylo,
-                    );
-                }
             }
         }
         Kind::Headlight => {
@@ -6075,25 +6157,76 @@ fn draw_piece_front(painter: &egui::Painter, rect: egui::Rect, piece_type: &str,
     }
 
     if def.kind == Kind::Arch || def.kind == Kind::ArchTall {
-        // arche vue de face : grande face + ouverture en arc sombre en bas
-        let body =
-            egui::Rect::from_min_max(egui::pos2(x0, y_top), egui::pos2(x0 + l * s, y_bottom));
-        painter.rect_filled(body, zero, col);
-        painter.rect_stroke(body, zero, edge_stroke, egui::StrokeKind::Middle);
-        let rx = ((l - 2.0) / 2.0).max(0.3) * s;
-        let rz = (rx / s).min(body_h * 0.75) * s;
-        let cc = egui::pos2(x0 + l * s / 2.0, y_bottom);
-        let arc: Vec<Pos2> = (0..=20)
+        // arche vue de face : rectangle avec échancrure en arc en bas —
+        // remplissage par tranches + contour, le trou laisse voir le fond
+        // de la carte (plus de disque sombre)
+        let rx_pas = ((l - 2.0) / 2.0).max(0.3);
+        let rz_px = (rx_pas * s).min(body_h * 0.75 * s);
+        let hauteur_arc = |lx: f32| -> f32 {
+            let t = (lx - l / 2.0) / rx_pas;
+            if t.abs() >= 1.0 {
+                0.0
+            } else {
+                rz_px * (1.0 - t * t).sqrt()
+            }
+        };
+        const N: i32 = 48;
+        let x_g = l / 2.0 - rx_pas;
+        let x_d = l / 2.0 + rx_pas;
+        let mut tranches: Vec<(f32, f32, f32)> = Vec::new(); // (lx0, lx1, hauteur px)
+        if x_g > 0.0 {
+            tranches.push((0.0, x_g, 0.0));
+        }
+        for i in 0..N {
+            let xa = x_g + (x_d - x_g) * i as f32 / N as f32;
+            let xb = x_g + (x_d - x_g) * (i + 1) as f32 / N as f32;
+            tranches.push((xa, xb, hauteur_arc((xa + xb) / 2.0)));
+        }
+        if x_d < l {
+            tranches.push((x_d, l, 0.0));
+        }
+        for (xa, xb, h) in &tranches {
+            let r = egui::Rect::from_min_max(
+                egui::pos2(x0 + xa * s, y_top),
+                egui::pos2(x0 + xb * s, y_bottom - h),
+            );
+            painter.rect_filled(r, zero, col);
+        }
+        // contour : dessus, côtés, bas des pieds, arc
+        painter.line_segment(
+            [egui::pos2(x0, y_top), egui::pos2(x0 + l * s, y_top)],
+            edge_stroke,
+        );
+        for x in [x0, x0 + l * s] {
+            painter.line_segment([egui::pos2(x, y_top), egui::pos2(x, y_bottom)], edge_stroke);
+        }
+        if x_g > 0.0 {
+            painter.line_segment(
+                [egui::pos2(x0, y_bottom), egui::pos2(x0 + x_g * s, y_bottom)],
+                edge_stroke,
+            );
+        }
+        if x_d < l {
+            painter.line_segment(
+                [
+                    egui::pos2(x0 + x_d * s, y_bottom),
+                    egui::pos2(x0 + l * s, y_bottom),
+                ],
+                edge_stroke,
+            );
+        }
+        let arc: Vec<Pos2> = (0..=N)
             .map(|i| {
-                let a = i as f32 / 20.0 * std::f32::consts::PI;
-                egui::pos2(cc.x + rx * a.cos(), cc.y - rz * a.sin())
+                let a = i as f32 / N as f32 * std::f32::consts::PI;
+                egui::pos2(
+                    x0 + (l / 2.0 + rx_pas * a.cos()) * s,
+                    y_bottom - rz_px * a.sin(),
+                )
             })
             .collect();
-        painter.add(egui::Shape::convex_polygon(
-            arc,
-            Color32::from_rgb(30, 30, 30),
-            edge_stroke,
-        ));
+        for seg in arc.windows(2) {
+            painter.line_segment([seg[0], seg[1]], edge_stroke);
+        }
         if studs {
             let n = l.round() as usize;
             for i in 0..n {
@@ -7228,40 +7361,190 @@ fn model_hash(model: &[Placement]) -> u64 {
 
 /// Décals 3D d'une arche : ouverture en arc sombre (demi-ellipse) sur les
 /// faces ±x visibles — le tunnel traverse l'épaisseur de 1 stud.
-fn draw_arch_decals_3d(
+/// Arche (Kind::Arch / ArchTall) en vue 3D iso : VRAI tunnel traversant
+/// selon x local. La pièce est construite en tranches verticales le long
+/// de y, chacune allant du profil de l'arc (demi-ellipse centrée en
+/// (hl/2, z0)) jusqu'au dessus z1 — le passage reste libre et on voit à
+/// travers (plus de décalque sombre sur une boîte pleine).
+fn draw_arch_3d(
     painter: &egui::Painter,
     p: &Placement,
+    wl: i32,
+    hl: i32,
     z0: f32,
     z1: f32,
+    color: Color32,
     iso: &impl Fn(f32, f32, f32) -> Pos2,
     c: f32,
     s: f32,
 ) {
-    let Some(d) = piece_def(&p.piece_type) else {
-        return;
-    };
-    let (wl, hl) = (d.w as f32, d.h as f32);
+    let d = piece_def(&p.piece_type).expect("pièce inconnue");
+    let (wlf, hlf) = (wl as f32, hl as f32);
     let bh = z1 - z0;
-    // portée de l'arc : longueur - 2 pas (1 pas de pied à chaque bout)
-    let rx = ((hl - 2.0) / 2.0).max(0.3);
+    let mp = |lx: f32, ly: f32, lz: f32| {
+        let (bx, by) = slope_map(p.x, p.y, p.rot, d.w, d.h, lx, ly);
+        iso(bx, by, lz)
+    };
+    let face_shade = |nx: f32, ny: f32, nz: f32| -> Option<i32> {
+        let (rx, ry) = rot_normal(p.rot, nx, ny);
+        let rnx = rx * c - ry * s;
+        let rny = rx * s + ry * c;
+        if rnx + rny + VIEW_Z * nz <= 0.0 {
+            return None;
+        }
+        Some(if nx == 0.0 && ny == 0.0 {
+            0
+        } else if rnx.abs() >= rny.abs() {
+            -12
+        } else {
+            -25
+        })
+    };
+    // boîte locale axis-alignée : 5 faces SANS trait (pas de dessous — la
+    // voûte du tunnel, normale -z, n'est jamais visible depuis une caméra
+    // au-dessus) ; le contour est tracé explicitement après les tranches
+    // pour éviter les lignes internes entre tranches
+    let draw_box = |lx0: f32, ly0: f32, lx1: f32, ly1: f32, za: f32, zb: f32| {
+        let faces: [((f32, f32, f32), [Pos2; 4]); 5] = [
+            (
+                (0.0, 0.0, 1.0),
+                [mp(lx0, ly0, zb), mp(lx1, ly0, zb), mp(lx1, ly1, zb), mp(lx0, ly1, zb)],
+            ),
+            (
+                (1.0, 0.0, 0.0),
+                [mp(lx1, ly0, zb), mp(lx1, ly1, zb), mp(lx1, ly1, za), mp(lx1, ly0, za)],
+            ),
+            (
+                (-1.0, 0.0, 0.0),
+                [mp(lx0, ly0, zb), mp(lx0, ly1, zb), mp(lx0, ly1, za), mp(lx0, ly0, za)],
+            ),
+            (
+                (0.0, 1.0, 0.0),
+                [mp(lx0, ly1, zb), mp(lx1, ly1, zb), mp(lx1, ly1, za), mp(lx0, ly1, za)],
+            ),
+            (
+                (0.0, -1.0, 0.0),
+                [mp(lx0, ly0, zb), mp(lx1, ly0, zb), mp(lx1, ly0, za), mp(lx0, ly0, za)],
+            ),
+        ];
+        for ((nx, ny, nz), quad) in faces {
+            if let Some(sh) = face_shade(nx, ny, nz) {
+                painter.add(egui::Shape::convex_polygon(
+                    quad.to_vec(),
+                    shade(color, sh),
+                    Stroke::NONE,
+                ));
+            }
+        }
+    };
+    // profil de l'arc : demi-ellipse de rayons rx (selon y) et rz (selon z)
+    let rx = ((hlf - 2.0) / 2.0).max(0.3);
     let rz = (rx / LAYER_IN_STUDS).min(bh * 0.75);
-    let dark = Color32::from_rgb(30, 30, 30);
-    for (lx, nx, ny) in [(0.0_f32, -1.0_f32, 0.0_f32), (wl, 1.0, 0.0)] {
-        let rnx = nx * c - ny * s;
-        let rny = nx * s + ny * c;
-        if rnx + rny <= 0.0 {
+    let hauteur_arc = |ly: f32| -> f32 {
+        let t = (ly - hlf / 2.0) / rx;
+        if t.abs() >= 1.0 {
+            0.0
+        } else {
+            rz * (1.0 - t * t).sqrt()
+        }
+    };
+    // tranches : pieds pleins + N tranches dans la portée de l'arc
+    const N: i32 = 48;
+    let y_g = hlf / 2.0 - rx;
+    let y_d = hlf / 2.0 + rx;
+    let mut tranches: Vec<(f32, f32, f32)> = Vec::new(); // (ly0, ly1, za)
+    if y_g > 0.0 {
+        tranches.push((0.0, y_g, z0));
+    }
+    for i in 0..N {
+        let ya = y_g + (y_d - y_g) * i as f32 / N as f32;
+        let yb = y_g + (y_d - y_g) * (i + 1) as f32 / N as f32;
+        tranches.push((ya, yb, z0 + hauteur_arc((ya + yb) / 2.0)));
+    }
+    if y_d < hlf {
+        tranches.push((y_d, hlf, z0));
+    }
+    // tri du plus lointain au plus proche (profondeur caméra du centre,
+    // hors z commun à toutes les tranches)
+    let depth = |ly: f32| {
+        let (bx, by) = slope_map(p.x, p.y, p.rot, d.w, d.h, wlf / 2.0, ly);
+        let rx2 = bx * c - by * s;
+        let ry2 = bx * s + by * c;
+        rx2 + ry2
+    };
+    tranches.sort_by(|a, b| {
+        depth((a.0 + a.1) / 2.0).total_cmp(&depth((b.0 + b.1) / 2.0))
+    });
+    for (ya, yb, za) in tranches {
+        if z1 - za > 1e-4 {
+            draw_box(0.0, ya, wlf, yb, za, z1);
+        }
+    }
+    // contour explicite par-dessus les tranches (sans trait) : dessus
+    // plein (rectangle convexe) puis arêtes des faces visibles
+    let stylo_arc = Stroke::new(1.0_f32, bl(BL_BLACK));
+    if let Some(sh) = face_shade(0.0, 0.0, 1.0) {
+        painter.add(egui::Shape::convex_polygon(
+            vec![
+                mp(0.0, 0.0, z1),
+                mp(wlf, 0.0, z1),
+                mp(wlf, hlf, z1),
+                mp(0.0, hlf, z1),
+            ],
+            shade(color, sh),
+            stylo_arc,
+        ));
+    }
+    // faces ±x : contour de la face échancrée (montants, bas des pieds, arc)
+    for (lx, nx) in [(0.0_f32, -1.0_f32), (wlf, 1.0_f32)] {
+        if face_shade(nx, 0.0, 0.0).is_none() {
             continue;
         }
-        let poly: Vec<Pos2> = (0..=20)
+        for ly in [0.0_f32, hlf] {
+            painter.line_segment([mp(lx, ly, z0), mp(lx, ly, z1)], stylo_arc);
+        }
+        if y_g > 0.0 {
+            painter.line_segment([mp(lx, 0.0, z0), mp(lx, y_g, z0)], stylo_arc);
+        }
+        if y_d < hlf {
+            painter.line_segment([mp(lx, y_d, z0), mp(lx, hlf, z0)], stylo_arc);
+        }
+        let arc: Vec<Pos2> = (0..=N)
             .map(|i| {
-                let a = i as f32 / 20.0 * std::f32::consts::PI;
-                let ly = hl / 2.0 + rx * a.cos();
-                let z = z0 + rz * a.sin();
-                let (bx, by) = slope_map(p.x, p.y, p.rot, d.w, d.h, lx, ly);
-                iso(bx, by, z)
+                let a = i as f32 / N as f32 * std::f32::consts::PI;
+                mp(lx, hlf / 2.0 + rx * a.cos(), z0 + rz * a.sin())
             })
             .collect();
-        painter.add(egui::Shape::convex_polygon(poly, dark, Stroke::NONE));
+        for seg in arc.windows(2) {
+            painter.line_segment([seg[0], seg[1]], stylo_arc);
+        }
+    }
+    // faces ±y (extrémités) : montants et bas
+    for (ly, ny) in [(0.0_f32, -1.0_f32), (hlf, 1.0_f32)] {
+        if face_shade(0.0, ny, 0.0).is_none() {
+            continue;
+        }
+        for lx in [0.0_f32, wlf] {
+            painter.line_segment([mp(lx, ly, z0), mp(lx, ly, z1)], stylo_arc);
+        }
+        painter.line_segment([mp(0.0, ly, z0), mp(wlf, ly, z0)], stylo_arc);
+    }
+    // tenons sur le dessus
+    if !d.smooth {
+        for sx in 0..wl {
+            for sy in 0..hl {
+                let (bx, by) = slope_map(
+                    p.x,
+                    p.y,
+                    p.rot,
+                    d.w,
+                    d.h,
+                    sx as f32 + 0.5,
+                    sy as f32 + 0.5,
+                );
+                draw_stud_3d(painter, iso, bx, by, z1, color, c, s, false);
+            }
+        }
     }
 }
 
@@ -8014,6 +8297,12 @@ fn draw_piece_3d(
         return;
     }
 
+    if kind == Kind::Arch || kind == Kind::ArchTall {
+        let d = piece_def(&p.piece_type).expect("pièce inconnue");
+        draw_arch_3d(painter, p, d.w, d.h, z0, z1, color, iso, c, s);
+        return;
+    }
+
     // faces : (normale 3D, polygone) — seules les faces tournées vers
     // la caméra sont dessinées
     let faces: Vec<((f32, f32, f32), Vec<Pos2>)> = if kind == Kind::Slope || kind == Kind::SlopeInv {
@@ -8100,9 +8389,7 @@ fn draw_piece_3d(
     }
 
     // décals des pièces château (ouverture d'arche, fenêtre, rainures de porte)
-    if kind == Kind::Arch || kind == Kind::ArchTall {
-        draw_arch_decals_3d(painter, p, z0, z1, iso, c, s);
-    } else if kind == Kind::Window {
+    if kind == Kind::Window {
         draw_window_decals_3d(painter, p, z0, z1, color, iso, c, s);
     } else if kind == Kind::ShutterHolder {
         draw_shutter_holder_3d(painter, p, z0, z1, color, iso, c, s);

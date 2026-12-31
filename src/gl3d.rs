@@ -1323,32 +1323,69 @@ pub fn build_mesh(model: &[Placement]) -> Vec<f32> {
                 }
             }
             Kind::Arch | Kind::ArchTall => {
-                add_box(&mut mb, x, y, z0, wf, hf, z1, col);
-                if !smooth {
-                    for sx in 0..w {
-                        for sy in 0..h {
-                            add_stud(&mut mb, x + sx as f32 + 0.5, y + sy as f32 + 0.5, z1, col);
-                        }
+                // VRAI tunnel traversant selon x local : tranches verticales
+                // le long de y local, chacune du profil de l'arc jusqu'au
+                // dessus — le passage reste libre (plus de décalque sombre)
+                let d = piece_def(&p.piece_type).expect("pièce inconnue");
+                let (wlf, hlf) = (d.w as f32, d.h as f32);
+                let bh = z1 - z0;
+                let rx = ((hlf - 2.0) / 2.0).max(0.3);
+                let rz = (rx / LAYER_IN_STUDS).min(bh * 0.75);
+                let hauteur_arc = |ly: f32| -> f32 {
+                    let t = (ly - hlf / 2.0) / rx;
+                    if t.abs() >= 1.0 {
+                        0.0
+                    } else {
+                        rz * (1.0 - t * t).sqrt()
+                    }
+                };
+                // boîte locale -> monde (rot multiple de 90° : reste alignée)
+                let add_local = |mb: &mut MeshBuilder, lx0: f32, ly0: f32, lx1: f32, ly1: f32,
+                                 za: f32, zb: f32| {
+                    let (ax, ay) = slope_map(p.x, p.y, p.rot, d.w, d.h, lx0, ly0);
+                    let (bx, by) = slope_map(p.x, p.y, p.rot, d.w, d.h, lx1, ly1);
+                    add_box(
+                        mb,
+                        ax.min(bx),
+                        ay.min(by),
+                        za,
+                        (bx - ax).abs(),
+                        (by - ay).abs(),
+                        zb,
+                        col,
+                    );
+                };
+                const N: i32 = 48;
+                let y_g = hlf / 2.0 - rx;
+                let y_d = hlf / 2.0 + rx;
+                if y_g > 0.0 {
+                    add_local(&mut mb, 0.0, 0.0, wlf, y_g, z0, z1);
+                }
+                for i in 0..N {
+                    let ya = y_g + (y_d - y_g) * i as f32 / N as f32;
+                    let yb = y_g + (y_d - y_g) * (i + 1) as f32 / N as f32;
+                    let za = z0 + hauteur_arc((ya + yb) / 2.0);
+                    if z1 - za > 1e-4 {
+                        add_local(&mut mb, 0.0, ya, wlf, yb, za, z1);
                     }
                 }
-                // ouverture en arc sombre sur les faces ±x (tunnel traversant)
-                let dark = [col[0] * 0.15, col[1] * 0.15, col[2] * 0.15];
-                let rx = ((hf - 2.0) / 2.0).max(0.3);
-                let rz = (rx / LAYER_IN_STUDS).min((z1 - z0) * 0.75);
-                let cy = y + hf / 2.0;
-                for (fx, nx) in [(x, -1.0f32), (x + wf, 1.0f32)] {
-                    let off = if nx > 0.0 { 0.002 } else { -0.002 };
-                    const NH: usize = 20;
-                    for i in 0..NH {
-                        let a0 = i as f32 / NH as f32 * std::f32::consts::PI;
-                        let a1 = (i + 1) as f32 / NH as f32 * std::f32::consts::PI;
-                        mb.tri(
-                            [fx + off, cy, z0],
-                            [fx + off, cy + rx * a0.cos(), z0 + rz * a0.sin()],
-                            [fx + off, cy + rx * a1.cos(), z0 + rz * a1.sin()],
-                            [nx, 0.0, 0.0],
-                            dark,
-                        );
+                if y_d < hlf {
+                    add_local(&mut mb, 0.0, y_d, wlf, hlf, z0, z1);
+                }
+                if !smooth {
+                    for sx in 0..d.w {
+                        for sy in 0..d.h {
+                            let (bx, by) = slope_map(
+                                p.x,
+                                p.y,
+                                p.rot,
+                                d.w,
+                                d.h,
+                                sx as f32 + 0.5,
+                                sy as f32 + 0.5,
+                            );
+                            add_stud(&mut mb, bx, by, z1, col);
+                        }
                     }
                 }
             }

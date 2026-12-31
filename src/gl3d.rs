@@ -23,11 +23,13 @@ use crate::lego_builder::{
     wheel_holes, norm_rot, rot_normal, wheel_outline, Kind, Placement, GRID_H, GRID_W, LAYER_IN_STUDS,
     DOOR_LINTEL_H, DOOR_PANEL_T, DOOR_POST_W,
     FENCE_BAR_T, FENCE_BAR_W, FENCE_POST_W, FENCE_RAIL_H,
+    WINCH_AXLE_R, WINCH_AXLE_Z, WINCH_CRANK_Z, WINCH_FLANGE_R, WINCH_KNOB_R, WINCH_SIDE_MID_TOP,
+    WINCH_SLAB_H, WINCH_WALL_T, WINCH_WALL_TOP,
     PIN_BORE_R, PIN_HEAD_R, PIN_TIP_R, RACK_TOOTH_H, RACK_TOOTH_LEAN, RACK_TOOTH_T,
 };
 use crate::{
     hex_to_color32, slope_corner_applicable, slope_corner_dims, slope_corner_hip, slope_drop,
-    slope_map, BL_LBG, ISO_B, ISO_D, STUD_HEIGHT_LAYERS, STUD_RADIUS_STUDS, STUD_SEGMENTS, VIEW_Z,
+    slope_map, winch_geo, winch_studs, BL_LBG, ISO_B, ISO_D, STUD_HEIGHT_LAYERS, STUD_RADIUS_STUDS, STUD_SEGMENTS, VIEW_Z,
 };
 
 /// Floats par sommet : position (3) + normale (3) + couleur (3).
@@ -1450,6 +1452,107 @@ pub fn build_mesh(model: &[Placement]) -> Vec<f32> {
                             add_stud(&mut mb, bx, by, z1, col);
                         }
                     }
+                }
+            }
+            Kind::Winch => {
+                // treuil 73037 : cuvette (semelle + parois avec encoche
+                // d'axe), supports avec tenons, tambour à axe longitudinal
+                // (flasques + noyau) et manivelle (volant + poignée) qui
+                // déborde en +y local. Mêmes volumes que draw_winch_3d.
+                let d = piece_def(&p.piece_type).expect("pièce inconnue");
+                let (wlf, hlf) = (d.w as f32, d.h as f32);
+                let g = winch_geo(wlf, hlf);
+                let cx = g.cx;
+                let add_local = |mb: &mut MeshBuilder, lx0: f32, ly0: f32, lx1: f32, ly1: f32,
+                                 za: f32, zb: f32| {
+                    let (ax, ay) = slope_map(p.x, p.y, p.rot, d.w, d.h, lx0, ly0);
+                    let (bx, by) = slope_map(p.x, p.y, p.rot, d.w, d.h, lx1, ly1);
+                    add_box(
+                        mb,
+                        ax.min(bx),
+                        ay.min(by),
+                        za,
+                        (bx - ax).abs(),
+                        (by - ay).abs(),
+                        zb,
+                        col,
+                    );
+                };
+                let mp = |lx: f32, ly: f32, lz: f32| -> [f32; 3] {
+                    let (bx, by) = slope_map(p.x, p.y, p.rot, d.w, d.h, lx, ly);
+                    [bx, by, lz]
+                };
+                let mn = |nx: f32, ny: f32, nz: f32| -> [f32; 3] {
+                    let (rx, ry) = rot_normal(p.rot, nx, ny);
+                    [rx, ry, nz]
+                };
+                // semelle basse
+                add_local(&mut mb, 0.0, 0.0, wlf, hlf, z0, z0 + WINCH_SLAB_H);
+                // parois d'extrémité avec encoche d'axe (3 boîtes chacune)
+                let wt = WINCH_WALL_T;
+                let nh = WINCH_AXLE_R;
+                for (ya, yb) in [(0.0, wt), (hlf - wt, hlf)] {
+                    add_local(&mut mb, 0.0, ya, cx - nh, yb, z0 + WINCH_SLAB_H, z0 + WINCH_WALL_TOP);
+                    add_local(&mut mb, cx + nh, ya, wlf, yb, z0 + WINCH_SLAB_H, z0 + WINCH_WALL_TOP);
+                    add_local(&mut mb, cx - nh, ya, cx + nh, yb, z0 + WINCH_SLAB_H, z0 + g.notch_z);
+                }
+                // parois latérales : pleines aux extrémités, muret bas au milieu
+                for (xa, xb) in [(0.0, wt), (wlf - wt, wlf)] {
+                    add_local(&mut mb, xa, 0.0, xb, g.sup_a, z0 + WINCH_SLAB_H, z0 + WINCH_WALL_TOP);
+                    add_local(&mut mb, xa, g.sup_b, xb, hlf, z0 + WINCH_SLAB_H, z0 + WINCH_WALL_TOP);
+                    add_local(&mut mb, xa, g.sup_a, xb, g.sup_b, z0 + WINCH_SLAB_H, z0 + WINCH_SIDE_MID_TOP);
+                }
+                // supports (pleine largeur)
+                add_local(&mut mb, 0.0, 0.0, wlf, g.sup_a, z0 + WINCH_WALL_TOP, z0 + 2.0);
+                add_local(&mut mb, 0.0, g.sup_b, wlf, hlf, z0 + WINCH_WALL_TOP, z0 + 2.0);
+                // tambour : surfaces de révolution autour de l'axe y local ;
+                // les deux enroulements sont émis (le culling GPU tranche)
+                let surf = |t: f32, r: f32, th: f32, zc: f32| -> [f32; 3] {
+                    mp(cx + r * th.cos(), t, zc + (r / LAYER_IN_STUDS) * th.sin())
+                };
+                const N: usize = 16;
+                let tau = std::f32::consts::TAU;
+                let segments: [(f32, f32, f32, f32); 7] = [
+                    (0.0, g.fl_a0, WINCH_AXLE_R, z0 + WINCH_AXLE_Z),
+                    (g.fl_a0, g.fl_a1, WINCH_FLANGE_R, z0 + WINCH_AXLE_Z),
+                    (g.fl_a1, g.fl_b0, WINCH_AXLE_R, z0 + WINCH_AXLE_Z),
+                    (g.fl_b0, g.fl_b1, WINCH_FLANGE_R, z0 + WINCH_AXLE_Z),
+                    (g.fl_b1, g.knob_a, WINCH_AXLE_R, z0 + WINCH_AXLE_Z),
+                    (g.knob_a, g.knob_b, WINCH_KNOB_R, z0 + WINCH_AXLE_Z),
+                    (g.knob_b, g.pin_b, WINCH_AXLE_R, z0 + WINCH_CRANK_Z),
+                ];
+                for (t0, t1, r, zc) in segments {
+                    for i in 0..N {
+                        let th0 = i as f32 / N as f32 * tau;
+                        let th1 = (i + 1) as f32 / N as f32 * tau;
+                        let thm = (th0 + th1) / 2.0;
+                        let n = mn(thm.cos(), 0.0, thm.sin() / LAYER_IN_STUDS);
+                        let q = [
+                            surf(t0, r, th0, zc),
+                            surf(t0, r, th1, zc),
+                            surf(t1, r, th1, zc),
+                            surf(t1, r, th0, zc),
+                        ];
+                        mb.quad(q[0], q[1], q[2], q[3], n, col);
+                        mb.quad(q[3], q[2], q[1], q[0], n, col);
+                    }
+                    for (t, ny) in [(t0, -1.0_f32), (t1, 1.0_f32)] {
+                        let n = mn(0.0, ny, 0.0);
+                        let c3 = mp(cx, t, zc);
+                        for i in 0..N {
+                            let th0 = i as f32 / N as f32 * tau;
+                            let th1 = (i + 1) as f32 / N as f32 * tau;
+                            let a = surf(t, r, th0, zc);
+                            let b = surf(t, r, th1, zc);
+                            mb.tri(c3, a, b, n, col);
+                            mb.tri(c3, b, a, n, col);
+                        }
+                    }
+                }
+                // tenons sur les supports
+                for (lx, ly) in winch_studs(wlf, hlf) {
+                    let (bx, by) = slope_map(p.x, p.y, p.rot, d.w, d.h, lx, ly);
+                    add_stud(&mut mb, bx, by, z0 + 2.0, col);
                 }
             }
             Kind::Window => {

@@ -45,6 +45,32 @@ pub const LAYER_IN_STUDS: f32 = 1.2;
 /// (brique = 9,6 mm = 1,0) : 0,5.
 pub const AXLE_HEIGHT: f32 = 0.5;
 
+/// Géométrie du treuil 73037 (Kind::Winch), décodée des fichiers LDraw
+/// 3750/3751/3752 composant 73037.dat (20 LDU = 1 stud, 24 LDU = 1 brique).
+/// Repère local de la pièce : x ∈ [0, w] (largeur, 2 studs), y ∈ [0, h]
+/// (longueur, 4 studs — l'axe du tambour suit y), z en briques depuis le
+/// bas. Les rayons verticaux (z) d'un cylindre horizontal se convertissent
+/// par / LAYER_IN_STUDS comme partout ailleurs.
+pub const WINCH_SLAB_H: f32 = 6.0 / 24.0; // semelle basse : 0,25 brique
+pub const WINCH_WALL_T: f32 = 4.0 / 20.0; // épaisseur des parois : 0,2 stud
+pub const WINCH_WALL_TOP: f32 = 34.0 / 24.0; // haut des parois d'extrémité
+pub const WINCH_SIDE_MID_TOP: f32 = 20.0 / 24.0; // parois latérales au milieu
+pub const WINCH_AXLE_Z: f32 = 30.0 / 24.0; // axe du tambour : 1,25 brique
+pub const WINCH_AXLE_R: f32 = 4.0 / 20.0; // rayon axe et noyau : 0,2 stud
+pub const WINCH_FLANGE_R: f32 = 16.0 / 20.0; // rayon des flasques : 0,8 stud
+pub const WINCH_KNOB_R: f32 = 20.0 / 20.0; // rayon du volant : 1 stud
+pub const WINCH_CRANK_Z: f32 = 14.0 / 24.0; // hauteur de la poignée
+/// Positions le long de y (fractions de h) : supports, flasques, noyau,
+/// volant de manivelle et poignée (qui débordent de l'empreinte en +y).
+pub const WINCH_SUPPORT_FRAC: f32 = 0.25; // profondeur d'un support (h/4)
+pub const WINCH_FLANGE_A0: f32 = 0.2625; // flasque avant (y/h)
+pub const WINCH_FLANGE_A1: f32 = 0.2875;
+pub const WINCH_FLANGE_B0: f32 = 0.7125; // flasque arrière
+pub const WINCH_FLANGE_B1: f32 = 0.7375;
+pub const WINCH_KNOB_A: f32 = 1.0125; // volant (déborde en +y)
+pub const WINCH_KNOB_B: f32 = 1.1375;
+pub const WINCH_PIN_B: f32 = 1.4375; // bout de la poignée de manivelle
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
     Brick,
@@ -111,6 +137,13 @@ pub enum Kind {
     /// (rayon 0,3 stud, comme les trous Technic) centré dans l'arrondi ;
     /// tenons sur les rangées plates seulement — catégorie Briques & Plaques
     PlateHole,
+    /// Treuil 2x4x2 avec tambour (ex. 73037 « String Reel Winch ») :
+    /// cuvette 2×4 (semelle + parois périmétriques) portant deux supports
+    /// avec 4 tenons sur le dessus, et un tambour horizontal dont l'axe
+    /// suit la longueur locale y (flasques, noyau) avec un volant de
+    /// manivelle et sa poignée qui débordent à l'extrémité local +y —
+    /// catégorie Spéciales
+    Winch,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -230,6 +263,9 @@ pub const PIECES: &[(&str, PieceDef)] = &[
     ("Clôture 1x4", PieceDef { w: 1, h: 4, kind: Kind::Fence, smooth: true, stud_holes: false }),
     ("Clôture 1x4 h1", PieceDef { w: 1, h: 4, kind: Kind::Fence, smooth: true, stud_holes: false }),
     ("Plaque trouée 2x3", PieceDef { w: 2, h: 3, kind: Kind::PlateHole, smooth: false, stud_holes: false }),
+    // treuil 73037 : cuvette 2x4, tambour à axe longitudinal, manivelle qui
+    // déborde à l'extrémité +y — catégorie Spéciales (taille verrouillée 2x4)
+    ("Treuil 2x4", PieceDef { w: 2, h: 4, kind: Kind::Winch, smooth: false, stud_holes: false }),
 ];
 
 pub fn color_hex(name: &str) -> &'static str {
@@ -282,6 +318,7 @@ pub fn kind_prefix(kind: Kind) -> &'static str {
         Kind::ShutterHolder => "Support volet",
         Kind::Fence => "Clôture",
         Kind::PlateHole => "Plaque trouée",
+        Kind::Winch => "Treuil",
     }
 }
 
@@ -450,6 +487,7 @@ fn parse_piece_name(name: &str) -> Option<PieceDef> {
         "Support volet" => Kind::ShutterHolder,
         "Clôture" => Kind::Fence,
         "Plaque trouée" => Kind::PlateHole,
+        "Treuil" => Kind::Winch,
         "Charnière à tige" | "Charnière mâle" => Kind::HingeMale,
         "Charnière à douille" | "Charnière femelle" => Kind::HingeFemale,
         _ => return None,
@@ -555,6 +593,13 @@ pub fn category_rules(kind: Kind) -> CategoryRules {
         Kind::PlateHole => CategoryRules {
             lock_width: Some(2),
             lock_length: None,
+            side_holes: false,
+            hollow_studs: false,
+        },
+        // treuil 73037 : géométrie fixe, empreinte verrouillée 2x4
+        Kind::Winch => CategoryRules {
+            lock_width: Some(2),
+            lock_length: Some(4),
             side_holes: false,
             hollow_studs: false,
         },
@@ -954,6 +999,7 @@ pub fn piece_height(kind: Kind) -> f32 {
         Kind::ShutterHolder => 2.0 * BRICK_HEIGHT,
         Kind::Fence => 2.0 * BRICK_HEIGHT,
         Kind::PlateHole => PLATE_HEIGHT,
+        Kind::Winch => 2.0 * BRICK_HEIGHT,
         _ => BRICK_HEIGHT,
     }
 }
@@ -2599,6 +2645,38 @@ mod tests {
         let rules = category_rules(Kind::PlateHole);
         assert_eq!(rules.lock_width, Some(2));
         assert_eq!(rules.lock_length, None);
+    }
+
+    #[test]
+    fn test_treuil_73037() {
+        // preset présent dans le catalogue, catégorie Spéciales
+        // (fusion avec Kind::Headlight côté interface)
+        let preset = PIECES
+            .iter()
+            .find(|(n, _)| *n == "Treuil 2x4")
+            .expect("preset Treuil 2x4 absent");
+        assert_eq!(preset.1.kind, Kind::Winch);
+        assert_eq!((preset.1.w, preset.1.h), (2, 4));
+        // dimensions et hauteur : empreinte 2x4, 2 briques ; rotation 90 → 4x2
+        assert_eq!(piece_dims("Treuil 2x4", 0), (2, 4, Kind::Winch));
+        assert_eq!(piece_dims("Treuil 2x4", 90), (4, 2, Kind::Winch));
+        assert_eq!(piece_height_of("Treuil 2x4"), 2.0 * BRICK_HEIGHT);
+        // préfixe de catégorie et parsing aller-retour
+        assert_eq!(kind_prefix(Kind::Winch), "Treuil");
+        assert_eq!(
+            parse_piece_name("Treuil 2x4").map(|d| d.kind),
+            Some(Kind::Winch)
+        );
+        // règles de catégorie : empreinte verrouillée 2x4 (géométrie fixe)
+        let rules = category_rules(Kind::Winch);
+        assert_eq!(rules.lock_width, Some(2));
+        assert_eq!(rules.lock_length, Some(4));
+        assert_eq!(apply_category_rules(Kind::Winch, 3, 7), (2, 4));
+        // une saisie libre « Treuil 3x7 » est ramenée à 2x4 par piece_def
+        let d = piece_def("Treuil 3x7").expect("Treuil 3x7");
+        assert_eq!((d.w, d.h, d.kind), (2, 4, Kind::Winch));
+        // le treuil porte des tenons sur le dessus (sur les supports)
+        assert!(!piece_smooth("Treuil 2x4"));
     }
 
     #[test]

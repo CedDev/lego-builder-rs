@@ -142,6 +142,7 @@ fn category_indices(kind: Kind) -> Vec<usize> {
                 || (kind == Kind::HingeMale && d.kind == Kind::HingeFemale)
                 || (kind == Kind::Window && d.kind == Kind::ShutterHolder)
                 || (kind == Kind::Headlight && d.kind == Kind::Fence)
+                || (kind == Kind::Headlight && d.kind == Kind::Winch)
         })
         .map(|(i, _)| i)
         .collect()
@@ -158,6 +159,7 @@ fn stock_cat(kind: Kind) -> Kind {
         Kind::HingeFemale => Kind::HingeMale,
         Kind::ShutterHolder => Kind::Window,
         Kind::Fence => Kind::Headlight,
+        Kind::Winch => Kind::Headlight,
         Kind::PlateHole => Kind::Brick,
         k => k,
     }
@@ -183,6 +185,7 @@ fn category_label(kind: Kind) -> &'static str {
         Kind::HingeMale | Kind::HingeFemale => "🔗 Charnières",
         Kind::ShutterHolder => "🪟 Fenêtres",
         Kind::Fence => "✨ Spéciales",
+        Kind::Winch => "✨ Spéciales",
         Kind::PlateHole => "Briques & Plaques",
     }
 }
@@ -1112,6 +1115,47 @@ fn draw_piece_preview(
         let cc = pt(wlf / 2.0, hlf - r_arr / 2.0);
         ui.painter()
             .circle_filled(cc, (scale * 0.3).max(2.0), Color32::from_rgb(30, 30, 30));
+    } else if kind == Kind::Winch {
+        // aperçu treuil 73037 : dessin de dessus en repère local (via
+        // rot_map), centré sur l'emprise étendue — la manivelle déborde
+        // en +y local
+        let Some(d) = piece_def(name) else {
+            return;
+        };
+        let (wl, hl) = (d.w as f32, d.h as f32);
+        let he = hl * WINCH_PIN_B;
+        let mut mnx = f32::INFINITY;
+        let mut mxx = f32::NEG_INFINITY;
+        let mut mny = f32::INFINITY;
+        let mut mxy = f32::NEG_INFINITY;
+        for (lx, ly) in [(0.0, 0.0), (wl, 0.0), (wl, he), (0.0, he)] {
+            let (bx, by) = rot_map(rot, wl, hl, lx, ly);
+            mnx = mnx.min(bx);
+            mxx = mxx.max(bx);
+            mny = mny.min(by);
+            mxy = mxy.max(by);
+        }
+        let sc = ((rect.width() - 16.0) / (mxx - mnx).max(0.5))
+            .min((rect.height() - 16.0) / (mxy - mny).max(0.5))
+            .clamp(4.0, 22.0);
+        let ox = rect.center().x - (mnx + (mxx - mnx) / 2.0) * sc;
+        let oy = rect.center().y - (mny + (mxy - mny) / 2.0) * sc;
+        let pt = |lx: f32, ly: f32| {
+            let (bx, by) = rot_map(rot, wl, hl, lx, ly);
+            egui::pos2(ox + bx * sc, oy + by * sc)
+        };
+        draw_winch_dessus(
+            ui.painter(),
+            &pt,
+            wl,
+            hl,
+            sc,
+            color,
+            !smooth,
+            stroke,
+            Stroke::new(1.0_f32, Color32::from_black_alpha(80)),
+        );
+        return;
     } else if kind == Kind::Headlight {
         // aperçu brique phare : carré + trou central sombre
         ui.painter().rect_filled(pr, zero, color);
@@ -1481,13 +1525,14 @@ impl LegoApp {
                     Kind::Round
                 }
             }
-            // dans « Spéciales », la clôture a son propre type (préfixe,
-            // règles de catégorie, hauteur) dès que son preset est choisi
+            // dans « Spéciales », la clôture et le treuil ont leur propre type
+            // (préfixe, règles de catégorie, hauteur) dès que leur preset
+            // est choisi
             Kind::Headlight => {
-                if PIECES.get(self.piece_idx).map(|(_, d)| d.kind) == Some(Kind::Fence) {
-                    Kind::Fence
-                } else {
-                    Kind::Headlight
+                match PIECES.get(self.piece_idx).map(|(_, d)| d.kind) {
+                    Some(Kind::Fence) => Kind::Fence,
+                    Some(Kind::Winch) => Kind::Winch,
+                    _ => Kind::Headlight,
                 }
             }
             k => k,
@@ -2651,6 +2696,30 @@ impl LegoApp {
                         Stroke::new(1.0_f32, Color32::from_black_alpha(120)),
                     );
                 }
+            } else if kind == Kind::Winch {
+                // treuil 73037 vu de dessus : cuvette, supports, tambour,
+                // manivelle qui déborde en +y local, tenons sur les supports
+                let d = piece_def(&p.piece_type).expect("pièce inconnue");
+                let (wl, hl) = (d.w as f32, d.h as f32);
+                let pt = |lx: f32, ly: f32| {
+                    let (bx, by) = rot_map(p.rot, wl, hl, lx, ly);
+                    rotate_pt(
+                        origin + egui::vec2((p.x as f32 + bx) * cell, (p.y as f32 + by) * cell),
+                        center,
+                        ang,
+                    )
+                };
+                draw_winch_dessus(
+                    &painter,
+                    &pt,
+                    wl,
+                    hl,
+                    cell,
+                    color,
+                    is_active,
+                    piece_stroke,
+                    Stroke::new(1.0_f32, Color32::from_black_alpha(80)),
+                );
             } else {
                 painter.add(egui::Shape::convex_polygon(
                     piece_corners(x0, y0, w, h, cell, center, ang),
@@ -3056,7 +3125,7 @@ impl LegoApp {
         ui.add_space(10.0);
         let piece_name = self.selected_piece();
         let color = self.selected_color().to_string();
-        let (pw, ph, _pkind) = piece_dims(&piece_name, self.rot);
+        let (pw, ph, pkind) = piece_dims(&piece_name, self.rot);
         let rot = self.rot;
         let couleur = hex_to_color32(color_hex(&color));
         // pièce synthétique à l'origine : support des projections orthographiques
@@ -3079,7 +3148,14 @@ impl LegoApp {
                     ((TAILLE_VUE - MARGE_COTE_H) / larg.max(0.5))
                         .min((TAILLE_VUE - MARGE_COTE_V) / e.hauteur_studs().max(0.5))
                 };
-                fit(pw as f32).min(fit(ph as f32)).clamp(2.0, 64.0)
+                // treuil : la manivelle déborde en +y local — on ajuste le
+                // cadrage pour l'inclure dans les vues de côté
+                let ph_fit = if pkind == Kind::Winch {
+                    ph as f32 * WINCH_PIN_B
+                } else {
+                    ph as f32
+                };
+                fit(pw as f32).min(fit(ph_fit)).clamp(2.0, 64.0)
             }
             None => 12.0,
         };
@@ -3660,6 +3736,30 @@ fn plate_hole_tenons_u(p: &Placement, vue: VueOrtho) -> Vec<f32> {
     us
 }
 
+/// Centres u des tenons du treuil (Kind::Winch) : les 4 tenons des
+/// supports, projetés dans la vue et dédoublonnés (deux rangées se
+/// projettent au même u dans les vues de côté).
+fn winch_tenons_u(p: &Placement, vue: VueOrtho) -> Vec<f32> {
+    let Some(d) = piece_def(&p.piece_type) else {
+        return Vec::new();
+    };
+    let (wl, hl) = (d.w as f32, d.h as f32);
+    let mut us: Vec<f32> = Vec::new();
+    for (lx, ly) in winch_studs(wl, hl) {
+        let (bx, by) = rot_map(p.rot, wl, hl, lx, ly);
+        let (wx, wy) = (p.x as f32 + bx, p.y as f32 + by);
+        let u = match vue {
+            VueOrtho::Face => wx,
+            VueOrtho::Gauche => -wy,
+            VueOrtho::Droite => wy,
+        };
+        if !us.iter().any(|&v| (v - u).abs() < 0.01) {
+            us.push(u);
+        }
+    }
+    us
+}
+
 fn projeter_pieces(model: &[Placement], vue: VueOrtho) -> Vec<PieceProj> {
     let mut liste = Vec::new();
     for (idx, p) in model.iter().enumerate() {
@@ -3694,8 +3794,36 @@ fn projeter_pieces(model: &[Placement], vue: VueOrtho) -> Vec<PieceProj> {
                 (0..h).map(|j| p.y as f32 + j as f32 + 0.5).collect(),
             ),
         };
+        // treuil : la manivelle déborde en +y local — on étend la bande u
+        // pour inclure le volant et la poignée dans le cadrage de la vue
+        let (u0, u1) = if kind == Kind::Winch {
+            if let Some(d) = piece_def(&p.piece_type) {
+                let (wl, hl) = (d.w as f32, d.h as f32);
+                let g = winch_geo(wl, hl);
+                let mut a = u0;
+                let mut b = u1;
+                for ly in [g.knob_a, g.pin_b] {
+                    let (bx, by) = rot_map(p.rot, wl, hl, g.cx, ly);
+                    let (wx, wy) = (p.x as f32 + bx, p.y as f32 + by);
+                    let u = match vue {
+                        VueOrtho::Face => wx,
+                        VueOrtho::Gauche => -wy,
+                        VueOrtho::Droite => wy,
+                    };
+                    a = a.min(u);
+                    b = b.max(u);
+                }
+                (a, b)
+            } else {
+                (u0, u1)
+            }
+        } else {
+            (u0, u1)
+        };
         let tenons = if kind == Kind::PlateHole && avec_tenons {
             plate_hole_tenons_u(p, vue)
+        } else if kind == Kind::Winch && avec_tenons {
+            winch_tenons_u(p, vue)
         } else {
             tenons
         };
@@ -3867,6 +3995,122 @@ fn texte_cote_hauteur(z1_briques: f32) -> String {
 /// contours spécifiques par kind (ellipse, engrenage, axe, pin, crémaillère,
 /// rampe de pente), et cotes largeur/profondeur en tenons. Style dessin
 /// technique : fond clair, traits sombres.
+/// Positions clés du treuil 73037 (Kind::Winch) dans le repère local
+/// (x ∈ [0,wl], y ∈ [0,hl], z en briques) — voir les constantes WINCH_*
+/// dans lego_builder.rs. L'empreinte est verrouillée à 2×4 par les règles
+/// de catégorie ; les positions en y sont des fractions de hl.
+struct WinchGeo {
+    cx: f32,                  // centre en x = axe du tambour
+    sup_a: f32,               // support avant : y ∈ [0, sup_a]
+    sup_b: f32,               // support arrière : y ∈ [sup_b, hl]
+    fl_a0: f32, fl_a1: f32,   // flasque avant
+    fl_b0: f32, fl_b1: f32,   // flasque arrière
+    knob_a: f32, knob_b: f32, // volant de manivelle (déborde en +y)
+    pin_b: f32,               // bout de la poignée de manivelle
+    axle_rv: f32,             // rayon vertical axe/noyau (briques)
+    flange_rv: f32,           // rayon vertical des flasques (briques)
+    knob_rv: f32,             // rayon vertical du volant (briques)
+    notch_z: f32,             // bas de l'encoche d'axe (parois d'extrémité)
+}
+
+fn winch_geo(wl: f32, hl: f32) -> WinchGeo {
+    WinchGeo {
+        cx: wl / 2.0,
+        sup_a: WINCH_SUPPORT_FRAC * hl,
+        sup_b: hl - WINCH_SUPPORT_FRAC * hl,
+        fl_a0: WINCH_FLANGE_A0 * hl,
+        fl_a1: WINCH_FLANGE_A1 * hl,
+        fl_b0: WINCH_FLANGE_B0 * hl,
+        fl_b1: WINCH_FLANGE_B1 * hl,
+        knob_a: WINCH_KNOB_A * hl,
+        knob_b: WINCH_KNOB_B * hl,
+        pin_b: WINCH_PIN_B * hl,
+        axle_rv: WINCH_AXLE_R / LAYER_IN_STUDS,
+        flange_rv: WINCH_FLANGE_R / LAYER_IN_STUDS,
+        knob_rv: WINCH_KNOB_R / LAYER_IN_STUDS,
+        notch_z: WINCH_AXLE_Z - WINCH_AXLE_R / LAYER_IN_STUDS,
+    }
+}
+
+/// Les 4 tenons du treuil (sur les supports), en coordonnées locales.
+fn winch_studs(wl: f32, hl: f32) -> [(f32, f32); 4] {
+    let g = winch_geo(wl, hl);
+    [
+        (wl / 4.0, g.sup_a / 2.0),
+        (3.0 * wl / 4.0, g.sup_a / 2.0),
+        (wl / 4.0, (hl + g.sup_b) / 2.0),
+        (3.0 * wl / 4.0, (hl + g.sup_b) / 2.0),
+    ]
+}
+
+/// Treuil 73037 vu de dessus : cuvette pleine, supports aux extrémités,
+/// tambour (bande des flasques + noyau plus étroit), volant et poignée de
+/// manivelle qui débordent en +y local, tenons sur les supports.
+/// `pt` mappe (lx, ly) local → écran, `cell` = pixels par stud.
+fn draw_winch_dessus(
+    painter: &egui::Painter,
+    pt: &impl Fn(f32, f32) -> Pos2,
+    wl: f32,
+    hl: f32,
+    cell: f32,
+    couleur: Color32,
+    avec_tenons: bool,
+    stylo: Stroke,
+    stylo_fin: Stroke,
+) {
+    let g = winch_geo(wl, hl);
+    let quad = |x0: f32, y0: f32, x1: f32, y1: f32| -> Vec<Pos2> {
+        vec![pt(x0, y0), pt(x1, y0), pt(x1, y1), pt(x0, y1)]
+    };
+    // cuvette (empreinte pleine)
+    painter.add(egui::Shape::convex_polygon(
+        quad(0.0, 0.0, wl, hl),
+        couleur,
+        stylo,
+    ));
+    // supports aux deux extrémités (plus sombres)
+    for (ya, yb) in [(0.0, g.sup_a), (g.sup_b, hl)] {
+        painter.add(egui::Shape::convex_polygon(
+            quad(0.0, ya, wl, yb),
+            shade(couleur, -12),
+            stylo_fin,
+        ));
+    }
+    // tambour : bande des flasques, puis noyau plus étroit par-dessus
+    painter.add(egui::Shape::convex_polygon(
+        quad(g.cx - WINCH_FLANGE_R, g.fl_a0, g.cx + WINCH_FLANGE_R, g.fl_b1),
+        shade(couleur, -22),
+        stylo_fin,
+    ));
+    painter.add(egui::Shape::convex_polygon(
+        quad(g.cx - WINCH_AXLE_R, g.fl_a1, g.cx + WINCH_AXLE_R, g.fl_b0),
+        shade(couleur, -38),
+        stylo_fin,
+    ));
+    // volant de manivelle et poignée (débordent de l'empreinte en +y)
+    painter.add(egui::Shape::convex_polygon(
+        quad(g.cx - WINCH_KNOB_R, g.knob_a, g.cx + WINCH_KNOB_R, g.knob_b),
+        shade(couleur, -22),
+        stylo_fin,
+    ));
+    painter.add(egui::Shape::convex_polygon(
+        quad(g.cx - WINCH_AXLE_R, g.knob_b, g.cx + WINCH_AXLE_R, g.pin_b),
+        shade(couleur, -38),
+        stylo_fin,
+    ));
+    // tenons sur les supports
+    if avec_tenons {
+        for (lx, ly) in winch_studs(wl, hl) {
+            painter.circle(
+                pt(lx, ly),
+                STUD_RADIUS_STUDS * cell,
+                shade(couleur, 10),
+                stylo_fin,
+            );
+        }
+    }
+}
+
 fn draw_vue_dessus_piece(
     ui: &mut egui::Ui,
     rect: egui::Rect,
@@ -3893,21 +4137,38 @@ fn draw_vue_dessus_piece(
         rect.left_top() + egui::vec2(56.0, 28.0),
         rect.right_bottom() - egui::vec2(20.0, 52.0),
     );
-    let cell = (zone.width() / w as f32)
-        .min(zone.height() / h as f32)
-        .clamp(4.0, 64.0);
+    // mapping local (non tourné) → emprise tournée, pour les kinds asymétriques
+    let d = piece_def(piece_name);
+    let (wl, hl) = d.map(|d| (d.w as f32, d.h as f32)).unwrap_or((w as f32, h as f32));
+    // emprise de dessin : pour le treuil, la manivelle déborde en +y local —
+    // on centre la vue sur l'emprise étendue (coins passés par rot_map)
+    let (bw, bh, bx0, by0) = if kind == Kind::Winch {
+        let he = hl * WINCH_PIN_B;
+        let mut mnx = f32::INFINITY;
+        let mut mxx = f32::NEG_INFINITY;
+        let mut mny = f32::INFINITY;
+        let mut mxy = f32::NEG_INFINITY;
+        for (lx, ly) in [(0.0, 0.0), (wl, 0.0), (wl, he), (0.0, he)] {
+            let (bx, by) = rot_map(rot, wl, hl, lx, ly);
+            mnx = mnx.min(bx);
+            mxx = mxx.max(bx);
+            mny = mny.min(by);
+            mxy = mxy.max(by);
+        }
+        (mxx - mnx, mxy - mny, mnx, mny)
+    } else {
+        (w as f32, h as f32, 0.0, 0.0)
+    };
+    let cell = (zone.width() / bw).min(zone.height() / bh).clamp(4.0, 64.0);
     // origine = coin haut-gauche de l'emprise tournée (x → droite, y → bas)
-    let ox = zone.center().x - w as f32 * cell / 2.0;
-    let oy = zone.center().y - h as f32 * cell / 2.0;
+    let ox = zone.center().x - (bx0 + bw / 2.0) * cell;
+    let oy = zone.center().y - (by0 + bh / 2.0) * cell;
     let sx = |x: f32| ox + x * cell;
     let sy = |y: f32| oy + y * cell;
     let remplir = eclaircir(couleur, 0.55);
     let stylo = Stroke::new(1.5_f32, encre);
     let stylo_fin = Stroke::new(1.0_f32, encre);
     let stud_r = cell * STUD_RADIUS_STUDS;
-    // mapping local (non tourné) → emprise tournée, pour les kinds asymétriques
-    let d = piece_def(piece_name);
-    let (wl, hl) = d.map(|d| (d.w as f32, d.h as f32)).unwrap_or((w as f32, h as f32));
     let local = |lx: f32, ly: f32| {
         let (bx, by) = rot_map(rot, wl, hl, lx, ly);
         egui::pos2(sx(bx), sy(by))
@@ -4049,6 +4310,21 @@ fn draw_vue_dessus_piece(
             }
             let cc = local(wl / 2.0, hl - r_arr / 2.0);
             painter.circle(cc, STUD_RADIUS_STUDS * cell, fond, stylo_fin);
+        }
+        Kind::Winch => {
+            // treuil 73037 vu de dessus : cuvette, supports, tambour,
+            // manivelle qui déborde en +y local, tenons sur les supports
+            draw_winch_dessus(
+                &painter,
+                &local,
+                wl,
+                hl,
+                cell,
+                remplir,
+                a_tenons_dessus(piece_name),
+                stylo,
+                stylo_fin,
+            );
         }
         _ => {
             // pièce rectangulaire : emprise tournée + tenons en cercles
@@ -4492,6 +4768,218 @@ fn draw_piece_vue_complete(
                             );
                         }
                     }
+                }
+            }
+            return;
+        }
+        Kind::Winch => {
+            // treuil 73037 : cuvette 2×4 (semelle + parois périmétriques),
+            // deux supports avec 4 tenons, tambour à axe longitudinal
+            // (flasques + noyau) et manivelle (volant + poignée) qui
+            // déborde en +y local. Vue de côté (long_x) : profil de la
+            // paroi latérale, tambour émergeant au-dessus du muret
+            // central, manivelle au bout. Vue dans l'axe (long_y) : bout
+            // de la cuvette (paroi + encoche + axe + support + tenons)
+            // ou, côté manivelle, volant + poignée devant la cuvette.
+            let g = winch_geo(wl, hl);
+            let cx = g.cx;
+            let zt = |dz: f32| z2v(z0 + dz); // hauteur relative → v
+            // disque pointillé (arête cachée) dans le plan (u, v)
+            let disque_pointille = |cu: f32, cv: f32, r: f32| {
+                const ND: usize = 16;
+                for i in 0..ND {
+                    if i % 2 == 1 {
+                        continue;
+                    }
+                    let t0 = i as f32 / ND as f32 * std::f32::consts::TAU;
+                    let t1 = (i + 1) as f32 / ND as f32 * std::f32::consts::TAU;
+                    painter.line_segment(
+                        [
+                            egui::pos2(sx(cu + r * t0.cos()), sy(cv + r * t0.sin())),
+                            egui::pos2(sx(cu + r * t1.cos()), sy(cv + r * t1.sin())),
+                        ],
+                        stylo_fin,
+                    );
+                }
+            };
+            // observateur côté +y local (manivelle) ?
+            let vers_manivelle = ayx * vx + ayy * vy < 0.0;
+            if long_x {
+                // ----- vue de côté (perpendiculaire à l'axe du tambour)
+                // u ne dépend que de ly ; le treuil est symétrique en x.
+                let u_of = |ly: f32| w2u(cx, ly);
+                // paroi latérale proche (côté observateur en x local)
+                let pres_x = if axx * -vx + axy * -vy > 0.0 { wl } else { 0.0 };
+                let uw = |ly: f32| w2u(pres_x, ly);
+                // 1) tambour d'abord : flasques et noyau émergeant au-dessus
+                //    du muret central (la paroi proche les recouvre dessous)
+                let v_muret = zt(WINCH_SIDE_MID_TOP);
+                for (ya, yb, r_v, col) in [
+                    (g.fl_a0, g.fl_a1, g.flange_rv, sombre),
+                    (g.fl_a1, g.fl_b0, g.axle_rv, shade(couleur, -30)),
+                    (g.fl_b0, g.fl_b1, g.flange_rv, sombre),
+                ] {
+                    let r = rect_uv(u_of(ya), u_of(yb), v_muret, zt(WINCH_AXLE_Z + r_v));
+                    painter.rect_filled(r, zero, col);
+                    painter.rect_stroke(r, zero, stylo_fin, egui::StrokeKind::Middle);
+                }
+                // 2) paroi latérale proche : 3 rectangles remplis + contour
+                for (ya, yb, ztop) in [
+                    (0.0, g.sup_a, WINCH_WALL_TOP),
+                    (g.sup_a, g.sup_b, WINCH_SIDE_MID_TOP),
+                    (g.sup_b, hl, WINCH_WALL_TOP),
+                ] {
+                    let r = rect_uv(uw(ya), uw(yb), zt(0.0), zt(ztop));
+                    painter.rect_filled(r, zero, couleur);
+                }
+                let profil: [(f32, f32); 8] = [
+                    (0.0, 0.0),
+                    (hl, 0.0),
+                    (hl, WINCH_WALL_TOP),
+                    (g.sup_b, WINCH_WALL_TOP),
+                    (g.sup_b, WINCH_SIDE_MID_TOP),
+                    (g.sup_a, WINCH_SIDE_MID_TOP),
+                    (g.sup_a, WINCH_WALL_TOP),
+                    (0.0, WINCH_WALL_TOP),
+                ];
+                for w in profil.windows(2) {
+                    painter.line_segment(
+                        [
+                            egui::pos2(sx(uw(w[0].0)), sy(zt(w[0].1))),
+                            egui::pos2(sx(uw(w[1].0)), sy(zt(w[1].1))),
+                        ],
+                        stylo,
+                    );
+                }
+                painter.line_segment(
+                    [
+                        egui::pos2(sx(uw(0.0)), sy(zt(WINCH_WALL_TOP))),
+                        egui::pos2(sx(uw(0.0)), sy(zt(0.0))),
+                    ],
+                    stylo,
+                );
+                // 3) supports au-dessus des parois d'extrémité
+                for (ya, yb) in [(0.0, g.sup_a), (g.sup_b, hl)] {
+                    let r = rect_uv(uw(ya), uw(yb), zt(WINCH_WALL_TOP), zt(2.0));
+                    painter.rect_filled(r, zero, couleur);
+                    painter.rect_stroke(r, zero, stylo, egui::StrokeKind::Middle);
+                }
+                // 4) tenons (les deux rangées se projettent au même u)
+                for ly in [g.sup_a / 2.0, (hl + g.sup_b) / 2.0] {
+                    let uc = uw(ly);
+                    let r = rect_uv(
+                        uc - STUD_RADIUS_STUDS,
+                        uc + STUD_RADIUS_STUDS,
+                        zt(2.0),
+                        zt(2.0 + STUD_HEIGHT_LAYERS),
+                    );
+                    painter.rect_filled(r, zero, couleur);
+                    painter.rect_stroke(r, zero, stylo_fin, egui::StrokeKind::Middle);
+                }
+                // 5) manivelle au bout +y : volant puis poignée
+                let rk = rect_uv(
+                    u_of(g.knob_a),
+                    u_of(g.knob_b),
+                    zt(WINCH_AXLE_Z - g.knob_rv),
+                    zt(WINCH_AXLE_Z + g.knob_rv),
+                );
+                painter.rect_filled(rk, zero, clair);
+                painter.rect_stroke(rk, zero, stylo, egui::StrokeKind::Middle);
+                let rp = rect_uv(
+                    u_of(g.knob_b),
+                    u_of(g.pin_b),
+                    zt(WINCH_CRANK_Z - g.axle_rv),
+                    zt(WINCH_CRANK_Z + g.axle_rv),
+                );
+                painter.rect_filled(rp, zero, clair);
+                painter.rect_stroke(rp, zero, stylo, egui::StrokeKind::Middle);
+                // 6) axe caché derrière les parois d'extrémité (pointillés)
+                for (ya, yb) in [(0.0, g.fl_a0), (g.fl_b1, hl)] {
+                    for dz in [WINCH_AXLE_Z - g.axle_rv, WINCH_AXLE_Z + g.axle_rv] {
+                        ligne_pointillee(
+                            painter,
+                            egui::pos2(sx(u_of(ya)), sy(zt(dz))),
+                            egui::pos2(sx(u_of(yb)), sy(zt(dz))),
+                            stylo_fin,
+                        );
+                    }
+                }
+            } else {
+                // ----- vue dans l'axe du tambour (bout de la pièce)
+                // u ne dépend que de lx
+                let u_of = |lx: f32| w2u(lx, 0.0);
+                if vers_manivelle {
+                    // observateur côté manivelle : cuvette derrière,
+                    // volant et poignée devant
+                    let r = rect_uv(u_of(0.0), u_of(wl), zt(0.0), zt(2.0));
+                    painter.rect_filled(r, zero, couleur);
+                    painter.rect_stroke(r, zero, stylo, egui::StrokeKind::Middle);
+                    // flasques cachés derrière le volant (pointillés)
+                    disque_pointille(u_of(cx), zt(WINCH_AXLE_Z), WINCH_FLANGE_R);
+                    // volant (disque de rayon knob_r centré sur l'axe)
+                    painter.circle(
+                        egui::pos2(sx(u_of(cx)), sy(zt(WINCH_AXLE_Z))),
+                        WINCH_KNOB_R * cell,
+                        clair,
+                        stylo,
+                    );
+                    // poignée (disque à hauteur crank_z)
+                    painter.circle(
+                        egui::pos2(sx(u_of(cx)), sy(zt(WINCH_CRANK_Z))),
+                        WINCH_AXLE_R * cell,
+                        clair,
+                        stylo,
+                    );
+                    // tenons du support proche (dépassent au-dessus du volant)
+                    for lx in [wl / 4.0, 3.0 * wl / 4.0] {
+                        let r = rect_uv(
+                            u_of(lx) - STUD_RADIUS_STUDS,
+                            u_of(lx) + STUD_RADIUS_STUDS,
+                            zt(2.0),
+                            zt(2.0 + STUD_HEIGHT_LAYERS),
+                        );
+                        painter.rect_filled(r, zero, couleur);
+                        painter.rect_stroke(r, zero, stylo_fin, egui::StrokeKind::Middle);
+                    }
+                } else {
+                    // observateur côté paroi d'extrémité : paroi avec
+                    // encoche d'axe, support au-dessus, tenons
+                    let nh = WINCH_AXLE_R; // demi-largeur de l'encoche
+                    for (xa, xb, za, zb) in [
+                        (0.0, cx - nh, 0.0, WINCH_WALL_TOP),
+                        (cx + nh, wl, 0.0, WINCH_WALL_TOP),
+                        (cx - nh, cx + nh, 0.0, g.notch_z),
+                    ] {
+                        let r = rect_uv(u_of(xa), u_of(xb), zt(za), zt(zb));
+                        painter.rect_filled(r, zero, couleur);
+                        painter.rect_stroke(r, zero, stylo, egui::StrokeKind::Middle);
+                    }
+                    // axe dans l'encoche (disque de rayon axle_r)
+                    painter.circle(
+                        egui::pos2(sx(u_of(cx)), sy(zt(WINCH_AXLE_Z))),
+                        WINCH_AXLE_R * cell,
+                        clair,
+                        stylo,
+                    );
+                    // support au-dessus de la paroi
+                    let r = rect_uv(u_of(0.0), u_of(wl), zt(WINCH_WALL_TOP), zt(2.0));
+                    painter.rect_filled(r, zero, couleur);
+                    painter.rect_stroke(r, zero, stylo, egui::StrokeKind::Middle);
+                    // tenons (deux rangées projetées au même u)
+                    for lx in [wl / 4.0, 3.0 * wl / 4.0] {
+                        let r = rect_uv(
+                            u_of(lx) - STUD_RADIUS_STUDS,
+                            u_of(lx) + STUD_RADIUS_STUDS,
+                            zt(2.0),
+                            zt(2.0 + STUD_HEIGHT_LAYERS),
+                        );
+                        painter.rect_filled(r, zero, couleur);
+                        painter.rect_stroke(r, zero, stylo_fin, egui::StrokeKind::Middle);
+                    }
+                    // caché derrière : flasques, volant et poignée
+                    disque_pointille(u_of(cx), zt(WINCH_AXLE_Z), WINCH_FLANGE_R);
+                    disque_pointille(u_of(cx), zt(WINCH_AXLE_Z), WINCH_KNOB_R);
+                    disque_pointille(u_of(cx), zt(WINCH_CRANK_Z), WINCH_AXLE_R);
                 }
             }
             return;
@@ -5994,6 +6482,7 @@ fn draw_piece_front(painter: &egui::Painter, rect: egui::Rect, piece_type: &str,
         Kind::ArchTall => 2.0 * BRICK_H,
         Kind::Door => 6.0 * BRICK_H,
         Kind::Fence => piece_height_of(piece_type) * BRICK_H,
+        Kind::Winch => 2.0 * BRICK_H,
         _ => BRICK_H,
     };
     let l = def.w.max(def.h) as f32; // longueur de la face visible (en pas)
@@ -6398,6 +6887,104 @@ fn draw_piece_front(painter: &egui::Painter, rect: egui::Rect, piece_type: &str,
                 pointille,
             );
         }
+        return;
+    }
+
+    if def.kind == Kind::Winch {
+        // treuil 73037 vu de côté (grande face = longueur locale y) :
+        // profil de la paroi latérale, supports, tambour émergeant au-dessus
+        // du muret central, manivelle au bout +y (déborde de l'empreinte —
+        // échelle et origine recalculées pour l'inclure)
+        let (wl, hl) = (def.w as f32, def.h as f32);
+        let g = winch_geo(wl, hl);
+        let l_ext = hl * WINCH_PIN_B;
+        let total_h = 2.0 * BRICK_H + STUD_H;
+        let s2 = ((rect.width() - 16.0) / l_ext)
+            .min((rect.height() - 16.0) / total_h)
+            .min(MAX_S)
+            .max(4.0);
+        let x0w = rect.center().x - l_ext * s2 / 2.0;
+        let y_bot = rect.center().y + total_h * s2 / 2.0;
+        let px = |ly: f32| x0w + ly * s2;
+        let py = |z: f32| y_bot - z * BRICK_H * s2; // z en briques
+        let rect_yz = |ya: f32, yb: f32, za: f32, zb: f32| -> egui::Rect {
+            egui::Rect::from_min_max(egui::pos2(px(ya), py(zb)), egui::pos2(px(yb), py(za)))
+        };
+        // tambour d'abord (la paroi le recouvre sous son profil)
+        for (ya, yb, r_v, cc) in [
+            (g.fl_a0, g.fl_a1, g.flange_rv, shade(col, -16)),
+            (g.fl_a1, g.fl_b0, g.axle_rv, shade(col, -30)),
+            (g.fl_b0, g.fl_b1, g.flange_rv, shade(col, -16)),
+        ] {
+            let r = rect_yz(ya, yb, WINCH_SIDE_MID_TOP, WINCH_AXLE_Z + r_v);
+            painter.rect_filled(r, zero, cc);
+            painter.rect_stroke(r, zero, edge_stroke, egui::StrokeKind::Middle);
+        }
+        // paroi latérale : 3 rectangles remplis + contour du profil
+        for (ya, yb, ztop) in [
+            (0.0, g.sup_a, WINCH_WALL_TOP),
+            (g.sup_a, g.sup_b, WINCH_SIDE_MID_TOP),
+            (g.sup_b, hl, WINCH_WALL_TOP),
+        ] {
+            painter.rect_filled(rect_yz(ya, yb, 0.0, ztop), zero, col);
+        }
+        let profil: [(f32, f32); 8] = [
+            (0.0, 0.0),
+            (hl, 0.0),
+            (hl, WINCH_WALL_TOP),
+            (g.sup_b, WINCH_WALL_TOP),
+            (g.sup_b, WINCH_SIDE_MID_TOP),
+            (g.sup_a, WINCH_SIDE_MID_TOP),
+            (g.sup_a, WINCH_WALL_TOP),
+            (0.0, WINCH_WALL_TOP),
+        ];
+        for w in profil.windows(2) {
+            painter.line_segment(
+                [
+                    egui::pos2(px(w[0].0), py(w[0].1)),
+                    egui::pos2(px(w[1].0), py(w[1].1)),
+                ],
+                edge_stroke,
+            );
+        }
+        painter.line_segment(
+            [egui::pos2(px(0.0), py(WINCH_WALL_TOP)), egui::pos2(px(0.0), py(0.0))],
+            edge_stroke,
+        );
+        // supports au-dessus des parois d'extrémité
+        for (ya, yb) in [(0.0, g.sup_a), (g.sup_b, hl)] {
+            let r = rect_yz(ya, yb, WINCH_WALL_TOP, 2.0);
+            painter.rect_filled(r, zero, col);
+            painter.rect_stroke(r, zero, edge_stroke, egui::StrokeKind::Middle);
+        }
+        // tenons (les deux rangées se projettent au même endroit)
+        if studs {
+            for ly in [g.sup_a / 2.0, (hl + g.sup_b) / 2.0] {
+                let r = egui::Rect::from_min_size(
+                    egui::pos2(px(ly) - STUD_D * s2 / 2.0, py(2.0) - STUD_H * s2),
+                    egui::vec2(STUD_D * s2, STUD_H * s2 + 1.0),
+                );
+                painter.rect_filled(r, zero, shade(col, 35));
+                painter.rect_stroke(r, zero, edge_stroke, egui::StrokeKind::Middle);
+            }
+        }
+        // manivelle au bout +y : volant puis poignée
+        let rk = rect_yz(
+            g.knob_a,
+            g.knob_b,
+            WINCH_AXLE_Z - g.knob_rv,
+            WINCH_AXLE_Z + g.knob_rv,
+        );
+        painter.rect_filled(rk, zero, shade(col, 14));
+        painter.rect_stroke(rk, zero, edge_stroke, egui::StrokeKind::Middle);
+        let rp = rect_yz(
+            g.knob_b,
+            g.pin_b,
+            WINCH_CRANK_Z - g.axle_rv,
+            WINCH_CRANK_Z + g.axle_rv,
+        );
+        painter.rect_filled(rp, zero, shade(col, 14));
+        painter.rect_stroke(rp, zero, edge_stroke, egui::StrokeKind::Middle);
         return;
     }
 
@@ -7121,13 +7708,22 @@ impl eframe::App for LegoApp {
                                     }
                                 }
                                 ui.label("Longueur");
-                                let resp = ui.add(egui::DragValue::new(&mut self.custom_h).range(1..=GRID_H));
-                                if resp.changed() {
-                                    if self.custom_corner {
-                                        // double pente : longueur minimale 2 studs
-                                        self.custom_h = self.custom_h.max(2);
+                                if let Some(lh) = rules.lock_length {
+                                    self.custom_h = lh;
+                                    ui.add_enabled(
+                                        false,
+                                        egui::DragValue::new(&mut self.custom_h).range(1..=GRID_H),
+                                    );
+                                    ui.label("🔒");
+                                } else {
+                                    let resp = ui.add(egui::DragValue::new(&mut self.custom_h).range(1..=GRID_H));
+                                    if resp.changed() {
+                                        if self.custom_corner {
+                                            // double pente : longueur minimale 2 studs
+                                            self.custom_h = self.custom_h.max(2);
+                                        }
+                                        self.custom_active = true;
                                     }
-                                    self.custom_active = true;
                                 }
                             });
                             // hauteur paramétrable pour les pentes (normales et
@@ -8601,6 +9197,205 @@ fn draw_shutter_holder_3d(
     }
 }
 
+/// Treuil 73037 (Kind::Winch) en vue 3D iso : cuvette 2×4 (semelle +
+/// parois périmétriques avec encoche d'axe), deux supports avec 4 tenons,
+/// tambour horizontal à axe longitudinal (flasques + noyau) et manivelle
+/// (volant + poignée) qui déborde en +y local. Faces triées en profondeur
+/// comme draw_pin_3d (boîtes + surfaces de révolution autour de l'axe y).
+#[allow(clippy::too_many_arguments)]
+fn draw_winch_3d(
+    painter: &egui::Painter,
+    p: &Placement,
+    wl: i32,
+    hl: i32,
+    z0: f32,
+    color: Color32,
+    iso: &impl Fn(f32, f32, f32) -> Pos2,
+    c: f32,
+    s: f32,
+) {
+    let d = piece_def(&p.piece_type).expect("pièce inconnue");
+    let (wlf, hlf) = (wl as f32, hl as f32);
+    let g = winch_geo(wlf, hlf);
+    let cx = g.cx;
+    let stroke = Stroke::new(1.0_f32, bl(BL_BLACK));
+    let map3 = |lx: f32, ly: f32, z: f32| -> [f32; 3] {
+        let (bx, by) = slope_map(p.x, p.y, p.rot, d.w, d.h, lx, ly);
+        [bx, by, z]
+    };
+    let view = |nx: f32, ny: f32, nz: f32| -> f32 {
+        let (nx, ny) = rot_normal(p.rot, nx, ny);
+        let rnx = nx * c - ny * s;
+        let rny = nx * s + ny * c;
+        rnx + rny + VIEW_Z * nz
+    };
+    let (vx, vy) = (c + s, c - s);
+    let depth = |q: [f32; 3]| q[0] * vx + q[1] * vy + q[2] * VIEW_Z;
+    let face_col = |dot: f32| shade(color, (-18.0 + 22.0 * dot / 1.4142).round() as i32);
+    enum Face {
+        Quad([Pos2; 4], Color32, bool), // bool = tracer le contour
+        Disc(Pos2, Vec<Pos2>, Color32),
+    }
+    let mut faces: Vec<(f32, Face)> = Vec::new();
+    // boîte locale axis-alignée : 5 faces (pas de dessous)
+    let mut add_box = |lx0: f32, ly0: f32, lx1: f32, ly1: f32, za: f32, zb: f32| {
+        let boxes: [((f32, f32, f32), [[f32; 3]; 4]); 5] = [
+            (
+                (0.0, 0.0, 1.0),
+                [
+                    map3(lx0, ly0, zb),
+                    map3(lx1, ly0, zb),
+                    map3(lx1, ly1, zb),
+                    map3(lx0, ly1, zb),
+                ],
+            ),
+            (
+                (1.0, 0.0, 0.0),
+                [
+                    map3(lx1, ly0, zb),
+                    map3(lx1, ly1, zb),
+                    map3(lx1, ly1, za),
+                    map3(lx1, ly0, za),
+                ],
+            ),
+            (
+                (-1.0, 0.0, 0.0),
+                [
+                    map3(lx0, ly0, zb),
+                    map3(lx0, ly1, zb),
+                    map3(lx0, ly1, za),
+                    map3(lx0, ly0, za),
+                ],
+            ),
+            (
+                (0.0, 1.0, 0.0),
+                [
+                    map3(lx0, ly1, zb),
+                    map3(lx1, ly1, zb),
+                    map3(lx1, ly1, za),
+                    map3(lx0, ly1, za),
+                ],
+            ),
+            (
+                (0.0, -1.0, 0.0),
+                [
+                    map3(lx0, ly0, zb),
+                    map3(lx1, ly0, zb),
+                    map3(lx1, ly0, za),
+                    map3(lx0, ly0, za),
+                ],
+            ),
+        ];
+        for (n, q) in boxes {
+            let dot = view(n.0, n.1, n.2);
+            if dot <= 0.0 {
+                continue;
+            }
+            let pts = q.map(|q| iso(q[0], q[1], q[2]));
+            let dep = q.iter().map(|q| depth(*q)).sum::<f32>() / 4.0;
+            faces.push((dep, Face::Quad(pts, face_col(dot), true)));
+        }
+    };
+    // semelle basse (empreinte pleine)
+    add_box(0.0, 0.0, wlf, hlf, z0, z0 + WINCH_SLAB_H);
+    // parois d'extrémité (y ∈ [0,wt] et [hl-wt,hl]) avec encoche d'axe :
+    // 3 boîtes chacune (gauche, droite, dessous de l'encoche)
+    let wt = WINCH_WALL_T;
+    let nh = WINCH_AXLE_R;
+    for (ya, yb) in [(0.0, wt), (hlf - wt, hlf)] {
+        add_box(0.0, ya, cx - nh, yb, z0 + WINCH_SLAB_H, z0 + WINCH_WALL_TOP);
+        add_box(cx + nh, ya, wlf, yb, z0 + WINCH_SLAB_H, z0 + WINCH_WALL_TOP);
+        add_box(cx - nh, ya, cx + nh, yb, z0 + WINCH_SLAB_H, z0 + g.notch_z);
+    }
+    // parois latérales (x ∈ [0,wt] et [wl-wt,wl]) : pleines aux
+    // extrémités, muret bas au milieu
+    for (xa, xb) in [(0.0, wt), (wlf - wt, wlf)] {
+        add_box(xa, 0.0, xb, g.sup_a, z0 + WINCH_SLAB_H, z0 + WINCH_WALL_TOP);
+        add_box(xa, g.sup_b, xb, hlf, z0 + WINCH_SLAB_H, z0 + WINCH_WALL_TOP);
+        add_box(xa, g.sup_a, xb, g.sup_b, z0 + WINCH_SLAB_H, z0 + WINCH_SIDE_MID_TOP);
+    }
+    // supports (pleine largeur) au-dessus des parois d'extrémité
+    add_box(0.0, 0.0, wlf, g.sup_a, z0 + WINCH_WALL_TOP, z0 + 2.0);
+    add_box(0.0, g.sup_b, wlf, hlf, z0 + WINCH_WALL_TOP, z0 + 2.0);
+    // ----- tambour : surfaces de révolution autour de l'axe y local -----
+    // point de la surface : t axial (y local), th autour de l'axe, à
+    // hauteur zc (axe ou poignée)
+    let surf = |t: f32, r: f32, th: f32, zc: f32| -> [f32; 3] {
+        map3(cx + r * th.cos(), t, zc + (r / LAYER_IN_STUDS) * th.sin())
+    };
+    const N: usize = 16;
+    let tau = std::f32::consts::TAU;
+    // segments (y0, y1, rayon, hauteur d'axe)
+    let segments: [(f32, f32, f32, f32); 7] = [
+        (0.0, g.fl_a0, WINCH_AXLE_R, z0 + WINCH_AXLE_Z),
+        (g.fl_a0, g.fl_a1, WINCH_FLANGE_R, z0 + WINCH_AXLE_Z),
+        (g.fl_a1, g.fl_b0, WINCH_AXLE_R, z0 + WINCH_AXLE_Z),
+        (g.fl_b0, g.fl_b1, WINCH_FLANGE_R, z0 + WINCH_AXLE_Z),
+        (g.fl_b1, g.knob_a, WINCH_AXLE_R, z0 + WINCH_AXLE_Z),
+        (g.knob_a, g.knob_b, WINCH_KNOB_R, z0 + WINCH_AXLE_Z),
+        (g.knob_b, g.pin_b, WINCH_AXLE_R, z0 + WINCH_CRANK_Z),
+    ];
+    for (t0, t1, r, zc) in segments {
+        // surface latérale (facettes sans contour)
+        for i in 0..N {
+            let th0 = i as f32 / N as f32 * tau;
+            let th1 = (i + 1) as f32 / N as f32 * tau;
+            let thm = (th0 + th1) / 2.0;
+            let nx = thm.cos();
+            let nz = thm.sin() / LAYER_IN_STUDS;
+            let nl = (nx * nx + nz * nz).sqrt().max(1e-6);
+            let dot = view(nx / nl, 0.0, nz / nl);
+            if dot <= 0.0 {
+                continue;
+            }
+            let q = [
+                surf(t0, r, th0, zc),
+                surf(t0, r, th1, zc),
+                surf(t1, r, th1, zc),
+                surf(t1, r, th0, zc),
+            ];
+            let pts = q.map(|q| iso(q[0], q[1], q[2]));
+            let dep = q.iter().map(|q| depth(*q)).sum::<f32>() / 4.0;
+            faces.push((dep, Face::Quad(pts, face_col(dot), false)));
+        }
+        // calottes (disques pleins aux deux bouts du segment)
+        for (t, ny) in [(t0, -1.0_f32), (t1, 1.0_f32)] {
+            let dot = view(0.0, ny, 0.0);
+            if dot <= 0.0 {
+                continue;
+            }
+            let c3 = map3(cx, t, zc);
+            let ctr = iso(c3[0], c3[1], c3[2]);
+            let rim: Vec<Pos2> = (0..N)
+                .map(|i| {
+                    let th = i as f32 / N as f32 * tau;
+                    let m = surf(t, r, th, zc);
+                    iso(m[0], m[1], m[2])
+                })
+                .collect();
+            faces.push((depth(c3), Face::Disc(ctr, rim, face_col(dot))));
+        }
+    }
+    faces.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+    for (_, f) in &faces {
+        match f {
+            Face::Quad(q, col, contour) => {
+                if *contour {
+                    painter.add(egui::Shape::convex_polygon(q.to_vec(), *col, stroke));
+                } else {
+                    fill_quad(painter, *q, *col);
+                }
+            }
+            Face::Disc(ctr, rim, col) => fill_star(painter, *ctr, rim, *col),
+        }
+    }
+    // tenons sur les supports (par-dessus tout, rien ne les masque)
+    for (lx, ly) in winch_studs(wlf, hlf) {
+        let (bx, by) = slope_map(p.x, p.y, p.rot, d.w, d.h, lx, ly);
+        draw_stud_3d(painter, iso, bx, by, z0 + 2.0, color, c, s, false);
+    }
+}
+
 fn draw_piece_3d(
     painter: &egui::Painter,
     p: &Placement,
@@ -8757,6 +9552,12 @@ fn draw_piece_3d(
     if kind == Kind::PlateHole {
         let d = piece_def(&p.piece_type).expect("pièce inconnue");
         draw_plate_hole_3d(painter, p, d.w, d.h, z0, z1, color, iso, c, s);
+        return;
+    }
+
+    if kind == Kind::Winch {
+        let d = piece_def(&p.piece_type).expect("pièce inconnue");
+        draw_winch_3d(painter, p, d.w, d.h, z0, color, iso, c, s);
         return;
     }
 
@@ -8956,16 +9757,22 @@ fn show_brick_3d_preview(
     let painter = ui.painter_at(rect);
     // même fond clair que les 4 vues techniques, sur toute la surface
     fond_vue_technique(&painter, rect);
-    let (w, h, _) = piece_dims(piece_name, rot);
+    let (w, h, pkind) = piece_dims(piece_name, rot);
     let bh = piece_height_of(piece_name);
     let ztop = bh + STUD_HEIGHT_LAYERS;
-    // étendue projetée de la boîte englobante (0..w, 0..h, 0..ztop)
+    // étendue projetée de la boîte englobante (0..w, 0..h, 0..ztop) ;
+    // treuil : la manivelle déborde en +y local → on étend la boîte
+    let h_ext = if pkind == Kind::Winch {
+        h as f32 * WINCH_PIN_B
+    } else {
+        h as f32
+    };
     let mut min_ux = f32::INFINITY;
     let mut max_ux = f32::NEG_INFINITY;
     let mut min_uy = f32::INFINITY;
     let mut max_uy = f32::NEG_INFINITY;
     for px in [0.0_f32, w as f32] {
-        for py in [0.0_f32, h as f32] {
+        for py in [0.0_f32, h_ext] {
             for pz in [0.0_f32, ztop] {
                 let ux = (px - py) * 0.866 / 2.0;
                 let uy = (px + py) * ISO_B - pz * ISO_D;

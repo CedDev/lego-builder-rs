@@ -2711,6 +2711,31 @@ impl LegoApp {
             }
         }
 
+        // clic droit : pivoter de 90° la pièce à poser (mode Ajout) — chaque
+        // clic droit ajoute 90° ; l'aperçu fantôme suit la rotation
+        if response.secondary_clicked() && self.tool == Tool::Add {
+            let piece = self.selected_piece();
+            if !piece.is_empty() {
+                if let Some(pos) = response
+                    .interact_pointer_pos()
+                    .or_else(|| response.hover_pos())
+                {
+                    if to_grid(pos).is_some() {
+                        self.rot = norm_rot(self.rot + 90);
+                        let (w, h, _) = piece_dims(&piece, self.rot);
+                        self.set_status(
+                            format!(
+                                "Pièce pivotée à {}° — {} : empreinte {}x{} \
+                                 (clic gauche pour poser)",
+                                self.rot, piece, w, h
+                            ),
+                            false,
+                        );
+                    }
+                }
+            }
+        }
+
         // clic : pose ou retrait instantané
         if response.clicked() {
             // un clic sur la grille efface le focus inventaire

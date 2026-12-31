@@ -22,6 +22,7 @@ use crate::lego_builder::{
     rack_teeth, slope_angle_of,
     wheel_holes, norm_rot, rot_normal, wheel_outline, Kind, Placement, GRID_H, GRID_W, LAYER_IN_STUDS,
     DOOR_LINTEL_H, DOOR_PANEL_T, DOOR_POST_W,
+    FENCE_BAR_T, FENCE_BAR_W, FENCE_POST_W, FENCE_RAIL_H,
     PIN_BORE_R, PIN_HEAD_R, PIN_TIP_R, RACK_TOOTH_H, RACK_TOOTH_LEAN, RACK_TOOTH_T,
 };
 use crate::{
@@ -1437,6 +1438,120 @@ pub fn build_mesh(model: &[Placement]) -> Vec<f32> {
                 // gond : petit bloc qui dépasse du montant -y à mi-hauteur
                 let zc = (z0 + z1) / 2.0;
                 add_local(wlf / 2.0 - 0.1, -0.15, wlf / 2.0 + 0.1, 0.0, zc - 0.15, zc + 0.15, col);
+            }
+            Kind::Fence => {
+                // clôture à treillis 3185 : lisses haute/basse de 1 tenon
+                // d'épaisseur, montants d'extrémité, barreaux diagonaux en X
+                // plus fins centrés en épaisseur, tenons sur la lisse haute
+                let d = piece_def(&p.piece_type).expect("pièce inconnue");
+                let (wlf, hlf) = (d.w as f32, d.h as f32);
+                let add_local = |mb: &mut MeshBuilder, lx0: f32, ly0: f32, lx1: f32, ly1: f32,
+                                 za: f32, zb: f32, col: [f32; 3]| {
+                    let (ax, ay) = slope_map(p.x, p.y, p.rot, d.w, d.h, lx0, ly0);
+                    let (bx, by) = slope_map(p.x, p.y, p.rot, d.w, d.h, lx1, ly1);
+                    add_box(
+                        mb,
+                        ax.min(bx),
+                        ay.min(by),
+                        za,
+                        (bx - ax).abs(),
+                        (by - ay).abs(),
+                        zb,
+                        col,
+                    );
+                };
+                let mp = |lx: f32, ly: f32, lz: f32| -> [f32; 3] {
+                    let (bx, by) = slope_map(p.x, p.y, p.rot, d.w, d.h, lx, ly);
+                    [bx, by, lz]
+                };
+                let mn = |nx: f32, ny: f32, nz: f32| -> [f32; 3] {
+                    let (rx, ry) = rot_normal(p.rot, nx, ny);
+                    [rx, ry, nz]
+                };
+                let rail = FENCE_RAIL_H;
+                let post = FENCE_POST_W;
+                // lisses et montants (boîtes axis-alignées)
+                add_local(&mut mb, 0.0, 0.0, wlf, hlf, z0, z0 + rail, col);
+                add_local(&mut mb, 0.0, 0.0, wlf, hlf, z1 - rail, z1, col);
+                add_local(&mut mb, 0.0, 0.0, wlf, post, z0 + rail, z1 - rail, col);
+                add_local(&mut mb, 0.0, hlf - post, wlf, hlf, z0 + rail, z1 - rail, col);
+                // barreau diagonal dans le plan (y, z), extrudé en x ;
+                // les deux enroulements sont émis (le culling GPU tranche)
+                let draw_bar = |mb: &mut MeshBuilder, ya: f32, za: f32, yb: f32, zb: f32| {
+                    let dy = yb - ya;
+                    let dzs = (zb - za) * LAYER_IN_STUDS;
+                    let len = (dy * dy + dzs * dzs).sqrt().max(1e-6);
+                    let (uy, uzs) = (dy / len, dzs / len);
+                    let (py, pzs) = (-uzs, uy);
+                    let t = FENCE_BAR_W / 2.0;
+                    let pz = pzs / LAYER_IN_STUDS;
+                    let x0 = (wlf - FENCE_BAR_T) / 2.0;
+                    let x1 = wlf - x0;
+                    let corners = [
+                        (ya + py * t, za + pz * t),
+                        (yb + py * t, zb + pz * t),
+                        (yb - py * t, zb - pz * t),
+                        (ya - py * t, za - pz * t),
+                    ];
+                    let quad = |mb: &mut MeshBuilder, pts: [[f32; 3]; 4], n: [f32; 3]| {
+                        mb.quad(pts[0], pts[1], pts[2], pts[3], n, col);
+                        mb.quad(pts[3], pts[2], pts[1], pts[0], n, col);
+                    };
+                    // faces avant/arrière (normales ±x locales)
+                    for (x, nx) in [(x1, 1.0_f32), (x0, -1.0_f32)] {
+                        let n = mn(nx, 0.0, 0.0);
+                        quad(
+                            mb,
+                            [
+                                mp(x, corners[0].0, corners[0].1),
+                                mp(x, corners[1].0, corners[1].1),
+                                mp(x, corners[2].0, corners[2].1),
+                                mp(x, corners[3].0, corners[3].1),
+                            ],
+                            n,
+                        );
+                    }
+                    // 4 faces latérales
+                    let sides = [
+                        ((py, pzs), 0usize, 1usize),
+                        ((uy, uzs), 1, 2),
+                        ((-py, -pzs), 2, 3),
+                        ((-uy, -uzs), 3, 0),
+                    ];
+                    for ((ny, nzs), i, j) in sides {
+                        let n = mn(0.0, ny, nzs / LAYER_IN_STUDS);
+                        quad(
+                            mb,
+                            [
+                                mp(x0, corners[i].0, corners[i].1),
+                                mp(x1, corners[i].0, corners[i].1),
+                                mp(x1, corners[j].0, corners[j].1),
+                                mp(x0, corners[j].0, corners[j].1),
+                            ],
+                            n,
+                        );
+                    }
+                };
+                // treillis : croix en X entre les lisses
+                let z_bot = z0 + rail;
+                let z_top = z1 - rail;
+                let inner = hlf - 2.0 * post;
+                if inner > 0.2 {
+                    // même trame que le rendu logiciel : pas ~1,2 tenon
+                    let n_x = ((inner / 1.2).round() as i32).max(1);
+                    let pitch = inner / n_x as f32;
+                    let half = (0.42 * pitch).min(0.75);
+                    for i in 0..n_x {
+                        let cc = post + (i as f32 + 0.5) * pitch;
+                        draw_bar(&mut mb, cc - half, z_bot, cc + half, z_top);
+                        draw_bar(&mut mb, cc - half, z_top, cc + half, z_bot);
+                    }
+                }
+                // tenons sur la lisse haute
+                for k in 1..hlf as i32 {
+                    let (bx, by) = slope_map(p.x, p.y, p.rot, d.w, d.h, wlf / 2.0, k as f32);
+                    add_stud(&mut mb, bx, by, z1, col);
+                }
             }
             Kind::HingeMale | Kind::HingeFemale => {
                 add_box(&mut mb, x, y, z0, wf, hf, z1, col);

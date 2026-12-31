@@ -140,6 +140,7 @@ fn category_indices(kind: Kind) -> Vec<usize> {
                 || (kind == Kind::Slope && d.kind == Kind::SlopeInv)
                 || (kind == Kind::HingeMale && d.kind == Kind::HingeFemale)
                 || (kind == Kind::Window && d.kind == Kind::ShutterHolder)
+                || (kind == Kind::Headlight && d.kind == Kind::Fence)
         })
         .map(|(i, _)| i)
         .collect()
@@ -155,6 +156,7 @@ fn stock_cat(kind: Kind) -> Kind {
         Kind::SlopeInv => Kind::Slope,
         Kind::HingeFemale => Kind::HingeMale,
         Kind::ShutterHolder => Kind::Window,
+        Kind::Fence => Kind::Headlight,
         k => k,
     }
 }
@@ -178,6 +180,7 @@ fn category_label(kind: Kind) -> &'static str {
         Kind::Door => "🚪 Portes",
         Kind::HingeMale | Kind::HingeFemale => "🔗 Charnières",
         Kind::ShutterHolder => "🪟 Fenêtres",
+        Kind::Fence => "✨ Spéciales",
     }
 }
 
@@ -1435,6 +1438,15 @@ impl LegoApp {
                     Kind::Round
                 }
             }
+            // dans « Spéciales », la clôture a son propre type (préfixe,
+            // règles de catégorie, hauteur) dès que son preset est choisi
+            Kind::Headlight => {
+                if PIECES.get(self.piece_idx).map(|(_, d)| d.kind) == Some(Kind::Fence) {
+                    Kind::Fence
+                } else {
+                    Kind::Headlight
+                }
+            }
             k => k,
         }
     }
@@ -2493,6 +2505,41 @@ impl LegoApp {
                         piece_stroke,
                     ));
                 }
+            } else if kind == Kind::Fence {
+                // clôture 3185 vue de dessus : la lisse haute couvre toute
+                // l'empreinte ; seuls ses tenons (axe local x = w/2) sont
+                // visibles, le treillis étant dessous
+                let d = piece_def(&p.piece_type).expect("pièce inconnue");
+                painter.add(egui::Shape::convex_polygon(
+                    piece_corners(x0, y0, w, h, cell, center, ang),
+                    color,
+                    piece_stroke,
+                ));
+                if is_active {
+                    for k in 1..d.h {
+                        let (bx, by) = slope_map(
+                            p.x,
+                            p.y,
+                            p.rot,
+                            d.w,
+                            d.h,
+                            d.w as f32 / 2.0,
+                            k as f32,
+                        );
+                        let cc = rotate_pt(
+                            origin + egui::vec2(bx * cell, by * cell),
+                            center,
+                            ang,
+                        );
+                        painter.circle(
+                            cc,
+                            stud_r,
+                            shade(color, 10),
+                            Stroke::new(1.0_f32, Color32::from_black_alpha(80)),
+                        );
+                        painter.circle_filled(cc, stud_r * 0.5, Color32::from_rgb(30, 30, 30));
+                    }
+                }
             } else {
                 painter.add(egui::Shape::convex_polygon(
                     piece_corners(x0, y0, w, h, cell, center, ang),
@@ -3432,7 +3479,9 @@ fn emprise_modele(model: &[Placement]) -> Option<EmpriseModele> {
 fn a_tenons_dessus(piece_type: &str) -> bool {
     match piece_def(piece_type) {
         Some(d) => {
-            !d.smooth
+            // la clôture porte des tenons sur sa lisse haute malgré son
+            // corps lisse (smooth)
+            (!d.smooth || d.kind == Kind::Fence)
                 && !matches!(
                     d.kind,
                     Kind::Headlight | Kind::Gear | Kind::Axle | Kind::Pin | Kind::Rack
@@ -3863,6 +3912,14 @@ fn draw_vue_dessus_piece(
                 for lx in [wl / 2.0 - r, wl / 2.0 + r] {
                     ligne_pointillee(&painter, local(lx, 0.0), local(lx, hl), stylo_fin);
                 }
+            } else if kind == Kind::Fence {
+                // clôture : vu de dessus, la lisse haute couvre toute
+                // l'empreinte ; seuls ses tenons (axe local x = wl/2,
+                // positions entières 1..hl) sont visibles
+                for k in 1..hl as i32 {
+                    let cc = local(wl / 2.0, k as f32);
+                    painter.circle(cc, stud_r, remplir, stylo_fin);
+                }
             } else if a_tenons_dessus(piece_name) {
                 if kind == Kind::Slope || kind == Kind::SlopeInv {
                     // plat supérieur : bande arrière pleine largeur pour une
@@ -4250,6 +4307,87 @@ fn draw_piece_vue_complete(
                         }
                     }
                 }
+            }
+            return;
+        }
+        Kind::Fence => {
+            // clôture 3185 : vue dans l'axe local x (long_x) = face treillis
+            // (lisses haute/basse, montants d'extrémité, barreaux en X,
+            // tenons sur la lisse haute) ; vue dans l'axe local y = bout
+            // plein (lisses + montant d'extrémité remplissent la silhouette,
+            // les tenons alignés se projettent en un seul)
+            let rail = FENCE_RAIL_H;
+            let post = FENCE_POST_W;
+            let v_tenon_haut = z2v(z1 + STUD_HEIGHT_LAYERS);
+            if long_x {
+                // u suit la longueur locale y
+                let u_of = |ly: f32| w2u(0.0, ly);
+                // lisses haute et basse (pleine longueur)
+                for (za, zb) in [(z0, z0 + rail), (z1 - rail, z1)] {
+                    let r = rect_uv(u_of(0.0), u_of(hl), z2v(za), z2v(zb));
+                    painter.rect_filled(r, zero, couleur);
+                    painter.rect_stroke(r, zero, stylo, egui::StrokeKind::Middle);
+                }
+                // montants d'extrémité entre les lisses
+                for (ya, yb) in [(0.0, post), (hl - post, hl)] {
+                    let r = rect_uv(u_of(ya), u_of(yb), z2v(z0 + rail), z2v(z1 - rail));
+                    painter.rect_filled(r, zero, couleur);
+                    painter.rect_stroke(r, zero, stylo, egui::StrokeKind::Middle);
+                }
+                // barreaux diagonaux en X entre les lisses
+                let z_bot = z0 + rail;
+                let z_top = z1 - rail;
+                let inner = hl - 2.0 * post;
+                if inner > 0.2 {
+                    // même trame que la vue 3D : pas ~1,2 tenon
+                    let n_x = ((inner / 1.2).round() as i32).max(1);
+                    let pitch = inner / n_x as f32;
+                    let half = (0.42 * pitch).min(0.75);
+                    let bar = Stroke::new((FENCE_BAR_W * cell).max(1.5), shade(couleur, -70));
+                    for i in 0..n_x {
+                        let cc = post + (i as f32 + 0.5) * pitch;
+                        for (ya, za, yb, zb) in [
+                            (cc - half, z_bot, cc + half, z_top),
+                            (cc - half, z_top, cc + half, z_bot),
+                        ] {
+                            painter.line_segment(
+                                [
+                                    egui::pos2(sx(u_of(ya)), sy(z2v(za))),
+                                    egui::pos2(sx(u_of(yb)), sy(z2v(zb))),
+                                ],
+                                bar,
+                            );
+                        }
+                    }
+                }
+                // tenons sur la lisse haute (axe local x = wl/2)
+                for k in 1..hl as i32 {
+                    let uc = w2u(wl / 2.0, k as f32);
+                    let tenon = rect_uv(
+                        uc - STUD_RADIUS_STUDS,
+                        uc + STUD_RADIUS_STUDS,
+                        z2v(z1),
+                        v_tenon_haut,
+                    );
+                    painter.rect_filled(tenon, zero, couleur);
+                    painter.rect_stroke(tenon, zero, stylo_fin, egui::StrokeKind::Middle);
+                }
+            } else {
+                // vue de bout : silhouette pleine sur toute la hauteur
+                let r = rect_uv(w2u(0.0, 0.0), w2u(wl, 0.0), z2v(z0), z2v(z1));
+                painter.rect_filled(r, zero, couleur);
+                painter.rect_stroke(r, zero, Stroke::new(1.5_f32, encre), egui::StrokeKind::Middle);
+                // les tenons de la lisse haute, alignés dans l'axe de vue,
+                // se projettent en une seule silhouette centrée
+                let uc = w2u(wl / 2.0, 0.0);
+                let tenon = rect_uv(
+                    uc - STUD_RADIUS_STUDS,
+                    uc + STUD_RADIUS_STUDS,
+                    z2v(z1),
+                    v_tenon_haut,
+                );
+                painter.rect_filled(tenon, zero, couleur);
+                painter.rect_stroke(tenon, zero, stylo_fin, egui::StrokeKind::Middle);
             }
             return;
         }
@@ -5576,12 +5714,14 @@ fn draw_piece_front(painter: &egui::Painter, rect: egui::Rect, piece_type: &str,
         Kind::Plate | Kind::RoundPlate => PLATE_H,
         Kind::ArchTall => 2.0 * BRICK_H,
         Kind::Door => 6.0 * BRICK_H,
+        Kind::Fence => 2.0 * BRICK_H,
         _ => BRICK_H,
     };
     let l = def.w.max(def.h) as f32; // longueur de la face visible (en pas)
     let round = matches!(def.kind, Kind::Round | Kind::RoundPlate);
-    // le phare n'a pas de tenon (trou traversant sur les faces ±y)
-    let studs = !def.smooth && def.kind != Kind::Headlight;
+    // le phare n'a pas de tenon (trou traversant sur les faces ±y) ;
+    // la clôture a des tenons sur sa lisse haute malgré son corps lisse
+    let studs = (!def.smooth && def.kind != Kind::Headlight) || def.kind == Kind::Fence;
     // hauteur totale dessinée : corps + tenons (ou ellipse du cylindre)
     let extra = if round {
         0.18 + if studs { STUD_H } else { 0.0 }
@@ -6037,6 +6177,68 @@ fn draw_piece_front(painter: &egui::Painter, rect: egui::Rect, piece_type: &str,
         let hc = egui::pos2(x0 + post_px / 2.0, (y_top + y_bottom) / 2.0);
         painter.circle_filled(hc, (0.13 * s).max(2.0), shade(col, -25));
         painter.circle_stroke(hc, (0.13 * s).max(2.0), edge_stroke);
+        return;
+    }
+
+    if def.kind == Kind::Fence {
+        // clôture 3185 vue de face (grande face) : lisses haute/basse,
+        // montants d'extrémité, barreaux diagonaux en X et tenons sur la
+        // lisse haute (positions entières 1..l, comme la pièce réelle)
+        let rail_px = FENCE_RAIL_H * BRICK_H * s; // FENCE_RAIL_H en briques
+        let post_px = FENCE_POST_W * s;
+        let x1 = x0 + l * s;
+        // lisses
+        for r in [
+            egui::Rect::from_min_max(egui::pos2(x0, y_bottom - rail_px), egui::pos2(x1, y_bottom)),
+            egui::Rect::from_min_max(egui::pos2(x0, y_top), egui::pos2(x1, y_top + rail_px)),
+        ] {
+            painter.rect_filled(r, zero, col);
+            painter.rect_stroke(r, zero, edge_stroke, egui::StrokeKind::Middle);
+        }
+        // montants d'extrémité entre les lisses
+        for r in [
+            egui::Rect::from_min_max(
+                egui::pos2(x0, y_top + rail_px),
+                egui::pos2(x0 + post_px, y_bottom - rail_px),
+            ),
+            egui::Rect::from_min_max(
+                egui::pos2(x1 - post_px, y_top + rail_px),
+                egui::pos2(x1, y_bottom - rail_px),
+            ),
+        ] {
+            painter.rect_filled(r, zero, col);
+            painter.rect_stroke(r, zero, edge_stroke, egui::StrokeKind::Middle);
+        }
+        // barreaux en X entre les lisses (même trame que la vue 3D)
+        let inner = l - 2.0 * FENCE_POST_W;
+        if inner > 0.2 {
+            // même trame que la vue 3D : pas ~1,2 tenon
+            let n_x = ((inner / 1.2).round() as i32).max(1);
+            let pitch = inner / n_x as f32;
+            let half = (0.42 * pitch).min(0.75);
+            let bar = Stroke::new((FENCE_BAR_W * s).max(1.5), shade(col, -70));
+            let y_haut = y_top + rail_px;
+            let y_bas = y_bottom - rail_px;
+            for i in 0..n_x {
+                let cc = FENCE_POST_W + (i as f32 + 0.5) * pitch;
+                for (xa, xb) in [(cc - half, cc + half), (cc + half, cc - half)] {
+                    painter.line_segment(
+                        [egui::pos2(x0 + xa * s, y_bas), egui::pos2(x0 + xb * s, y_haut)],
+                        bar,
+                    );
+                }
+            }
+        }
+        // tenons sur la lisse haute
+        for k in 1..l as i32 {
+            let cx = x0 + k as f32 * s;
+            let r = egui::Rect::from_min_size(
+                egui::pos2(cx - STUD_D * s / 2.0, y_top - STUD_H * s),
+                egui::vec2(STUD_D * s, STUD_H * s + 1.0),
+            );
+            painter.rect_filled(r, zero, shade(col, 35));
+            painter.rect_stroke(r, zero, edge_stroke, egui::StrokeKind::Middle);
+        }
         return;
     }
 
@@ -7232,6 +7434,186 @@ fn draw_door_3d(
     }
 }
 
+/// Clôture à treillis (Kind::Fence, pièce 3185) en vue 3D iso : lisse
+/// basse, lisse haute avec tenons, montants d'extrémité et treillis de
+/// barreaux diagonaux en X, plus fins et centrés en épaisseur. Mêmes
+/// conventions de culling/ombrage que draw_door_3d.
+#[allow(clippy::too_many_arguments)]
+fn draw_fence_3d(
+    painter: &egui::Painter,
+    p: &Placement,
+    wl: i32,
+    hl: i32,
+    z0: f32,
+    z1: f32,
+    color: Color32,
+    iso: &impl Fn(f32, f32, f32) -> Pos2,
+    c: f32,
+    s: f32,
+) {
+    let d = piece_def(&p.piece_type).expect("pièce inconnue");
+    let (wlf, hlf) = (wl as f32, hl as f32);
+    let stroke = Stroke::new(1.0_f32, bl(BL_BLACK));
+    let mp = |lx: f32, ly: f32, lz: f32| {
+        let (bx, by) = slope_map(p.x, p.y, p.rot, d.w, d.h, lx, ly);
+        iso(bx, by, lz)
+    };
+    let face_shade = |nx: f32, ny: f32, nz: f32| -> Option<i32> {
+        let (rx, ry) = rot_normal(p.rot, nx, ny);
+        let rnx = rx * c - ry * s;
+        let rny = rx * s + ry * c;
+        if rnx + rny + VIEW_Z * nz <= 0.0 {
+            return None;
+        }
+        Some(if nx == 0.0 && ny == 0.0 {
+            0
+        } else if rnx.abs() >= rny.abs() {
+            -12
+        } else {
+            -25
+        })
+    };
+    // boîte locale axis-alignée : 5 faces (pas de dessous)
+    let draw_box = |lx0: f32, ly0: f32, lx1: f32, ly1: f32, za: f32, zb: f32| {
+        let faces: [((f32, f32, f32), [Pos2; 4]); 5] = [
+            (
+                (0.0, 0.0, 1.0),
+                [mp(lx0, ly0, zb), mp(lx1, ly0, zb), mp(lx1, ly1, zb), mp(lx0, ly1, zb)],
+            ),
+            (
+                (1.0, 0.0, 0.0),
+                [mp(lx1, ly0, zb), mp(lx1, ly1, zb), mp(lx1, ly1, za), mp(lx1, ly0, za)],
+            ),
+            (
+                (-1.0, 0.0, 0.0),
+                [mp(lx0, ly0, zb), mp(lx0, ly1, zb), mp(lx0, ly1, za), mp(lx0, ly0, za)],
+            ),
+            (
+                (0.0, 1.0, 0.0),
+                [mp(lx0, ly1, zb), mp(lx1, ly1, zb), mp(lx1, ly1, za), mp(lx0, ly1, za)],
+            ),
+            (
+                (0.0, -1.0, 0.0),
+                [mp(lx0, ly0, zb), mp(lx1, ly0, zb), mp(lx1, ly0, za), mp(lx0, ly0, za)],
+            ),
+        ];
+        for ((nx, ny, nz), quad) in faces {
+            if let Some(sh) = face_shade(nx, ny, nz) {
+                painter.add(egui::Shape::convex_polygon(
+                    quad.to_vec(),
+                    shade(color, sh),
+                    stroke,
+                ));
+            }
+        }
+    };
+    // barreau diagonal dans le plan (y, z), extrudé en x (épaisseur centrée)
+    let draw_bar = |ya: f32, za: f32, yb: f32, zb: f32| {
+        // direction dans le plan en studs (z converti), perpendiculaire
+        let dy = yb - ya;
+        let dzs = (zb - za) * LAYER_IN_STUDS;
+        let len = (dy * dy + dzs * dzs).sqrt().max(1e-6);
+        let (uy, uzs) = (dy / len, dzs / len);
+        let (py, pzs) = (-uzs, uy);
+        let t = FENCE_BAR_W / 2.0;
+        let pz = pzs / LAYER_IN_STUDS; // re-converti en briques
+        let x0 = (wlf - FENCE_BAR_T) / 2.0;
+        let x1 = wlf - x0;
+        // 4 coins du barreau dans le plan (y, z en briques)
+        let corners = [
+            (ya + py * t, za + pz * t),
+            (yb + py * t, zb + pz * t),
+            (yb - py * t, zb - pz * t),
+            (ya - py * t, za - pz * t),
+        ];
+        // faces avant/arrière (normales ±x)
+        for (x, nx) in [(x1, 1.0_f32), (x0, -1.0_f32)] {
+            if let Some(sh) = face_shade(nx, 0.0, 0.0) {
+                let quad = [
+                    mp(x, corners[0].0, corners[0].1),
+                    mp(x, corners[1].0, corners[1].1),
+                    mp(x, corners[2].0, corners[2].1),
+                    mp(x, corners[3].0, corners[3].1),
+                ];
+                painter.add(egui::Shape::convex_polygon(
+                    quad.to_vec(),
+                    shade(color, sh),
+                    stroke,
+                ));
+            }
+        }
+        // 4 faces latérales : normales dans le plan (y, z)
+        let sides = [
+            ((py, pzs), 0usize, 1usize),
+            ((uy, uzs), 1, 2),
+            ((-py, -pzs), 2, 3),
+            ((-uy, -uzs), 3, 0),
+        ];
+        for ((ny, nzs), i, j) in sides {
+            if let Some(sh) = face_shade(0.0, ny, nzs / LAYER_IN_STUDS) {
+                let quad = [
+                    mp(x0, corners[i].0, corners[i].1),
+                    mp(x1, corners[i].0, corners[i].1),
+                    mp(x1, corners[j].0, corners[j].1),
+                    mp(x0, corners[j].0, corners[j].1),
+                ];
+                painter.add(egui::Shape::convex_polygon(
+                    quad.to_vec(),
+                    shade(color, sh),
+                    stroke,
+                ));
+            }
+        }
+    };
+    let rail = FENCE_RAIL_H;
+    let post = FENCE_POST_W;
+    let z_bot = z0 + rail;
+    let z_top = z1 - rail;
+    let inner = hlf - 2.0 * post;
+    // profondeur caméra d'un point local (plus grand = plus proche) : permet
+    // d'ordonnancer les montants lointain/proche autour des barreaux
+    // (algorithme du peintre — la pièce n'est pas convexe)
+    let depth = |lx: f32, ly: f32, lz: f32| {
+        let (bx, by) = slope_map(p.x, p.y, p.rot, d.w, d.h, lx, ly);
+        let rx = bx * c - by * s;
+        let ry = bx * s + by * c;
+        rx + ry + VIEW_Z * lz
+    };
+    let z_mid = (z0 + z1) / 2.0;
+    let d_post_a = depth(wlf / 2.0, post / 2.0, z_mid);
+    let d_post_b = depth(wlf / 2.0, hlf - post / 2.0, z_mid);
+    let draw_posters = |loin_dabord: bool| {
+        if loin_dabord {
+            draw_box(0.0, 0.0, wlf, post, z0 + rail, z1 - rail);
+        } else {
+            draw_box(0.0, hlf - post, wlf, hlf, z0 + rail, z1 - rail);
+        }
+    };
+    // ordre de peintre : lisse basse (sol), montant lointain, barreaux,
+    // montant proche, lisse haute, tenons
+    draw_box(0.0, 0.0, wlf, hlf, z0, z0 + rail);
+    draw_posters(d_post_a < d_post_b);
+    if inner > 0.2 {
+        // trame de croix en X : pas ~1,2 tenon, demi-largeur plafonnée pour
+        // que les X restent distincts (treillis de la pièce réelle)
+        let n_x = ((inner / 1.2).round() as i32).max(1);
+        let pitch = inner / n_x as f32;
+        let half = (0.42 * pitch).min(0.75);
+        for i in 0..n_x {
+            let cc = post + (i as f32 + 0.5) * pitch;
+            draw_bar(cc - half, z_bot, cc + half, z_top); // barreau « / »
+            draw_bar(cc - half, z_top, cc + half, z_bot); // barreau « \ »
+        }
+    }
+    draw_posters(d_post_a >= d_post_b);
+    draw_box(0.0, 0.0, wlf, hlf, z1 - rail, z1);
+    // tenons sur la lisse haute (un par position entière de longueur)
+    for k in 1..hlf as i32 {
+        let (bx, by) = slope_map(p.x, p.y, p.rot, d.w, d.h, wlf / 2.0, k as f32);
+        draw_stud_3d(painter, iso, bx, by, z1, color, c, s, false);
+    }
+}
+
 /// Coin local du barillet d'une charnière : (0,0) pour le mâle (tige),
 /// (0,h) pour la femelle (douille) — géométrie réelle 3830/3831.
 fn hinge_anchor_local(kind: Kind, d: &PieceDef) -> (f32, f32) {
@@ -7623,6 +8005,12 @@ fn draw_piece_3d(
     if kind == Kind::Door {
         let d = piece_def(&p.piece_type).expect("pièce inconnue");
         draw_door_3d(painter, p, d.w, d.h, z0, z1, color, iso, c, s, cell);
+        return;
+    }
+
+    if kind == Kind::Fence {
+        let d = piece_def(&p.piece_type).expect("pièce inconnue");
+        draw_fence_3d(painter, p, d.w, d.h, z0, z1, color, iso, c, s);
         return;
     }
 

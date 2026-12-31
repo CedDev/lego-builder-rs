@@ -27,6 +27,14 @@ pub const Z_EPS: f32 = 1e-4;
 pub const DOOR_POST_W: f32 = 0.3; // largeur d'un montant latéral (selon y)
 pub const DOOR_LINTEL_H: f32 = 0.34; // hauteur du linteau (en briques)
 pub const DOOR_PANEL_T: f32 = 0.3; // épaisseur du panneau central (selon x)
+/// Géométrie de la clôture (Kind::Fence, pièce 3185 « Fence 1x4x2 Lattice ») :
+/// deux lisses (haut et bas) de 1 tenon d'épaisseur, des montants
+/// d'extrémité et un treillis de barreaux diagonaux plus fins, centrés en
+/// épaisseur. Unités : studs (x, y) et briques (z).
+pub const FENCE_RAIL_H: f32 = 1.0 / 6.0; // hauteur d'une lisse (en briques)
+pub const FENCE_POST_W: f32 = 0.2; // largeur d'un montant d'extrémité (selon y)
+pub const FENCE_BAR_T: f32 = 0.15; // épaisseur des barreaux (selon x)
+pub const FENCE_BAR_W: f32 = 0.15; // largeur d'un barreau (dans le plan y-z)
 /// Ratio d'unités : 1 couche (hauteur de brique = 9,6 mm) = 1,2 stud (pas de
 /// 8 mm). Les rayons verticaux (axe z, en couches) d'un cercle physiquement
 /// rond doivent être divisés par ce ratio par rapport à son rayon horizontal
@@ -91,6 +99,11 @@ pub enum Kind {
     /// petits plots verticaux (les « shutter holders ») qui reçoivent les
     /// clips du volet 2x2 (3582) — catégorie Fenêtres
     ShutterHolder,
+    /// Clôture à treillis 1x4x2 (ex. 3185 « Fence Lattice ») : deux lisses
+    /// (haut et bas) de 1 tenon d'épaisseur avec tenons sur la lisse haute,
+    /// des montants d'extrémité et un treillis de barreaux diagonaux à 45°
+    /// plus fins, centrés en épaisseur — catégorie Spéciales
+    Fence,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -205,6 +218,9 @@ pub const PIECES: &[(&str, PieceDef)] = &[
     // support de volet 3581 : colonne 1x1 de 2 briques avec plots de clips
     // sur la face +x (reçoit le volet 2x2 3582) — catégorie Fenêtres
     ("Support volet 1x1", PieceDef { w: 1, h: 1, kind: Kind::ShutterHolder, smooth: false, stud_holes: false }),
+    // clôture à treillis 3185 : 1 tenon d'épaisseur, longueur libre,
+    // 2 briques de haut — catégorie Spéciales
+    ("Clôture 1x4", PieceDef { w: 1, h: 4, kind: Kind::Fence, smooth: true, stud_holes: false }),
 ];
 
 pub fn color_hex(name: &str) -> &'static str {
@@ -255,6 +271,7 @@ pub fn kind_prefix(kind: Kind) -> &'static str {
         Kind::HingeMale => "Charnière à tige",
         Kind::HingeFemale => "Charnière à douille",
         Kind::ShutterHolder => "Support volet",
+        Kind::Fence => "Clôture",
     }
 }
 
@@ -420,6 +437,7 @@ fn parse_piece_name(name: &str) -> Option<PieceDef> {
         "Fenêtre" => Kind::Window,
         "Porte" => Kind::Door,
         "Support volet" => Kind::ShutterHolder,
+        "Clôture" => Kind::Fence,
         "Charnière à tige" | "Charnière mâle" => Kind::HingeMale,
         "Charnière à douille" | "Charnière femelle" => Kind::HingeFemale,
         _ => return None,
@@ -510,6 +528,13 @@ pub fn category_rules(kind: Kind) -> CategoryRules {
         Kind::ShutterHolder => CategoryRules {
             lock_width: Some(1),
             lock_length: Some(1),
+            side_holes: false,
+            hollow_studs: false,
+        },
+        // clôture 3185 : épaisseur fixe 1 tenon, longueur libre
+        Kind::Fence => CategoryRules {
+            lock_width: Some(1),
+            lock_length: None,
             side_holes: false,
             hollow_studs: false,
         },
@@ -907,6 +932,7 @@ pub fn piece_height(kind: Kind) -> f32 {
         Kind::ArchTall => 2.0 * BRICK_HEIGHT,
         Kind::Door => 6.0 * BRICK_HEIGHT,
         Kind::ShutterHolder => 2.0 * BRICK_HEIGHT,
+        Kind::Fence => 2.0 * BRICK_HEIGHT,
         _ => BRICK_HEIGHT,
     }
 }
@@ -2457,6 +2483,39 @@ mod tests {
         // l'empreinte grille et la hauteur de la porte sont inchangées
         assert_eq!(piece_dims("Porte 1x4", 0), (1, 4, Kind::Door));
         assert_eq!(piece_height_of("Porte 1x4"), 6.0 * BRICK_HEIGHT);
+    }
+
+    #[test]
+    fn test_cloture_3185() {
+        // preset présent dans le catalogue, catégorie Spéciales (fusion
+        // avec Kind::Headlight côté interface)
+        let preset = PIECES
+            .iter()
+            .find(|(n, _)| *n == "Clôture 1x4")
+            .expect("preset Clôture 1x4 absent");
+        assert_eq!(preset.1.kind, Kind::Fence);
+        assert_eq!((preset.1.w, preset.1.h), (1, 4));
+        // dimensions et hauteur : empreinte 1x4, 2 briques de haut ;
+        // rotation 90 → empreinte 4x1
+        assert_eq!(piece_dims("Clôture 1x4", 0), (1, 4, Kind::Fence));
+        assert_eq!(piece_dims("Clôture 1x4", 90), (4, 1, Kind::Fence));
+        assert_eq!(piece_height_of("Clôture 1x4"), 2.0 * BRICK_HEIGHT);
+        // préfixe de catégorie et parsing aller-retour
+        assert_eq!(kind_prefix(Kind::Fence), "Clôture");
+        assert_eq!(
+            parse_piece_name("Clôture 1x4").map(|d| d.kind),
+            Some(Kind::Fence)
+        );
+        // règles de catégorie : largeur (épaisseur) verrouillée à 1 tenon,
+        // longueur libre (Clôture 1x2, 1x6… possibles)
+        let rules = category_rules(Kind::Fence);
+        assert_eq!(rules.lock_width, Some(1));
+        assert_eq!(rules.lock_length, None);
+        // géométrie : lisses + montants + barreaux tiennent dans l'empreinte
+        assert!(FENCE_RAIL_H > 0.0 && 2.0 * FENCE_RAIL_H < 2.0);
+        assert!(FENCE_POST_W > 0.0 && 2.0 * FENCE_POST_W < 4.0);
+        assert!(FENCE_BAR_T > 0.0 && FENCE_BAR_T < 1.0); // centré en épaisseur
+        assert!(FENCE_BAR_W > 0.0 && FENCE_BAR_W < 1.0);
     }
 
     #[test]

@@ -1568,7 +1568,8 @@ pub fn build_mesh(model: &[Placement]) -> Vec<f32> {
                     let (rx, ry) = rot_normal(p.rot, nx, ny);
                     [rx, ry, nz]
                 };
-                let rail = FENCE_RAIL_H;
+                // lisses plafonnées à 30 % de la hauteur (clôtures basses)
+                let rail = FENCE_RAIL_H.min((z1 - z0) * 0.3);
                 let post = FENCE_POST_W;
                 // lisses et montants (boîtes axis-alignées)
                 add_local(&mut mb, 0.0, 0.0, wlf, hlf, z0, z0 + rail, col);

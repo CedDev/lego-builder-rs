@@ -1558,10 +1558,18 @@ impl LegoApp {
                     } else {
                         self.current_prefix()
                     },
-                    format_height_suffix(self.custom_height),
+                    format_height_suffix(self.custom_height, 1.0),
                     format_angle_suffix(self.custom_angle),
                     // la double rampe exige au moins 2×2 studs
                     format_corner_suffix(self.custom_corner && w >= 2 && h >= 2),
+                )
+            } else if ck == Kind::Fence {
+                // clôture : hauteur paramétrable (« h<N> », défaut 2 briques)
+                (
+                    self.current_prefix(),
+                    format_height_suffix(self.custom_height, 2.0 * BRICK_HEIGHT),
+                    String::new(),
+                    String::new(),
                 )
             } else {
                 (self.current_prefix(), String::new(), String::new(), String::new())
@@ -4494,7 +4502,8 @@ fn draw_piece_vue_complete(
             // tenons sur la lisse haute) ; vue dans l'axe local y = bout
             // plein (lisses + montant d'extrémité remplissent la silhouette,
             // les tenons alignés se projettent en un seul)
-            let rail = FENCE_RAIL_H;
+            // lisses plafonnées à 30 % de la hauteur (clôtures basses)
+            let rail = FENCE_RAIL_H.min(bh * 0.3);
             let post = FENCE_POST_W;
             let v_tenon_haut = z2v(z1 + STUD_HEIGHT_LAYERS);
             if long_x {
@@ -5984,7 +5993,7 @@ fn draw_piece_front(painter: &egui::Painter, rect: egui::Rect, piece_type: &str,
         Kind::PlateHole => PLATE_H,
         Kind::ArchTall => 2.0 * BRICK_H,
         Kind::Door => 6.0 * BRICK_H,
-        Kind::Fence => 2.0 * BRICK_H,
+        Kind::Fence => piece_height_of(piece_type) * BRICK_H,
         _ => BRICK_H,
     };
     let l = def.w.max(def.h) as f32; // longueur de la face visible (en pas)
@@ -6553,7 +6562,8 @@ fn draw_piece_front(painter: &egui::Painter, rect: egui::Rect, piece_type: &str,
         // clôture 3185 vue de face (grande face) : lisses haute/basse,
         // montants d'extrémité, barreaux diagonaux en X et tenons sur la
         // lisse haute (positions entières 1..l, comme la pièce réelle)
-        let rail_px = FENCE_RAIL_H * BRICK_H * s; // FENCE_RAIL_H en briques
+        // lisses plafonnées à 30 % de la hauteur (clôtures basses)
+        let rail_px = FENCE_RAIL_H.min(body_h / BRICK_H * 0.3) * BRICK_H * s;
         let post_px = FENCE_POST_W * s;
         let x1 = x0 + l * s;
         // lisses
@@ -7066,7 +7076,7 @@ impl eframe::App for LegoApp {
                                 );
                                 self.custom_inv =
                                     PIECES[self.piece_idx].1.kind == Kind::SlopeInv;
-                                self.custom_height = 1.0;
+                                self.custom_height = piece_height_of(PIECES[self.piece_idx].0);
                                 self.custom_angle = SLOPE_ANGLE_DEFAULT;
                                 self.custom_corner = false;
                             }
@@ -7120,8 +7130,11 @@ impl eframe::App for LegoApp {
                                     self.custom_active = true;
                                 }
                             });
-                            // hauteur paramétrable pour les pentes (normales et inversées)
-                            if self.category == Kind::Slope {
+                            // hauteur paramétrable pour les pentes (normales et
+                            // inversées) et les clôtures (3185 = 2 briques,
+                            // 3633 = 1 brique, suffixe « h<N> »)
+                            let ck_ui = self.current_kind();
+                            if self.category == Kind::Slope || ck_ui == Kind::Fence {
                                 ui.horizontal(|ui| {
                                     ui.label("Hauteur");
                                     let resp = ui.add(
@@ -7142,7 +7155,9 @@ impl eframe::App for LegoApp {
                                         self.custom_active = true;
                                     }
                                     ui.label("brique(s)");
-                                    if ui.checkbox(&mut self.custom_inv, "🔻 Inversée").changed() {
+                                    if self.category == Kind::Slope
+                                        && ui.checkbox(&mut self.custom_inv, "🔻 Inversée").changed()
+                                    {
                                         if !self.custom_active {
                                             let (w, h, _) =
                                                 piece_dims(&PIECES[self.piece_idx].0, 0);
@@ -7152,6 +7167,8 @@ impl eframe::App for LegoApp {
                                         self.custom_active = true;
                                     }
                                 });
+                            }
+                            if self.category == Kind::Slope {
                                 // angle de rampe paramétrable (pentes raides type 45° et +)
                                 ui.horizontal(|ui| {
                                     ui.label("Angle rampe");
@@ -7563,7 +7580,9 @@ impl eframe::App for LegoApp {
                 self.lisse = PIECES[i].1.smooth;
                 self.trous2 = PIECES[i].1.stud_holes;
                 self.custom_inv = PIECES[i].1.kind == Kind::SlopeInv;
-                self.custom_height = 1.0;
+                // hauteur du preset (suffixe « h<N> » ou défaut du type) pour
+                // rester cohérent si l'utilisateur passe en saisie libre
+                self.custom_height = piece_height_of(PIECES[i].0);
                 self.custom_angle = SLOPE_ANGLE_DEFAULT;
                 self.custom_corner = false;
                 self.custom_active = false;
@@ -8279,7 +8298,8 @@ fn draw_fence_3d(
             }
         }
     };
-    let rail = FENCE_RAIL_H;
+    // lisses plafonnées à 30 % de la hauteur (clôtures basses type 3633)
+    let rail = FENCE_RAIL_H.min((z1 - z0) * 0.3);
     let post = FENCE_POST_W;
     let z_bot = z0 + rail;
     let z_top = z1 - rail;

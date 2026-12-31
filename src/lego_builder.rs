@@ -227,6 +227,7 @@ pub const PIECES: &[(&str, PieceDef)] = &[
     // clôture à treillis 3185 : 1 tenon d'épaisseur, longueur libre,
     // 2 briques de haut — catégorie Spéciales
     ("Clôture 1x4", PieceDef { w: 1, h: 4, kind: Kind::Fence, smooth: true, stud_holes: false }),
+    ("Clôture 1x4 h1", PieceDef { w: 1, h: 4, kind: Kind::Fence, smooth: true, stud_holes: false }),
     ("Plaque trouée 2x3", PieceDef { w: 2, h: 3, kind: Kind::PlateHole, smooth: false, stud_holes: false }),
 ];
 
@@ -311,9 +312,10 @@ pub fn piece_height_of(piece_type: &str) -> f32 {
 }
 
 /// Suffixe « h<N> » à ajouter à un nom de pièce pour une hauteur différente
-/// de 1 brique (chaîne vide pour 1 brique, afin de préserver les noms existants).
-pub fn format_height_suffix(h: f32) -> String {
-    if (h - 1.0).abs() < 0.01 {
+/// de `defaut` briques (chaîne vide si h == defaut, afin de préserver les
+/// noms existants : 1 brique pour les pentes, 2 pour la clôture).
+pub fn format_height_suffix(h: f32, defaut: f32) -> String {
+    if (h - defaut).abs() < 0.01 {
         return String::new();
     }
     if (h - h.round()).abs() < 0.01 {
@@ -2360,12 +2362,12 @@ mod tests {
         assert!(piece_def("Pente 2x3 h0").is_none());
         assert!(piece_def("Pente 2x3 h").is_none());
         // formatage du suffixe (vide pour 1 brique : noms existants préservés)
-        assert_eq!(format_height_suffix(1.0), "");
-        assert_eq!(format_height_suffix(2.0), " h2");
-        assert_eq!(format_height_suffix(1.5), " h1.5");
-        assert_eq!(format_height_suffix(0.5), " h0.5");
+        assert_eq!(format_height_suffix(1.0, 1.0), "");
+        assert_eq!(format_height_suffix(2.0, 1.0), " h2");
+        assert_eq!(format_height_suffix(1.5, 1.0), " h1.5");
+        assert_eq!(format_height_suffix(0.5, 1.0), " h0.5");
         // aller-retour nom -> hauteur -> nom
-        let n = format!("Pente inversée 2x2{}", format_height_suffix(2.5));
+        let n = format!("Pente inversée 2x2{}", format_height_suffix(2.5, 1.0));
         assert_eq!(n, "Pente inversée 2x2 h2.5");
         assert_eq!(piece_height_of(&n), 2.5);
         assert_eq!(piece_dims(&n, 0), (2, 2, Kind::SlopeInv));
@@ -2387,7 +2389,7 @@ mod tests {
         assert_eq!(format_angle_suffix(32.0), "");
         assert_eq!(format_angle_suffix(65.0), " a65");
         // aller-retour nom -> angle + hauteur -> nom
-        let n = format!("Pente 1x2{}{}", format_height_suffix(3.0), format_angle_suffix(65.0));
+        let n = format!("Pente 1x2{}{}", format_height_suffix(3.0, 1.0), format_angle_suffix(65.0));
         assert_eq!(n, "Pente 1x2 h3 a65");
         assert_eq!(slope_angle_of(&n), 65.0);
         assert_eq!(piece_height_of(&n), 3.0);
@@ -2418,7 +2420,7 @@ mod tests {
         // aller-retour nom -> suffixes -> nom
         let n = format!(
             "Pente 2x2{}{}{}",
-            format_height_suffix(3.0),
+            format_height_suffix(3.0, 1.0),
             format_angle_suffix(65.0),
             format_corner_suffix(true)
         );
@@ -2534,6 +2536,34 @@ mod tests {
         assert!(FENCE_POST_W > 0.0 && 2.0 * FENCE_POST_W < 4.0);
         assert!(FENCE_BAR_T > 0.0 && FENCE_BAR_T < 1.0); // centré en épaisseur
         assert!(FENCE_BAR_W > 0.0 && FENCE_BAR_W < 1.0);
+    }
+
+    #[test]
+    fn test_cloture_hauteur_parametable() {
+        // 3633 = clôture 1 brique de haut : preset « Clôture 1x4 h1 »
+        let preset = PIECES
+            .iter()
+            .find(|(n, _)| *n == "Clôture 1x4 h1")
+            .expect("preset Clôture 1x4 h1 absent");
+        assert_eq!(preset.1.kind, Kind::Fence);
+        assert_eq!((preset.1.w, preset.1.h), (1, 4));
+        // hauteur lue via le suffixe « h<N> » (défaut clôture = 2 briques)
+        assert_eq!(piece_height_of("Clôture 1x4"), 2.0 * BRICK_HEIGHT);
+        assert_eq!(piece_height_of("Clôture 1x4 h1"), 1.0 * BRICK_HEIGHT);
+        assert_eq!(piece_height_of("Clôture 1x4 h0.5"), 0.5 * BRICK_HEIGHT);
+        assert_eq!(piece_height_of("Clôture 1x6 h3"), 3.0 * BRICK_HEIGHT);
+        // parsing aller-retour avec suffixe de hauteur
+        assert_eq!(
+            parse_piece_name("Clôture 1x4 h1").map(|d| (d.w, d.h, d.kind)),
+            Some((1, 4, Kind::Fence))
+        );
+        assert_eq!(piece_dims("Clôture 1x4 h1", 0), (1, 4, Kind::Fence));
+        assert_eq!(piece_dims("Clôture 1x4 h1", 90), (4, 1, Kind::Fence));
+        // suffixe formaté : omis si hauteur == défaut, présent sinon
+        assert_eq!(format_height_suffix(2.0, 2.0), "");
+        assert_eq!(format_height_suffix(1.0, 2.0), " h1");
+        assert_eq!(format_height_suffix(1.0, 1.0), "");
+        assert_eq!(format_height_suffix(0.5, 2.0), " h0.5");
     }
 
     #[test]

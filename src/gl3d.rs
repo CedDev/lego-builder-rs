@@ -29,7 +29,7 @@ use crate::lego_builder::{
 };
 use crate::{
     hex_to_color32, slope_corner_applicable, slope_corner_dims, slope_corner_hip, slope_drop,
-    slope_map, winch_geo, winch_studs, BL_LBG, ISO_B, ISO_D, STUD_HEIGHT_LAYERS, STUD_RADIUS_STUDS, STUD_SEGMENTS, VIEW_Z,
+    slope_map, seuil_tenons_rond, winch_geo, winch_studs, BL_LBG, ISO_B, ISO_D, STUD_HEIGHT_LAYERS, STUD_RADIUS_STUDS, STUD_SEGMENTS, VIEW_Z,
 };
 
 /// Floats par sommet : position (3) + normale (3) + couleur (3).
@@ -1241,15 +1241,17 @@ pub fn build_mesh(model: &[Placement]) -> Vec<f32> {
                     }
                 }
                 if !smooth {
-                    // tenons sur le dessus (même règle que le painter)
+                    // tenons sur le dessus (même règle que le painter :
+                    // seuil adapté, le rond 2x2 porte 4 tenons)
                     let mut any = false;
+                    let seuil = seuil_tenons_rond(wf, hf);
                     for sx in 0..w {
                         for sy in 0..h {
                             let lx = sx as f32 + 0.5;
                             let ly = sy as f32 + 0.5;
                             let ex = (lx - wf / 2.0) / ra;
                             let ey = (ly - hf / 2.0) / rb;
-                            if ex * ex + ey * ey <= 0.36 {
+                            if ex * ex + ey * ey <= seuil {
                                 add_stud(&mut mb, x + lx, y + ly, z1, col);
                                 any = true;
                             }

@@ -16,6 +16,16 @@ use std::sync::{Arc, Mutex};
 const STUD_RADIUS_STUDS: f32 = 0.3; // rayon du tenon : (4,8/2) mm / 8 mm = 0,3 stud
 const STUD_HEIGHT_LAYERS: f32 = 0.1875; // hauteur tenon : 1,8 mm / 9,6 mm (1 couche = 1 brique)
 const STUD_SEGMENTS: usize = 12;
+/// Seuil d'inclusion des tenons d'une pièce ronde (sur ex²+ey² normalisés
+/// par le demi-côté) : une case porte un tenon si son disque est dans le
+/// cylindre ou n'en déborde que négligeablement — comme le vrai rond 2x2
+/// (3941) dont les 4 tenons aux centres des cases sont tronqués par la
+/// paroi (débord de 0,007 stud, invisible). Au-delà, les tenons seraient
+/// franchement coupés par le bord.
+fn seuil_tenons_rond(w: f32, h: f32) -> f32 {
+    let r_norm = STUD_RADIUS_STUDS / (w.min(h) / 2.0).max(0.5);
+    (1.0 - r_norm).powi(2) + 0.02
+}
 /// Projection iso cohérente (axes orthonormés → proportions réelles LEGO
 /// préservées) à élévation 45° : ISO_B = facteur écran de (rx+ry),
 /// ISO_D = facteur écran de z, VIEW_Z = direction de vue (1, 1, VIEW_Z)
@@ -1036,9 +1046,10 @@ fn draw_piece_preview(
             );
         }
     } else if kind == Kind::Round || kind == Kind::RoundPlate {
-        // aperçu ellipse (cylindre vu de dessus)
-        let ra = (pr.width() / 2.0 - 2.0).max(2.0);
-        let rb = (pr.height() / 2.0 - 2.0).max(2.0);
+        // aperçu ellipse (cylindre vu de dessus) — rayon plein : les tenons
+        // des cases d'angle (rond 2x2) affleurent le bord sans le couper
+        let ra = (pr.width() / 2.0).max(2.0);
+        let rb = (pr.height() / 2.0).max(2.0);
         let ccx = pr.center().x;
         let ccy = pr.center().y;
         let ellipse: Vec<Pos2> = (0..32)
@@ -1063,13 +1074,14 @@ fn draw_piece_preview(
             ));
         }
         if !smooth {
+            let seuil = seuil_tenons_rond(dw as f32, dh as f32);
             for sx in 0..dw {
                 for sy in 0..dh {
                     let lx = sx as f32 + 0.5;
                     let ly = sy as f32 + 0.5;
                     let ex = (lx - dw as f32 / 2.0) / (dw as f32 / 2.0);
                     let ey = (ly - dh as f32 / 2.0) / (dh as f32 / 2.0);
-                    if ex * ex + ey * ey <= 0.64 {
+                    if ex * ex + ey * ey <= seuil {
                         let c = egui::pos2(pr.min.x + lx * scale, pr.min.y + ly * scale);
                         ui.painter().circle_stroke(
                             c,
@@ -2261,11 +2273,12 @@ impl LegoApp {
                 }
                 }
             } else if kind == Kind::Round || kind == Kind::RoundPlate {
-                // cylindre vu de dessus : ellipse inscrite dans l'emprise
+                // cylindre vu de dessus : ellipse inscrite dans l'emprise (rayon
+                // plein — les tenons des cases d'angle affleurent le bord)
                 let ccx = x0 + w as f32 * cell / 2.0;
                 let ccy = y0 + h as f32 * cell / 2.0;
-                let ra = (w as f32 * cell / 2.0 - 2.0).max(2.0);
-                let rb = (h as f32 * cell / 2.0 - 2.0).max(2.0);
+                let ra = (w as f32 * cell / 2.0).max(2.0);
+                let rb = (h as f32 * cell / 2.0).max(2.0);
                 let ellipse: Vec<Pos2> = (0..32)
                     .map(|i| {
                         let t = i as f32 / 32.0 * std::f32::consts::TAU;
@@ -2294,13 +2307,14 @@ impl LegoApp {
                 }
                 if is_active && !smooth {
                     let mut any_stud = false;
+                    let seuil = seuil_tenons_rond(w as f32, h as f32);
                     for sx in 0..w {
                         for sy in 0..h {
                             let lx = sx as f32 + 0.5;
                             let ly = sy as f32 + 0.5;
                             let ex = (lx - w as f32 / 2.0) / (w as f32 / 2.0);
                             let ey = (ly - h as f32 / 2.0) / (h as f32 / 2.0);
-                            if ex * ex + ey * ey <= 0.36 {
+                            if ex * ex + ey * ey <= seuil {
                                 let cc = rotate_pt(
                                     egui::pos2(x0 + lx * cell, y0 + ly * cell),
                                     center,
@@ -4177,10 +4191,11 @@ fn draw_vue_dessus_piece(
     match kind {
         Kind::Round | Kind::RoundPlate => {
             // cylindre vu de dessus : ellipse inscrite dans l'emprise
+            // (rayon plein — les tenons des cases d'angle affleurent le bord)
             let ccx = sx(w as f32 / 2.0);
             let ccy = sy(h as f32 / 2.0);
-            let ra = (w as f32 * cell / 2.0 - 2.0).max(2.0);
-            let rb = (h as f32 * cell / 2.0 - 2.0).max(2.0);
+            let ra = (w as f32 * cell / 2.0).max(2.0);
+            let rb = (h as f32 * cell / 2.0).max(2.0);
             let ellipse: Vec<Pos2> = (0..32)
                 .map(|i| {
                     let t = i as f32 / 32.0 * std::f32::consts::TAU;
@@ -4198,8 +4213,20 @@ fn draw_vue_dessus_piece(
                     .collect();
                 painter.add(egui::Shape::convex_polygon(inner, fond, stylo_fin));
             } else if a_tenons_dessus(piece_name) {
-                // tenon central
-                painter.circle(egui::pos2(ccx, ccy), stud_r, remplir, stylo_fin);
+                // tenons aux centres des cases incluses dans le cylindre
+                // (le vrai rond 2x2 3941 en porte 4, tronqués par la paroi)
+                let seuil = seuil_tenons_rond(w as f32, h as f32);
+                for ix in 0..w {
+                    for iy in 0..h {
+                        let lx = ix as f32 + 0.5;
+                        let ly = iy as f32 + 0.5;
+                        let ex = (lx - w as f32 / 2.0) / (w as f32 / 2.0);
+                        let ey = (ly - h as f32 / 2.0) / (h as f32 / 2.0);
+                        if ex * ex + ey * ey <= seuil {
+                            painter.circle(egui::pos2(sx(lx), sy(ly)), stud_r, remplir, stylo_fin);
+                        }
+                    }
+                }
             }
         }
         Kind::Gear => {
@@ -9484,15 +9511,17 @@ fn draw_piece_3d(
             ));
         }
         if !smooth {
-            // tenons sur le dessus (mini-cylindres avec logo LEGO)
+            // tenons sur le dessus (mini-cylindres avec logo LEGO) — seuil
+            // adapté : le rond 2x2 porte 4 tenons aux centres des cases
             let mut any_stud = false;
+            let seuil = seuil_tenons_rond(wf, hf);
             for sx in 0..w {
                 for sy in 0..h {
                     let lx = sx as f32 + 0.5;
                     let ly = sy as f32 + 0.5;
                     let ex = (lx - wf / 2.0) / ra;
                     let ey = (ly - hf / 2.0) / rb;
-                    if ex * ex + ey * ey <= 0.36 {
+                    if ex * ex + ey * ey <= seuil {
                         draw_stud_3d(painter, iso, x + lx, y + ly, z1, color, c, s, false);
                         any_stud = true;
                     }

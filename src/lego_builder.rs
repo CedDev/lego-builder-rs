@@ -269,6 +269,11 @@ pub const PIECES: &[(&str, PieceDef)] = &[
     // treuil 73037 : cuvette 2x4, tambour à axe longitudinal, manivelle qui
     // déborde à l'extrémité +y — catégorie Spéciales (taille verrouillée 2x4)
     ("Treuil 2x4", PieceDef { w: 2, h: 4, kind: Kind::Winch, smooth: false, stud_holes: false }),
+    // connecteur 3651 « Axle and Pin Connector » : corps 1x2 avec manchon
+    // creux à trou d'axe cruciforme borgne (vers -y à rot 0), trou à pin
+    // traversant selon x, un tenon dessus et un dessous — catégorie
+    // Axes & Connecteurs (taille figée 1x2)
+    ("Connecteur axe-pin 1x2", PieceDef { w: 1, h: 2, kind: Kind::Axle, smooth: false, stud_holes: false }),
 ];
 
 pub fn color_hex(name: &str) -> &'static str {
@@ -346,6 +351,11 @@ pub fn piece_height_of(piece_type: &str) -> f32 {
     let name = strip_angle_suffix(name).map(|(n, _)| n).unwrap_or(name);
     if let Some((_, h)) = strip_height_suffix(name) {
         return h;
+    }
+    // connecteur 3651 : corps de 20 LDU = 5/6 de brique (tenons dessus et
+    // dessous dessinés en plus, comme pour les briques)
+    if is_connecteur_3651(name) {
+        return C3651_CORPS_H;
     }
     piece_def(piece_type)
         .map(|d| piece_height(d.kind))
@@ -480,7 +490,7 @@ fn parse_piece_name(name: &str) -> Option<PieceDef> {
         "Engrenage" => Kind::Gear,
         "Crémaillière" => Kind::Rack,
         "Pin" | "Pin à friction" | "Pin connecteur" | "Pin axe" => Kind::Pin,
-        "Axe" | "Axe Technic" | "Connecteur" | "Connecteur Technic" | "Bague" | "Bague Technic" => {
+        "Axe" | "Axe Technic" | "Connecteur" | "Connecteur Technic" | "Connecteur axe-pin" | "Bague" | "Bague Technic" => {
             Kind::Axle
         }
         "Pente inversée" => Kind::SlopeInv,
@@ -499,6 +509,10 @@ fn parse_piece_name(name: &str) -> Option<PieceDef> {
     let w: i32 = w.parse().ok()?;
     let h: i32 = h.parse().ok()?;
     if !(1..=GRID_W).contains(&w) || !(1..=GRID_H).contains(&h) {
+        return None;
+    }
+    // connecteur 3651 : géométrie dédiée, taille figée 1x2
+    if prefix == "Connecteur axe-pin" && (w, h) != (1, 2) {
         return None;
     }
     // arche : 2 briques de haut à partir de 6 studs de long (3307/3308)
@@ -826,6 +840,54 @@ pub fn is_connecteur(name: &str) -> bool {
 /// rond borgne (modèle LDraw 3749.dat / connect8.dat).
 pub fn is_axle_pin(name: &str) -> bool {
     name.starts_with("Pin axe")
+}
+
+/// Vrai pour le connecteur 3651 « Axle and Pin Connector » (nom commençant
+/// par « Connecteur axe-pin ») : corps 1x2 posé sur le plateau, manchon
+/// creux à trou d'axe cruciforme borgne dépassant vers -y à rot 0 (le bout
+/// à croix fait face à l'observateur Face, comme les pins), trou à pin
+/// traversant selon x, un tenon sur le dessus et un sur le dessous.
+pub fn is_connecteur_3651(name: &str) -> bool {
+    name.starts_with("Connecteur axe-pin")
+}
+
+/// Géométrie du connecteur 3651 (décodée de LDraw 3651.dat — 20 LDU = 1
+/// stud, 24 LDU = 1 brique). Repère local app : x ∈ [0,1] (largeur),
+/// y ∈ [0,2] (longueur, manchon vers y=0), z en briques depuis le dessous
+/// du corps. Correspondances LDraw -> app : x_app = (x_l+10)/20,
+/// y_app = (10-z_l)/20, z_app = (10-y_l)/24.
+pub const C3651_CORPS_H: f32 = 5.0 / 6.0; // hauteur du corps (20 LDU)
+pub const C3651_AXE_Z: f32 = 10.0 / 24.0; // hauteur de l'axe (mi-corps)
+pub const C3651_PIN_Y: f32 = 1.5; // trou à pin + tenons (LDraw z=-20)
+pub const C3651_PIN_R: f32 = 0.3; // rayon du trou à pin (6 LDU)
+pub const C3651_PIN_BAGUE_R: f32 = 0.45; // bague d'entrée du trou (9 LDU)
+pub const C3651_BARILLET_Y0: f32 = 0.85; // barillet avant (LDraw z≈-7)
+pub const C3651_BARILLET_Y1: f32 = 1.417; // arrière du barillet (z_l=-18.34)
+pub const C3651_BARILLET_R: f32 = 0.5; // rayon du barillet (10 LDU)
+pub const C3651_CONE_Y0: f32 = 0.8; // cône de raccord manchon/corps (z_l=-6)
+pub const C3651_MANCHON_R: f32 = 0.3; // rayon du manchon (6 LDU)
+pub const C3651_STRIE_R: f32 = 0.35; // rayon des stries de friction (7 LDU)
+pub const C3651_COLLIER_Y1: f32 = 0.2; // collerette (LDraw z=+6..+10)
+pub const C3651_COLLIER_R: f32 = 0.45; // rayon de la collerette (9 LDU)
+pub const C3651_TROU_Y1: f32 = 1.0; // fond borgne du trou d'axe (z_l=-10)
+pub const C3651_QUEUE_Y0: f32 = 1.8; // début de l'arrondi arrière (z_l=-26)
+pub const C3651_QUEUE_Y1: f32 = 1.95; // fond arrière (z_l=-29)
+pub const C3651_TENON_R: f32 = 0.3; // rayon des tenons dessus/dessous (6 LDU)
+pub const C3651_CROIX_WA: f32 = 0.114; // demi-largeur de bras de la croix
+pub const C3651_CROIX_LA: f32 = 0.3; // demi-longueur de bras (⌀ 4,8 mm)
+/// Profil de révolution du manchon + cône + barillet, du bout (y=0) vers
+/// le corps : (y local, rayon en studs). Stries de friction modélisées en
+/// bourrelet annulaire (même convention que les pins à friction).
+pub fn c3651_profil() -> Vec<(f32, f32)> {
+    vec![
+        (0.0, C3651_COLLIER_R),
+        (0.15, C3651_COLLIER_R),
+        (C3651_COLLIER_Y1, C3651_STRIE_R),
+        (0.75, C3651_STRIE_R),
+        (C3651_CONE_Y0, C3651_STRIE_R),
+        (C3651_BARILLET_Y0, C3651_BARILLET_R),
+        (C3651_BARILLET_Y1, C3651_BARILLET_R),
+    ]
 }
 
 /// Demi-envergure de la croix d'axe du pin axe 3749 (studs) : ⌀ 0,6 stud
@@ -2573,6 +2635,33 @@ mod tests {
         // la croix d'axe et le trou borgne ont leurs rayons dédiés
         assert!(PIN_AXLE_LA > PIN_AXLE_SHAFT_R - 1e-6); // croix ⌀0,6
         assert!(PIN_AXLE_BORE_R < PIN_AXLE_SHAFT_R); // trou dans la tige
+    }
+
+    #[test]
+    fn test_connecteur_3651() {
+        // variante détectée par le préfixe du nom
+        assert!(is_connecteur_3651("Connecteur axe-pin 1x2"));
+        assert!(!is_connecteur_3651("Connecteur Technic 1x2"));
+        assert!(!is_connecteur_3651("Pin axe 1x2"));
+        // preset et parsing (taille figée 1x2)
+        assert_eq!(piece_dims("Connecteur axe-pin 1x2", 0), (1, 2, Kind::Axle));
+        assert_eq!(piece_dims("Connecteur axe-pin 1x2", 90), (2, 1, Kind::Axle));
+        assert!(piece_def("Connecteur axe-pin 1x2").is_some());
+        assert!(parse_piece_name("Connecteur axe-pin 1x2").is_some());
+        assert!(parse_piece_name("Connecteur axe-pin 1x3").is_none());
+        assert!(parse_piece_name("Connecteur axe-pin 2x2").is_none());
+        // hauteur du corps : 20 LDU = 5/6 de brique (pas la hauteur d'axe)
+        assert!((piece_height_of("Connecteur axe-pin 1x2") - 5.0 / 6.0).abs() < 1e-6);
+        // profil de révolution : collerette au bout, stries, cône, barillet
+        let prof = c3651_profil();
+        assert_eq!(prof.first().unwrap(), &(0.0, C3651_COLLIER_R));
+        assert_eq!(prof.last().unwrap(), &(C3651_BARILLET_Y1, C3651_BARILLET_R));
+        assert!(C3651_COLLIER_R > C3651_STRIE_R && C3651_STRIE_R > C3651_MANCHON_R);
+        assert!(C3651_BARILLET_R > C3651_STRIE_R);
+        // le trou d'axe borgne s'arrête avant le trou à pin (pas d'intersection)
+        assert!(C3651_TROU_Y1 < C3651_PIN_Y - C3651_PIN_BAGUE_R);
+        // la croix du trou d'axe tient dans le manchon
+        assert!(C3651_CROIX_LA <= C3651_MANCHON_R + 1e-6);
     }
 
     #[test]

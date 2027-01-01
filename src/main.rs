@@ -955,6 +955,23 @@ fn draw_piece_preview(
         );
         return;
     }
+    if is_connecteur_3651(name) {
+        // connecteur 3651 vu de dessus (repère local via rot_map)
+        let pt = |lx: f32, ly: f32| {
+            let (bx, by) = rot_map(rot, w as f32, h as f32, lx, ly);
+            egui::pos2(pr.min.x + bx * scale, pr.min.y + by * scale)
+        };
+        draw_c3651_dessus(
+            ui.painter(),
+            &pt,
+            scale,
+            color,
+            stroke,
+            Stroke::new(1.0_f32, bl(BL_BLACK)),
+            Stroke::new(1.0_f32, Color32::from_black_alpha(120)),
+        );
+        return;
+    }
     if kind == Kind::Axle {
         // tige Technic vue de dessus : baguette + sections cruciformes
         let (diam, stop) = axle_spec(name);
@@ -2435,6 +2452,28 @@ impl LegoApp {
             } else if kind == Kind::Rack {
                 // crémaillière vue de dessus : barre + dents traversantes
                 draw_rack_2d(&painter, x0, y0, w, h, cell, color, center, ang, p.rot);
+            } else if is_connecteur_3651(&p.piece_type) {
+                // connecteur 3651 vu de dessus : collerette, manchon strié,
+                // cône, corps, tenon ; arêtes cachées en pointillés
+                let d = piece_def(&p.piece_type).expect("pièce inconnue");
+                let (wl, hl) = (d.w as f32, d.h as f32);
+                let pt = |lx: f32, ly: f32| {
+                    let (bx, by) = rot_map(p.rot, wl, hl, lx, ly);
+                    rotate_pt(
+                        origin + egui::vec2((p.x as f32 + bx) * cell, (p.y as f32 + by) * cell),
+                        center,
+                        ang,
+                    )
+                };
+                draw_c3651_dessus(
+                    &painter,
+                    &pt,
+                    cell,
+                    color,
+                    piece_stroke,
+                    Stroke::new(1.0_f32, Color32::from_black_alpha(80)),
+                    Stroke::new(1.0_f32, Color32::from_black_alpha(120)),
+                );
             } else if kind == Kind::Axle {
                 // tige Technic vue de dessus
                 let (diam, stop) = axle_spec(&p.piece_type);
@@ -3660,6 +3699,10 @@ fn emprise_modele(model: &[Placement]) -> Option<EmpriseModele> {
                 let (diam, _) = axle_spec(&p.piece_type);
                 haut = haut.max(p.z0() + diam / LAYER_IN_STUDS);
             }
+            if is_connecteur_3651(&p.piece_type) {
+                // tenon du dessus au-delà du corps (5/6 de brique)
+                haut = haut.max(p.z0() + C3651_CORPS_H + STUD_HEIGHT_LAYERS);
+            }
             // crémaillière : les dents dépassent au-dessus de la barre
             if d.kind == Kind::Rack {
                 haut += RACK_TOOTH_H;
@@ -3790,6 +3833,15 @@ fn projeter_pieces(model: &[Placement], vue: VueOrtho) -> Vec<PieceProj> {
             } else {
                 0.0
             };
+        // connecteur 3651 : tenon dessus ET dessous (hors corps)
+        let (v0, v1) = if is_connecteur_3651(&p.piece_type) {
+            (
+                (z0 - STUD_HEIGHT_LAYERS) * LAYER_IN_STUDS,
+                (z0 + C3651_CORPS_H + STUD_HEIGHT_LAYERS) * LAYER_IN_STUDS,
+            )
+        } else {
+            (v0, v1)
+        };
         let (u0, u1, prof, tenons) = match vue {
             VueOrtho::Face => (
                 p.x as f32,
@@ -4258,6 +4310,10 @@ fn draw_vue_dessus_piece(
                 .collect();
             painter.add(egui::Shape::convex_polygon(cross, encre, Stroke::NONE));
         }
+        Kind::Axle if is_connecteur_3651(piece_name) => {
+            // connecteur 3651 vu de dessus (dessin technique)
+            draw_c3651_dessus(&painter, &local, cell, remplir, stylo, stylo_fin, stylo_fin);
+        }
         Kind::Axle => {
             // tige Technic vue de dessus : reprise de draw_axle_2d — 3 bandes
             // (ailerons latéraux + âme centrale) avec arêtes à ±la / ±wa,
@@ -4721,6 +4777,10 @@ fn draw_piece_vue_complete(
     let trou = Color32::from_rgb(0x40, 0x40, 0x40);
 
     // ----- rendus de remplacement (la boîte générique ne convient pas) -----
+    if is_connecteur_3651(&p.piece_type) {
+        draw_c3651_vue_ortho(painter, p, vue, sx, sy, cell, couleur, encre);
+        return;
+    }
     match kind {
         Kind::Axle => {
             draw_axe_vue(painter, p, vue, sx, sy, cell, couleur);
@@ -5852,6 +5912,630 @@ fn draw_gear_2d(
 /// (bandes transversales selon le profil : tête large, tige, épaulement).
 /// L'axe suit le grand côté de l'emprise.
 #[allow(clippy::too_many_arguments)]
+
+// ===== Connecteur 3651 « Axle and Pin Connector » =====
+
+/// Face 3D triée en profondeur (rendu painter iso) : quad ou disque en
+/// éventail depuis son centre.
+enum Face3d {
+    Quad([Pos2; 4], Color32),
+    Disc(Pos2, Vec<Pos2>, Color32),
+}
+
+/// Ajoute les faces visibles d'une boîte axis-alignée du repère local à la
+/// liste triée en profondeur (normales locales : `view` applique la rotation).
+#[allow(clippy::too_many_arguments)]
+fn push_box3d(
+    faces: &mut Vec<(f32, Face3d)>,
+    map3: &impl Fn(f32, f32, f32) -> [f32; 3],
+    view: &impl Fn(f32, f32, f32) -> f32,
+    depth: &impl Fn([f32; 3]) -> f32,
+    iso: &impl Fn(f32, f32, f32) -> Pos2,
+    face_col: &impl Fn(f32) -> Color32,
+    lx0: f32,
+    lx1: f32,
+    ly0: f32,
+    ly1: f32,
+    za: f32,
+    zb: f32,
+    bottom: bool,
+) {
+    let mut quad = |n: [f32; 3], q: [[f32; 3]; 4]| {
+        let dot = view(n[0], n[1], n[2]);
+        if dot <= 0.0 {
+            return;
+        }
+        let pts = q.map(|q| iso(q[0], q[1], q[2]));
+        let dep = q.iter().map(|q| depth(*q)).sum::<f32>() / 4.0;
+        faces.push((dep, Face3d::Quad(pts, face_col(dot))));
+    };
+    for (lx, nx) in [(lx0, -1.0f32), (lx1, 1.0f32)] {
+        quad(
+            [nx, 0.0, 0.0],
+            [
+                map3(lx, ly0, za),
+                map3(lx, ly1, za),
+                map3(lx, ly1, zb),
+                map3(lx, ly0, zb),
+            ],
+        );
+    }
+    for (ly, ny) in [(ly0, -1.0f32), (ly1, 1.0f32)] {
+        quad(
+            [0.0, ny, 0.0],
+            [
+                map3(lx0, ly, za),
+                map3(lx1, ly, za),
+                map3(lx1, ly, zb),
+                map3(lx0, ly, zb),
+            ],
+        );
+    }
+    quad(
+        [0.0, 0.0, 1.0],
+        [
+            map3(lx0, ly0, zb),
+            map3(lx1, ly0, zb),
+            map3(lx1, ly1, zb),
+            map3(lx0, ly1, zb),
+        ],
+    );
+    if bottom {
+        quad(
+            [0.0, 0.0, -1.0],
+            [
+                map3(lx0, ly0, za),
+                map3(lx1, ly0, za),
+                map3(lx1, ly1, za),
+                map3(lx0, ly1, za),
+            ],
+        );
+    }
+}
+
+/// Vue de dessus du connecteur 3651 dans le repère local (x ∈ [0,1],
+/// y ∈ [0,2], manchon vers y=0) : collerette, manchon strié, cône, corps,
+/// tenon du dessus ; arêtes cachées (trou à pin traversant, trou d'axe
+/// borgne) en pointillés. `pt` projette (lx, ly) local -> écran.
+fn draw_c3651_dessus(
+    painter: &egui::Painter,
+    pt: &impl Fn(f32, f32) -> Pos2,
+    cell: f32,
+    couleur: Color32,
+    stylo: Stroke,
+    stylo_fin: Stroke,
+    pointille: Stroke,
+) {
+    let quad = |x0: f32, y0: f32, x1: f32, y1: f32| -> Vec<Pos2> {
+        vec![pt(x0, y0), pt(x1, y0), pt(x1, y1), pt(x0, y1)]
+    };
+    let sombre = shade(couleur, -16);
+    let clair = shade(couleur, 14);
+    // corps (bloc + queue) : pleine largeur en vue de dessus
+    painter.add(egui::Shape::convex_polygon(
+        quad(0.0, C3651_BARILLET_Y0, 1.0, C3651_QUEUE_Y1),
+        couleur,
+        stylo,
+    ));
+    // jonction barillet / bloc et début de la queue
+    painter.line_segment([pt(0.0, 1.2), pt(1.0, 1.2)], stylo_fin);
+    painter.line_segment(
+        [pt(0.0, C3651_QUEUE_Y0), pt(1.0, C3651_QUEUE_Y0)],
+        stylo_fin,
+    );
+    // cône de raccord manchon -> barillet (trapèze)
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            pt(0.15, C3651_CONE_Y0),
+            pt(0.85, C3651_CONE_Y0),
+            pt(1.0, C3651_BARILLET_Y0),
+            pt(0.0, C3651_BARILLET_Y0),
+        ],
+        couleur,
+        stylo_fin,
+    ));
+    // manchon : tige puis stries latérales (bourrelet vu de dessus)
+    painter.add(egui::Shape::convex_polygon(
+        quad(0.2, C3651_COLLIER_Y1, 0.8, C3651_CONE_Y0),
+        couleur,
+        stylo_fin,
+    ));
+    for (a, b) in [(0.15, 0.2), (0.8, 0.85)] {
+        painter.add(egui::Shape::convex_polygon(
+            quad(a, C3651_COLLIER_Y1, b, 0.75),
+            sombre,
+            Stroke::NONE,
+        ));
+    }
+    // collerette au bout du manchon
+    painter.add(egui::Shape::convex_polygon(
+        quad(0.05, 0.0, 0.95, C3651_COLLIER_Y1),
+        sombre,
+        stylo,
+    ));
+    // tenon du dessus (centre de la case arrière)
+    painter.circle(pt(0.5, C3651_PIN_Y), C3651_TENON_R * cell, clair, stylo_fin);
+    // arêtes cachées : trou à pin traversant selon x
+    for dy in [-C3651_PIN_R, C3651_PIN_R] {
+        ligne_pointillee(
+            painter,
+            pt(0.0, C3651_PIN_Y + dy),
+            pt(1.0, C3651_PIN_Y + dy),
+            pointille,
+        );
+    }
+    // trou d'axe borgne dans le manchon (âme de la croix + fond)
+    for dx in [-C3651_CROIX_WA, C3651_CROIX_WA] {
+        ligne_pointillee(
+            painter,
+            pt(0.5 + dx, 0.0),
+            pt(0.5 + dx, C3651_TROU_Y1),
+            pointille,
+        );
+    }
+    ligne_pointillee(
+        painter,
+        pt(0.5 - C3651_CROIX_LA, C3651_TROU_Y1),
+        pt(0.5 + C3651_CROIX_LA, C3651_TROU_Y1),
+        pointille,
+    );
+}
+
+/// Vues orthographiques (Face / Gauche / Droite) du connecteur 3651.
+/// Vue dans l'axe du manchon (Face à rot 0) : collerette + croix du trou
+/// d'axe de face. Vue dans l'axe du trou à pin (Gauche/Droite à rot 0) :
+/// profil de côté du manchon + trou à pin de face (bague + trou sombre).
+fn draw_c3651_vue_ortho(
+    painter: &egui::Painter,
+    p: &Placement,
+    vue: VueOrtho,
+    sx: &impl Fn(f32) -> f32,
+    sy: &impl Fn(f32) -> f32,
+    cell: f32,
+    couleur: Color32,
+    encre: Color32,
+) {
+    let Some(d) = piece_def(&p.piece_type) else {
+        return;
+    };
+    let (wl, hl) = (d.w as f32, d.h as f32);
+    let z0 = p.z0();
+    let zero = egui::CornerRadius::ZERO;
+    let w2u = |lx: f32, ly: f32| -> f32 {
+        let (bx, by) = rot_map(p.rot, wl, hl, lx, ly);
+        let (wx, wy) = (p.x as f32 + bx, p.y as f32 + by);
+        match vue {
+            VueOrtho::Face => wx,
+            VueOrtho::Gauche => -wy,
+            VueOrtho::Droite => wy,
+        }
+    };
+    let z2v = |z: f32| z * LAYER_IN_STUDS;
+    let (axx, axy) = rot_normal(p.rot, 1.0, 0.0);
+    let (ayx, ayy) = rot_normal(p.rot, 0.0, 1.0);
+    let (vx, vy) = match vue {
+        VueOrtho::Face => (0.0, 1.0),
+        VueOrtho::Gauche => (1.0, 0.0),
+        VueOrtho::Droite => (-1.0, 0.0),
+    };
+    let long_x = (vx * axx + vy * axy).abs() > 0.5;
+    let long_y = (vx * ayx + vy * ayy).abs() > 0.5;
+    let sombre = shade(couleur, -16);
+    let clair = shade(couleur, 14);
+    let stylo = Stroke::new(1.0_f32, shade(couleur, -70));
+    let stylo_fin = Stroke::new(1.0_f32, encre);
+    let trou = Color32::from_rgb(0x40, 0x40, 0x40);
+    let v_axis = z2v(z0 + C3651_AXE_Z);
+    let v_bas = z2v(z0);
+    let v_haut = z2v(z0 + C3651_CORPS_H);
+    let v_tenon = STUD_HEIGHT_LAYERS * LAYER_IN_STUDS;
+    let p_at = |u: f32, v: f32| egui::pos2(sx(u), sy(v));
+    let rect_uv = |u_a: f32, u_b: f32, v_a: f32, v_b: f32| -> egui::Rect {
+        egui::Rect::from_min_max(
+            egui::pos2(sx(u_a.min(u_b)), sy(v_a.max(v_b))),
+            egui::pos2(sx(u_a.max(u_b)), sy(v_a.min(v_b))),
+        )
+    };
+    let box_uv = |u_a: f32, u_b: f32, v_a: f32, v_b: f32, fill: Color32, st: Stroke| {
+        let r = rect_uv(u_a, u_b, v_a, v_b);
+        painter.rect_filled(r, zero, fill);
+        painter.rect_stroke(r, zero, st, egui::StrokeKind::Middle);
+    };
+
+    if long_y {
+        // vue dans l'axe du manchon : bout à croix (ou queue) de face
+        let (mx, my) = rot_map(p.rot, wl, hl, 0.5, 0.0);
+        let (tx, ty) = rot_map(p.rot, wl, hl, 0.5, hl);
+        let manchon_proche = (p.x as f32 + mx) * vx + (p.y as f32 + my) * vy
+            < (p.x as f32 + tx) * vx + (p.y as f32 + ty) * vy;
+        let (u_a, u_b) = (w2u(0.0, 0.0), w2u(1.0, 0.0));
+        let uc = w2u(0.5, 0.0);
+        // corps + tenons dessus / dessous
+        box_uv(u_a, u_b, v_bas, v_haut, couleur, stylo);
+        let (su_a, su_b) = (w2u(0.2, 0.0), w2u(0.8, 0.0));
+        box_uv(su_a, su_b, v_haut, v_haut + v_tenon, clair, stylo_fin);
+        box_uv(su_a, su_b, v_bas - v_tenon, v_bas, clair, stylo_fin);
+        // barillet (cercle inscrit dans le corps)
+        painter.circle(p_at(uc, v_axis), C3651_BARILLET_R * cell, shade(couleur, -8), stylo);
+        if manchon_proche {
+            // manchon de face : tige, collerette, croix du trou d'axe
+            painter.circle(p_at(uc, v_axis), C3651_MANCHON_R * cell, couleur, stylo_fin);
+            painter.circle(p_at(uc, v_axis), C3651_COLLIER_R * cell, sombre, stylo);
+            let centre = p_at(uc, v_axis);
+            let cross = axle_cross(C3651_CROIX_WA, C3651_CROIX_LA);
+            let rim: Vec<Pos2> = cross
+                .iter()
+                .map(|(px, py)| egui::pos2(centre.x + px * cell, centre.y - py * cell))
+                .collect();
+            fill_star(painter, centre, &rim, trou);
+            for w in rim.windows(2) {
+                painter.line_segment([w[0], w[1]], stylo_fin);
+            }
+            painter.line_segment([rim[rim.len() - 1], rim[0]], stylo_fin);
+        } else {
+            // queue de face : face arrière réduite (arrondi vertical)
+            box_uv(u_a, u_b, v_axis - 0.172, v_axis + 0.172, sombre, stylo_fin);
+        }
+        // trou à pin caché (perpendiculaire à la vue)
+        for dv in [-C3651_PIN_R, C3651_PIN_R] {
+            ligne_pointillee(painter, p_at(u_a, v_axis + dv), p_at(u_b, v_axis + dv), stylo_fin);
+        }
+    } else if long_x {
+        // vue dans l'axe du trou à pin : profil de côté, trou de face
+        let u_of = |ly: f32| w2u(0.5, ly);
+        // collerette
+        box_uv(
+            u_of(0.0),
+            u_of(C3651_COLLIER_Y1),
+            v_axis - C3651_COLLIER_R,
+            v_axis + C3651_COLLIER_R,
+            sombre,
+            stylo,
+        );
+        // manchon strié (bourrelet) + arêtes de la tige dessous
+        box_uv(
+            u_of(C3651_COLLIER_Y1),
+            u_of(C3651_CONE_Y0),
+            v_axis - C3651_STRIE_R,
+            v_axis + C3651_STRIE_R,
+            couleur,
+            stylo,
+        );
+        for dv in [-C3651_MANCHON_R, C3651_MANCHON_R] {
+            painter.line_segment(
+                [
+                    p_at(u_of(C3651_COLLIER_Y1), v_axis + dv),
+                    p_at(u_of(C3651_CONE_Y0), v_axis + dv),
+                ],
+                stylo_fin,
+            );
+        }
+        // cône de raccord (trapèze)
+        painter.add(egui::Shape::convex_polygon(
+            vec![
+                p_at(u_of(C3651_CONE_Y0), v_axis - C3651_STRIE_R),
+                p_at(u_of(C3651_BARILLET_Y0), v_axis - C3651_BARILLET_R),
+                p_at(u_of(C3651_BARILLET_Y0), v_axis + C3651_BARILLET_R),
+                p_at(u_of(C3651_CONE_Y0), v_axis + C3651_STRIE_R),
+            ],
+            couleur,
+            stylo,
+        ));
+        // corps (barillet + bloc, même hauteur) puis queue arrondie
+        box_uv(
+            u_of(C3651_BARILLET_Y0),
+            u_of(C3651_QUEUE_Y0),
+            v_axis - C3651_BARILLET_R,
+            v_axis + C3651_BARILLET_R,
+            couleur,
+            stylo,
+        );
+        painter.add(egui::Shape::convex_polygon(
+            vec![
+                p_at(u_of(C3651_QUEUE_Y0), v_axis - C3651_BARILLET_R),
+                p_at(u_of(1.87), v_axis - 0.30),
+                p_at(u_of(C3651_QUEUE_Y1), v_axis - 0.172),
+                p_at(u_of(C3651_QUEUE_Y1), v_axis + 0.172),
+                p_at(u_of(1.87), v_axis + 0.30),
+                p_at(u_of(C3651_QUEUE_Y0), v_axis + C3651_BARILLET_R),
+            ],
+            couleur,
+            stylo,
+        ));
+        // arêtes internes du bloc
+        for ly in [1.2f32, C3651_QUEUE_Y0] {
+            painter.line_segment([p_at(u_of(ly), v_bas), p_at(u_of(ly), v_haut)], stylo_fin);
+        }
+        // tenons dessus / dessous
+        box_uv(u_of(1.2), u_of(C3651_QUEUE_Y0), v_haut, v_haut + v_tenon, clair, stylo_fin);
+        box_uv(u_of(1.2), u_of(C3651_QUEUE_Y0), v_bas - v_tenon, v_bas, clair, stylo_fin);
+        // trou à pin de face : bague d'entrée + trou sombre
+        let ch = p_at(u_of(C3651_PIN_Y), v_axis);
+        painter.circle(ch, C3651_PIN_BAGUE_R * cell, sombre, stylo);
+        painter.circle_filled(ch, C3651_PIN_R * cell, trou);
+        painter.circle_stroke(ch, C3651_PIN_R * cell, stylo_fin);
+        // trou d'axe borgne caché (dans le manchon) : pointillés
+        for dv in [-C3651_CROIX_WA, C3651_CROIX_WA] {
+            ligne_pointillee(
+                painter,
+                p_at(u_of(0.0), v_axis + dv),
+                p_at(u_of(C3651_TROU_Y1), v_axis + dv),
+                stylo_fin,
+            );
+        }
+        ligne_pointillee(
+            painter,
+            p_at(u_of(C3651_TROU_Y1), v_axis - C3651_MANCHON_R),
+            p_at(u_of(C3651_TROU_Y1), v_axis + C3651_MANCHON_R),
+            stylo_fin,
+        );
+    }
+}
+
+/// Rendu 3D (painter iso) du connecteur 3651 : surface de révolution du
+/// manchon + cône + barillet autour de l'axe horizontal (y local, centré
+/// dans la largeur), bloc arrière avec queue arrondie, tenons dessus et
+/// dessous, trou à pin simulé par bague + disque sombre sur les faces ±x,
+/// croix du trou d'axe sur la face de bout. Faces triées en profondeur.
+fn draw_c3651_3d(
+    painter: &egui::Painter,
+    p: &Placement,
+    z0: f32,
+    color: Color32,
+    iso: &impl Fn(f32, f32, f32) -> Pos2,
+    c: f32,
+    s: f32,
+) {
+    let Some(d) = piece_def(&p.piece_type) else {
+        return;
+    };
+    let (wl, hl) = (d.w, d.h);
+    let map3 = |lx: f32, ly: f32, z: f32| -> [f32; 3] {
+        let (bx, by) = slope_map(p.x, p.y, p.rot, wl, hl, lx, ly);
+        [bx, by, z]
+    };
+    let view = |nx: f32, ny: f32, nz: f32| -> f32 {
+        let (nx, ny) = rot_normal(p.rot, nx, ny);
+        let rnx = nx * c - ny * s;
+        let rny = nx * s + ny * c;
+        rnx + rny + VIEW_Z * nz
+    };
+    let (vx, vy) = (c + s, c - s);
+    let depth = |q: [f32; 3]| q[0] * vx + q[1] * vy + q[2] * VIEW_Z;
+    let face_col = |dot: f32| shade(color, (-18.0 + 22.0 * dot / 1.4142).round() as i32);
+    let mut faces: Vec<(f32, Face3d)> = Vec::new();
+    const N: usize = 16;
+    let tau = std::f32::consts::TAU;
+    let zc = z0 + C3651_AXE_Z;
+    let lxc = 0.5;
+    let zb = z0 + C3651_CORPS_H;
+    let dark = Color32::from_rgb(30, 30, 30);
+
+    // ----- surface de révolution : manchon + cône + barillet -----
+    let surf = |t: f32, r: f32, th: f32| -> [f32; 3] {
+        map3(lxc + r * th.cos(), t, zc + (r / LAYER_IN_STUDS) * th.sin())
+    };
+    let prof = c3651_profil();
+    for win in prof.windows(2) {
+        let (t1, r1) = win[0];
+        let (t2, r2) = win[1];
+        let dr = (r2 - r1) / (t2 - t1).max(1e-6);
+        for i in 0..N {
+            let th0 = i as f32 / N as f32 * tau;
+            let th1 = (i + 1) as f32 / N as f32 * tau;
+            let thm = (th0 + th1) / 2.0;
+            let nx = thm.cos();
+            let ny = -dr;
+            let nz = thm.sin() / LAYER_IN_STUDS;
+            let nl = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-6);
+            let dot = view(nx / nl, ny / nl, nz / nl);
+            if dot <= 0.0 {
+                continue;
+            }
+            let q = [
+                surf(t1, r1, th0),
+                surf(t1, r1, th1),
+                surf(t2, r2, th1),
+                surf(t2, r2, th0),
+            ];
+            let pts = q.map(|q| iso(q[0], q[1], q[2]));
+            let dep = q.iter().map(|q| depth(*q)).sum::<f32>() / 4.0;
+            faces.push((dep, Face3d::Quad(pts, face_col(dot))));
+        }
+    }
+    // ----- face de bout du manchon : disque + croix sombre du trou -----
+    {
+        let dot = view(0.0, -1.0, 0.0);
+        if dot > 0.0 {
+            let c3 = map3(lxc, 0.0, zc);
+            let ctr = iso(c3[0], c3[1], c3[2]);
+            let rim: Vec<Pos2> = (0..N)
+                .map(|i| {
+                    let th = i as f32 / N as f32 * tau;
+                    let q = map3(
+                        lxc + C3651_COLLIER_R * th.cos(),
+                        0.0,
+                        zc + (C3651_COLLIER_R / LAYER_IN_STUDS) * th.sin(),
+                    );
+                    iso(q[0], q[1], q[2])
+                })
+                .collect();
+            faces.push((depth(c3), Face3d::Disc(ctr, rim, face_col(dot))));
+            let cross = axle_cross(C3651_CROIX_WA, C3651_CROIX_LA);
+            let c3b = map3(lxc, -0.02, zc);
+            let ctrb = iso(c3b[0], c3b[1], c3b[2]);
+            let rimb: Vec<Pos2> = cross
+                .iter()
+                .map(|(px, py)| {
+                    let q = map3(lxc + px, -0.02, zc + py / LAYER_IN_STUDS);
+                    iso(q[0], q[1], q[2])
+                })
+                .collect();
+            faces.push((depth(c3b) + 0.01, Face3d::Disc(ctrb, rimb, dark)));
+        }
+    }
+    // ----- bloc arrière -----
+    push_box3d(
+        &mut faces, &map3, &view, &depth, iso, &face_col, 0.0, 1.0, 1.2, C3651_QUEUE_Y0, z0, zb,
+        false,
+    );
+    // ----- queue arrondie : boîte réduite + chanfreins + flancs -----
+    let zq0 = z0 + 0.273;
+    let zq1 = z0 + 0.560;
+    {
+        let mut quad = |n: [f32; 3], q: [[f32; 3]; 4]| {
+            let dot = view(n[0], n[1], n[2]);
+            if dot <= 0.0 {
+                return;
+            }
+            let pts = q.map(|q| iso(q[0], q[1], q[2]));
+            let dep = q.iter().map(|q| depth(*q)).sum::<f32>() / 4.0;
+            faces.push((dep, Face3d::Quad(pts, face_col(dot))));
+        };
+        // face arrière (ly = QUEUE_Y1)
+        quad(
+            [0.0, 1.0, 0.0],
+            [
+                map3(0.0, C3651_QUEUE_Y1, zq0),
+                map3(1.0, C3651_QUEUE_Y1, zq0),
+                map3(1.0, C3651_QUEUE_Y1, zq1),
+                map3(0.0, C3651_QUEUE_Y1, zq1),
+            ],
+        );
+        // dessus / dessous de la.queue
+        quad(
+            [0.0, 0.0, 1.0],
+            [
+                map3(0.0, C3651_QUEUE_Y0, zq1),
+                map3(1.0, C3651_QUEUE_Y0, zq1),
+                map3(1.0, C3651_QUEUE_Y1, zq1),
+                map3(0.0, C3651_QUEUE_Y1, zq1),
+            ],
+        );
+        quad(
+            [0.0, 0.0, -1.0],
+            [
+                map3(0.0, C3651_QUEUE_Y0, zq0),
+                map3(1.0, C3651_QUEUE_Y0, zq0),
+                map3(1.0, C3651_QUEUE_Y1, zq0),
+                map3(0.0, C3651_QUEUE_Y1, zq0),
+            ],
+        );
+        // chanfrein haut (de zb à zq1) et bas (de z0 à zq0)
+        quad(
+            [0.0, 0.6, 0.8],
+            [
+                map3(0.0, C3651_QUEUE_Y0, zb),
+                map3(1.0, C3651_QUEUE_Y0, zb),
+                map3(1.0, C3651_QUEUE_Y1, zq1),
+                map3(0.0, C3651_QUEUE_Y1, zq1),
+            ],
+        );
+        quad(
+            [0.0, 0.6, -0.8],
+            [
+                map3(0.0, C3651_QUEUE_Y0, z0),
+                map3(1.0, C3651_QUEUE_Y0, z0),
+                map3(1.0, C3651_QUEUE_Y1, zq0),
+                map3(0.0, C3651_QUEUE_Y1, zq0),
+            ],
+        );
+        // flancs de la queue (lx = 0 et 1)
+        for (lx, nx) in [(0.0f32, -1.0f32), (1.0f32, 1.0f32)] {
+            quad(
+                [nx, 0.0, 0.0],
+                [
+                    map3(lx, C3651_QUEUE_Y0, z0),
+                    map3(lx, C3651_QUEUE_Y1, zq0),
+                    map3(lx, C3651_QUEUE_Y1, zq1),
+                    map3(lx, C3651_QUEUE_Y0, zb),
+                ],
+            );
+        }
+    }
+    // ----- tenons dessus / dessous (cylindres verticaux) -----
+    const M: usize = 12;
+    for (z_a, z_b, cap_up) in [
+        (zb, zb + STUD_HEIGHT_LAYERS, true),
+        (z0 - STUD_HEIGHT_LAYERS, z0, false),
+    ] {
+        for i in 0..M {
+            let th0 = i as f32 / M as f32 * tau;
+            let th1 = (i + 1) as f32 / M as f32 * tau;
+            let thm = (th0 + th1) / 2.0;
+            let dot = view(thm.cos(), thm.sin(), 0.0);
+            if dot <= 0.0 {
+                continue;
+            }
+            let pp = |th: f32, z: f32| {
+                map3(
+                    0.5 + C3651_TENON_R * th.cos(),
+                    C3651_PIN_Y + C3651_TENON_R * th.sin(),
+                    z,
+                )
+            };
+            let q = [pp(th0, z_a), pp(th1, z_a), pp(th1, z_b), pp(th0, z_b)];
+            let pts = q.map(|q| iso(q[0], q[1], q[2]));
+            let dep = q.iter().map(|q| depth(*q)).sum::<f32>() / 4.0;
+            faces.push((dep, Face3d::Quad(pts, face_col(dot))));
+        }
+        let (z_cap, nz) = if cap_up { (z_b, 1.0f32) } else { (z_a, -1.0f32) };
+        let dot = view(0.0, 0.0, nz);
+        if dot > 0.0 {
+            let c3 = map3(0.5, C3651_PIN_Y, z_cap);
+            let ctr = iso(c3[0], c3[1], c3[2]);
+            let rim: Vec<Pos2> = (0..M)
+                .map(|i| {
+                    let th = i as f32 / M as f32 * tau;
+                    let q = map3(
+                        0.5 + C3651_TENON_R * th.cos(),
+                        C3651_PIN_Y + C3651_TENON_R * th.sin(),
+                        z_cap,
+                    );
+                    iso(q[0], q[1], q[2])
+                })
+                .collect();
+            faces.push((depth(c3), Face3d::Disc(ctr, rim, face_col(dot))));
+        }
+    }
+    // ----- trou à pin : bague + disque sombre sur les faces ±x -----
+    for (lx, nx) in [(0.0f32, -1.0f32), (1.0f32, 1.0f32)] {
+        let dot = view(nx, 0.0, 0.0);
+        if dot <= 0.0 {
+            continue;
+        }
+        let lx_d = lx + nx * 0.01; // légèrement en dehors de la face
+        let c3 = map3(lx_d, C3651_PIN_Y, zc);
+        let ctr = iso(c3[0], c3[1], c3[2]);
+        let ring = |r: f32| -> Vec<Pos2> {
+            (0..N)
+                .map(|i| {
+                    let th = i as f32 / N as f32 * tau;
+                    let q = map3(
+                        lx_d,
+                        C3651_PIN_Y + r * th.cos(),
+                        zc + (r / LAYER_IN_STUDS) * th.sin(),
+                    );
+                    iso(q[0], q[1], q[2])
+                })
+                .collect()
+        };
+        faces.push((
+            depth(c3),
+            Face3d::Disc(ctr, ring(C3651_PIN_BAGUE_R), shade(color, -16)),
+        ));
+        faces.push((depth(c3) + 0.01, Face3d::Disc(ctr, ring(C3651_PIN_R), dark)));
+    }
+    // ----- tri painter et tracé -----
+    faces.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+    for (_, f) in &faces {
+        match f {
+            Face3d::Quad(q, col) => fill_quad(painter, *q, *col),
+            Face3d::Disc(ctr, rim, col) => fill_star(painter, *ctr, rim, *col),
+        }
+    }
+}
+
 fn draw_pin_2d(
     painter: &egui::Painter,
     ox: f32,
@@ -7022,6 +7706,43 @@ fn draw_piece_front(painter: &egui::Painter, rect: egui::Rect, piece_type: &str,
         return;
     }
 
+    if is_connecteur_3651(piece_type) {
+        // connecteur 3651 vu de face : manchon de face (collerette + croix
+        // du trou d'axe), corps et tenons derrière
+        let sc = ((rect.width() - 16.0) / 1.1)
+            .min((rect.height() - 16.0) / 1.45)
+            .min(MAX_S)
+            .max(4.0);
+        let ccx = rect.center().x;
+        let ccy = rect.center().y;
+        let p_at = |u: f32, v: f32| egui::pos2(ccx + u * sc, ccy - v * sc);
+        let boxf = |u0: f32, u1: f32, v0: f32, v1: f32, fill: Color32| {
+            let r = egui::Rect::from_min_max(p_at(u0, v1), p_at(u1, v0));
+            painter.rect_filled(r, zero, fill);
+            painter.rect_stroke(r, zero, edge_stroke, egui::StrokeKind::Middle);
+        };
+        // corps + tenons dessus / dessous
+        boxf(-0.5, 0.5, -0.5, 0.5, col);
+        boxf(-0.3, 0.3, 0.5, 0.725, shade(col, 14));
+        boxf(-0.3, 0.3, -0.725, -0.5, shade(col, 14));
+        // barillet puis manchon de face
+        painter.circle(p_at(0.0, 0.0), 0.5 * sc, shade(col, -8), edge_stroke);
+        painter.circle(p_at(0.0, 0.0), 0.45 * sc, shade(col, -16), edge_stroke);
+        painter.circle(p_at(0.0, 0.0), 0.3 * sc, col, edge_stroke);
+        // croix du trou d'axe
+        let cross = axle_cross(C3651_CROIX_WA, C3651_CROIX_LA);
+        let rim: Vec<Pos2> = cross.iter().map(|(px, py)| p_at(*px, *py)).collect();
+        fill_star(painter, p_at(0.0, 0.0), &rim, Color32::from_rgb(30, 30, 30));
+        for w in rim.windows(2) {
+            painter.line_segment([w[0], w[1]], edge_stroke);
+        }
+        painter.line_segment([rim[rim.len() - 1], rim[0]], edge_stroke);
+        // trou à pin caché (perpendiculaire) : pointillés
+        for dv in [-C3651_PIN_R, C3651_PIN_R] {
+            ligne_pointillee(painter, p_at(-0.5, dv), p_at(0.5, dv), edge_stroke);
+        }
+        return;
+    }
     if def.kind == Kind::Axle {
         // tige vue de face : profil en croix (+) — trois bandes longitudinales
         // (aileron horizontal face à nous, aileron vertical vu de côté en haut
@@ -9829,6 +10550,11 @@ fn draw_piece_3d(
 
     if kind == Kind::Gear {
         draw_gear_3d(painter, p, iso, c, s, piece_smooth(&p.piece_type));
+        return;
+    }
+
+    if is_connecteur_3651(&p.piece_type) {
+        draw_c3651_3d(painter, p, z0, color, iso, c, s);
         return;
     }
 

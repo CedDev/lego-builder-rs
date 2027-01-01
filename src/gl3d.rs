@@ -27,6 +27,9 @@ use crate::lego_builder::{
     WINCH_SLAB_H, WINCH_WALL_T, WINCH_WALL_TOP,
     PIN_AXLE_BORE_R, PIN_AXLE_LA, PIN_AXLE_SHAFT_R, PIN_AXLE_WA,
     PIN_BORE_R, PIN_HEAD_R, PIN_TIP_R, RACK_TOOTH_H, RACK_TOOTH_LEAN, RACK_TOOTH_T,
+    c3651_profil, is_connecteur_3651, C3651_AXE_Z, C3651_COLLIER_R, C3651_CORPS_H,
+    C3651_CROIX_LA, C3651_CROIX_WA, C3651_PIN_BAGUE_R, C3651_PIN_R, C3651_PIN_Y,
+    C3651_QUEUE_Y0, C3651_QUEUE_Y1, C3651_TENON_R,
 };
 use crate::{
     hex_to_color32, slope_corner_applicable, slope_corner_dims, slope_corner_hip, slope_drop,
@@ -831,6 +834,282 @@ fn add_gear(mb: &mut MeshBuilder, p: &Placement, n: i32, z0: f32, z1: f32, col: 
     }
 }
 
+/// Connecteur 3651 en GPU : révolution du manchon + cône + barillet autour
+/// de l'axe horizontal (y local, centré dans la largeur), face de bout avec
+/// croix sombre du trou d'axe, bloc arrière + queue arrondie, tenons dessus
+/// et dessous, trou à pin simulé par bague + disque sombre sur les faces ±x.
+fn add_c3651(mb: &mut MeshBuilder, p: &Placement, wl: i32, hl: i32, z0: f32, col: [f32; 3]) {
+    let map_pt = |lx: f32, ly: f32, z: f32| -> [f32; 3] {
+        let (bx, by) = slope_map(p.x, p.y, p.rot, wl, hl, lx, ly);
+        [bx, by, z]
+    };
+    let map_n = |nx: f32, ny: f32, nz: f32| -> [f32; 3] {
+        let (rx, ry) = rot_normal(p.rot, nx, ny);
+        [rx, ry, nz]
+    };
+    let zc = z0 + C3651_AXE_Z;
+    let lxc = 0.5;
+    let zb = z0 + C3651_CORPS_H;
+    let dark = [col[0] * 0.15, col[1] * 0.15, col[2] * 0.15];
+    let sombre = mul_col(col, 0.7);
+    const N: usize = 16;
+    let tau = std::f32::consts::TAU;
+    let surf = |t: f32, r: f32, th: f32| -> [f32; 3] {
+        map_pt(lxc + r * th.cos(), t, zc + (r / LAYER_IN_STUDS) * th.sin())
+    };
+    // ----- révolution manchon + cône + barillet -----
+    let prof = c3651_profil();
+    for win in prof.windows(2) {
+        let (t1, r1) = win[0];
+        let (t2, r2) = win[1];
+        let dr = (r2 - r1) / (t2 - t1).max(1e-6);
+        for i in 0..N {
+            let th0 = i as f32 / N as f32 * tau;
+            let th1 = (i + 1) as f32 / N as f32 * tau;
+            let thm = (th0 + th1) / 2.0;
+            let nx = thm.cos();
+            let ny = -dr;
+            let nz = thm.sin() / LAYER_IN_STUDS;
+            let nl = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-6);
+            let n = map_n(nx / nl, ny / nl, nz / nl);
+            let q = [
+                surf(t1, r1, th0),
+                surf(t1, r1, th1),
+                surf(t2, r2, th1),
+                surf(t2, r2, th0),
+            ];
+            mb.quad(q[0], q[1], q[2], q[3], n, col);
+            mb.quad(q[3], q[2], q[1], q[0], n, col); // enroulement inverse
+        }
+    }
+    // ----- face de bout (ly=0) : disque + croix sombre -----
+    {
+        let n = map_n(0.0, -1.0, 0.0);
+        let c3 = map_pt(lxc, 0.0, zc);
+        for i in 0..N {
+            let th0 = i as f32 / N as f32 * tau;
+            let th1 = (i + 1) as f32 / N as f32 * tau;
+            let a = map_pt(
+                lxc + C3651_COLLIER_R * th0.cos(),
+                0.0,
+                zc + (C3651_COLLIER_R / LAYER_IN_STUDS) * th0.sin(),
+            );
+            let b = map_pt(
+                lxc + C3651_COLLIER_R * th1.cos(),
+                0.0,
+                zc + (C3651_COLLIER_R / LAYER_IN_STUDS) * th1.sin(),
+            );
+            mb.tri(c3, a, b, n, col);
+            mb.tri(c3, b, a, n, col);
+        }
+        let cross = axle_cross(C3651_CROIX_WA, C3651_CROIX_LA);
+        let nc = cross.len();
+        let c3b = map_pt(lxc, -0.02, zc);
+        for i in 0..nc {
+            let (ax, ay) = cross[i];
+            let (bx, by) = cross[(i + 1) % nc];
+            let a = map_pt(lxc + ax, -0.02, zc + ay / LAYER_IN_STUDS);
+            let b = map_pt(lxc + bx, -0.02, zc + by / LAYER_IN_STUDS);
+            mb.tri(c3b, a, b, n, dark);
+            mb.tri(c3b, b, a, n, dark);
+        }
+    }
+    // ----- boîte locale (faces avec normale locale) -----
+    let mut boxf = |lx0: f32, lx1: f32, ly0: f32, ly1: f32, za: f32, zb2: f32, bottom: bool| {
+        let mut quad = |n: [f32; 3], q: [[f32; 3]; 4], colr: [f32; 3]| {
+            let nw = map_n(n[0], n[1], n[2]);
+            mb.quad(q[0], q[1], q[2], q[3], nw, colr);
+            mb.quad(q[3], q[2], q[1], q[0], nw, colr);
+        };
+        for (lx, nx) in [(lx0, -1.0f32), (lx1, 1.0f32)] {
+            quad(
+                [nx, 0.0, 0.0],
+                [
+                    map_pt(lx, ly0, za),
+                    map_pt(lx, ly1, za),
+                    map_pt(lx, ly1, zb2),
+                    map_pt(lx, ly0, zb2),
+                ],
+                col,
+            );
+        }
+        for (ly, ny) in [(ly0, -1.0f32), (ly1, 1.0f32)] {
+            quad(
+                [0.0, ny, 0.0],
+                [
+                    map_pt(lx0, ly, za),
+                    map_pt(lx1, ly, za),
+                    map_pt(lx1, ly, zb2),
+                    map_pt(lx0, ly, zb2),
+                ],
+                col,
+            );
+        }
+        quad(
+            [0.0, 0.0, 1.0],
+            [
+                map_pt(lx0, ly0, zb2),
+                map_pt(lx1, ly0, zb2),
+                map_pt(lx1, ly1, zb2),
+                map_pt(lx0, ly1, zb2),
+            ],
+            col,
+        );
+        if bottom {
+            quad(
+                [0.0, 0.0, -1.0],
+                [
+                    map_pt(lx0, ly0, za),
+                    map_pt(lx1, ly0, za),
+                    map_pt(lx1, ly1, za),
+                    map_pt(lx0, ly1, za),
+                ],
+                mul_col(col, 0.55),
+            );
+        }
+    };
+    // bloc arrière
+    boxf(0.0, 1.0, 1.2, C3651_QUEUE_Y0, z0, zb, false);
+    // queue : boîte réduite (sans face -y, contre le bloc)
+    let zq0 = z0 + 0.273;
+    let zq1 = z0 + 0.560;
+    {
+        let mut quad = |n: [f32; 3], q: [[f32; 3]; 4], colr: [f32; 3]| {
+            let nw = map_n(n[0], n[1], n[2]);
+            mb.quad(q[0], q[1], q[2], q[3], nw, colr);
+            mb.quad(q[3], q[2], q[1], q[0], nw, colr);
+        };
+        quad(
+            [0.0, 1.0, 0.0],
+            [
+                map_pt(0.0, C3651_QUEUE_Y1, zq0),
+                map_pt(1.0, C3651_QUEUE_Y1, zq0),
+                map_pt(1.0, C3651_QUEUE_Y1, zq1),
+                map_pt(0.0, C3651_QUEUE_Y1, zq1),
+            ],
+            col,
+        );
+        quad(
+            [0.0, 0.0, 1.0],
+            [
+                map_pt(0.0, C3651_QUEUE_Y0, zq1),
+                map_pt(1.0, C3651_QUEUE_Y0, zq1),
+                map_pt(1.0, C3651_QUEUE_Y1, zq1),
+                map_pt(0.0, C3651_QUEUE_Y1, zq1),
+            ],
+            col,
+        );
+        quad(
+            [0.0, 0.0, -1.0],
+            [
+                map_pt(0.0, C3651_QUEUE_Y0, zq0),
+                map_pt(1.0, C3651_QUEUE_Y0, zq0),
+                map_pt(1.0, C3651_QUEUE_Y1, zq0),
+                map_pt(0.0, C3651_QUEUE_Y1, zq0),
+            ],
+            mul_col(col, 0.55),
+        );
+        quad(
+            [0.0, 0.6, 0.8],
+            [
+                map_pt(0.0, C3651_QUEUE_Y0, zb),
+                map_pt(1.0, C3651_QUEUE_Y0, zb),
+                map_pt(1.0, C3651_QUEUE_Y1, zq1),
+                map_pt(0.0, C3651_QUEUE_Y1, zq1),
+            ],
+            col,
+        );
+        quad(
+            [0.0, 0.6, -0.8],
+            [
+                map_pt(0.0, C3651_QUEUE_Y0, z0),
+                map_pt(1.0, C3651_QUEUE_Y0, z0),
+                map_pt(1.0, C3651_QUEUE_Y1, zq0),
+                map_pt(0.0, C3651_QUEUE_Y1, zq0),
+            ],
+            col,
+        );
+        for (lx, nx) in [(0.0f32, -1.0f32), (1.0f32, 1.0f32)] {
+            quad(
+                [nx, 0.0, 0.0],
+                [
+                    map_pt(lx, C3651_QUEUE_Y0, z0),
+                    map_pt(lx, C3651_QUEUE_Y1, zq0),
+                    map_pt(lx, C3651_QUEUE_Y1, zq1),
+                    map_pt(lx, C3651_QUEUE_Y0, zb),
+                ],
+                col,
+            );
+        }
+    }
+    // ----- tenons dessus / dessous -----
+    const M: usize = 12;
+    for (z_a, z_b, cap_up) in [
+        (zb, zb + STUD_HEIGHT_LAYERS, true),
+        (z0 - STUD_HEIGHT_LAYERS, z0, false),
+    ] {
+        for i in 0..M {
+            let th0 = i as f32 / M as f32 * tau;
+            let th1 = (i + 1) as f32 / M as f32 * tau;
+            let thm = (th0 + th1) / 2.0;
+            let n = map_n(thm.cos(), thm.sin(), 0.0);
+            let pp = |th: f32, z: f32| {
+                map_pt(
+                    0.5 + C3651_TENON_R * th.cos(),
+                    C3651_PIN_Y + C3651_TENON_R * th.sin(),
+                    z,
+                )
+            };
+            let q = [pp(th0, z_a), pp(th1, z_a), pp(th1, z_b), pp(th0, z_b)];
+            mb.quad(q[0], q[1], q[2], q[3], n, col);
+            mb.quad(q[3], q[2], q[1], q[0], n, col);
+        }
+        let (z_cap, nz) = if cap_up { (z_b, 1.0f32) } else { (z_a, -1.0f32) };
+        let n = map_n(0.0, 0.0, nz);
+        let c3 = map_pt(0.5, C3651_PIN_Y, z_cap);
+        for i in 0..M {
+            let th0 = i as f32 / M as f32 * tau;
+            let th1 = (i + 1) as f32 / M as f32 * tau;
+            let a = map_pt(
+                0.5 + C3651_TENON_R * th0.cos(),
+                C3651_PIN_Y + C3651_TENON_R * th0.sin(),
+                z_cap,
+            );
+            let b = map_pt(
+                0.5 + C3651_TENON_R * th1.cos(),
+                C3651_PIN_Y + C3651_TENON_R * th1.sin(),
+                z_cap,
+            );
+            mb.tri(c3, a, b, n, col);
+            mb.tri(c3, b, a, n, col);
+        }
+    }
+    // ----- trou à pin : bague + disque sombre sur les faces ±x -----
+    for (lx, nx) in [(0.0f32, -1.0f32), (1.0f32, 1.0f32)] {
+        let n = map_n(nx, 0.0, 0.0);
+        let lx_d = lx + nx * 0.01;
+        let c3 = map_pt(lx_d, C3651_PIN_Y, zc);
+        let ring = |r: f32, i: usize| -> [f32; 3] {
+            let th = i as f32 / N as f32 * tau;
+            map_pt(
+                lx_d,
+                C3651_PIN_Y + r * th.cos(),
+                zc + (r / LAYER_IN_STUDS) * th.sin(),
+            )
+        };
+        for i in 0..N {
+            let a = ring(C3651_PIN_BAGUE_R, i);
+            let b = ring(C3651_PIN_BAGUE_R, i + 1);
+            mb.tri(c3, a, b, n, sombre);
+            mb.tri(c3, b, a, n, sombre);
+            let a2 = ring(C3651_PIN_R, i);
+            let b2 = ring(C3651_PIN_R, i + 1);
+            mb.tri(c3, a2, b2, n, dark);
+            mb.tri(c3, b2, a2, n, dark);
+        }
+    }
+}
+
 /// Tige Technic (Kind::Axle) en GPU : profil en croix (+) extrudé sur toute
 /// la longueur — les ailerons sont visibles tout le long comme sur un vrai
 /// axe Technic. Butée d'arrêt le cas échéant. Miroir de draw_axle_3d.
@@ -1423,7 +1702,13 @@ pub fn build_mesh(model: &[Placement]) -> Vec<f32> {
                 add_gear(&mut mb, p, w, z0, z1, col, smooth);
             }
             Kind::Axle => {
-                add_axle(&mut mb, p, z0, col);
+                if is_connecteur_3651(&p.piece_type) {
+                    if let Some(d) = piece_def(&p.piece_type) {
+                        add_c3651(&mut mb, p, d.w, d.h, z0, col);
+                    }
+                } else {
+                    add_axle(&mut mb, p, z0, col);
+                }
             }
             Kind::Headlight => {
                 // phare : boîte + trou traversant simulé par un disque sombre sur

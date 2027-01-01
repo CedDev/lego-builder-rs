@@ -1555,15 +1555,17 @@ impl LegoApp {
     /// Briques & Plaques, le mode brique/plaque décide du préfixe (et donc
     /// de la hauteur figée : 1 ou 1/3).
     fn current_prefix(&self) -> &'static str {
-        // variante « Pin connecteur » (3673) préservée en saisie libre :
-        // si le preset choisi est un connecteur, le préfixe le reste
-        if self.current_kind() == Kind::Pin
-            && PIECES
-                .get(self.piece_idx)
-                .map(|(n, _)| is_connecteur(n))
-                .unwrap_or(false)
-        {
-            return "Pin connecteur";
+        // variante « Pin connecteur » (3673) ou « Pin axe » (3749) préservée en
+        // saisie libre : si le preset choisi est de ce type, le préfixe le reste
+        if self.current_kind() == Kind::Pin {
+            if let Some((n, _)) = PIECES.get(self.piece_idx) {
+                if is_axle_pin(n) {
+                    return "Pin axe";
+                }
+                if is_connecteur(n) {
+                    return "Pin connecteur";
+                }
+            }
         }
         kind_prefix(self.current_kind())
     }
@@ -4730,6 +4732,92 @@ fn draw_piece_vue_complete(
             // convention que draw_pin_3d/draw_pin_2d — pour pouvoir coïncider
             // avec les trous Technic, qui sont entre les tenons
             let v_c = z2v(z0 + 0.5);
+            if is_axle_pin(&p.piece_type) {
+                // pin axe 3749 : moitié axe cruciforme + collerette +
+                // tige lisse avec trou borgne
+                let len = hl;
+                let half = len / 2.0;
+                let ct = PIN_AXLE_COLLAR_T.min(half * 0.5);
+                if long_y {
+                    // vue dans l'axe : extrémité proche (bout axe ou bout pin)
+                    let (hx, hy) = rot_map(p.rot, wl, hl, 0.0, 0.0);
+                    let (tx, ty) = rot_map(p.rot, wl, hl, 0.0, hl);
+                    let (hx, hy) = (p.x as f32 + hx, p.y as f32 + hy);
+                    let (tx, ty) = (p.x as f32 + tx, p.y as f32 + ty);
+                    let bout_axe_proche = match vue {
+                        VueOrtho::Face => hy < ty, // observateur −y
+                        VueOrtho::Gauche => hx < tx, // observateur −x
+                        VueOrtho::Droite => hx > tx, // observateur +x
+                    };
+                    let centre = egui::pos2(sx(w2u(0.0, 0.0)), sy(v_c));
+                    // collerette centrale (r=0,40) visible autour de l'embout
+                    painter.circle(centre, PIN_HEAD_R * cell, sombre, stylo);
+                    if bout_axe_proche {
+                        // bout axe : croix cruciforme pleine (éventail)
+                        let cross = axle_cross(PIN_AXLE_WA, PIN_AXLE_LA);
+                        let rim: Vec<Pos2> = cross
+                            .iter()
+                            .map(|(px, py)| {
+                                egui::pos2(centre.x + px * cell, centre.y - py * cell)
+                            })
+                            .collect();
+                        fill_star(painter, centre, &rim, clair);
+                        for w in rim.windows(2) {
+                            painter.line_segment([w[0], w[1]], stylo);
+                        }
+                        painter.line_segment([rim[rim.len() - 1], rim[0]], stylo);
+                    } else {
+                        // bout pin : disque de tige + trou borgne sombre
+                        painter.circle(centre, PIN_AXLE_SHAFT_R * cell, clair, stylo);
+                        painter.circle_filled(centre, PIN_AXLE_BORE_R * cell, trou);
+                    }
+                } else {
+                    // vue perpendiculaire : bandes le long de l'axe
+                    let u_of = |t: f32| w2u(0.0, t);
+                    // moitié axe : bande ±LA avec arêtes intérieures ±WA
+                    let r_axle =
+                        rect_uv(u_of(0.0), u_of(half), v_c - PIN_AXLE_LA, v_c + PIN_AXLE_LA);
+                    painter.rect_filled(r_axle, zero, couleur);
+                    painter.rect_stroke(r_axle, zero, stylo, egui::StrokeKind::Middle);
+                    for du in [-PIN_AXLE_WA, PIN_AXLE_WA] {
+                        painter.line_segment(
+                            [
+                                egui::pos2(sx(u_of(0.0)), sy(v_c + du)),
+                                egui::pos2(sx(u_of(half)), sy(v_c + du)),
+                            ],
+                            stylo_fin,
+                        );
+                    }
+                    // collerette centrale
+                    let r_col = rect_uv(
+                        u_of(half),
+                        u_of(half + ct),
+                        v_c - PIN_HEAD_R,
+                        v_c + PIN_HEAD_R,
+                    );
+                    painter.rect_filled(r_col, zero, clair);
+                    painter.rect_stroke(r_col, zero, stylo, egui::StrokeKind::Middle);
+                    // tige lisse
+                    let r_shaft = rect_uv(
+                        u_of(half + ct),
+                        u_of(len),
+                        v_c - PIN_AXLE_SHAFT_R,
+                        v_c + PIN_AXLE_SHAFT_R,
+                    );
+                    painter.rect_filled(r_shaft, zero, couleur);
+                    painter.rect_stroke(r_shaft, zero, stylo, egui::StrokeKind::Middle);
+                    // trou borgne caché : pointillés à ± rayon sur la tige
+                    for du in [-PIN_AXLE_BORE_R, PIN_AXLE_BORE_R] {
+                        ligne_pointillee(
+                            painter,
+                            egui::pos2(sx(u_of(half + ct)), sy(v_c + du)),
+                            egui::pos2(sx(u_of(len)), sy(v_c + du)),
+                            stylo_fin,
+                        );
+                    }
+                }
+                return;
+            }
             let connecteur = is_connecteur(&p.piece_type);
             if long_y {
                 // vue dans l'axe : disque de l'extrémité la plus proche
@@ -5802,6 +5890,46 @@ fn draw_pin_2d(
     let (ux, uy) = (dx / lpx, dy / lpx);
     let (vx, vy) = (-uy, ux);
     let dark = shade(color, -70); // contraste marqué pour lire le profil vu de dessus
+    if is_axle_pin(name) {
+        // pin axe 3749 vu de dessus : moitié axe cruciforme (3 bandes),
+        // collerette puis tige lisse (quads du profil) ; le trou borgne
+        // s'ouvre le long de l'axe → invisible de dessus
+        let half = hlf / 2.0;
+        let band = |t0: f32, t1: f32, u0: f32, u1: f32, col: Color32| {
+            let p1 = egui::pos2(pa.x + ux * t0 * cell, pa.y + uy * t0 * cell);
+            let p2 = egui::pos2(pa.x + ux * t1 * cell, pa.y + uy * t1 * cell);
+            let quad = [
+                rot(egui::pos2(p1.x + vx * u0 * cell, p1.y + vy * u0 * cell)),
+                rot(egui::pos2(p2.x + vx * u0 * cell, p2.y + vy * u0 * cell)),
+                rot(egui::pos2(p2.x + vx * u1 * cell, p2.y + vy * u1 * cell)),
+                rot(egui::pos2(p1.x + vx * u1 * cell, p1.y + vy * u1 * cell)),
+            ];
+            painter.add(egui::Shape::convex_polygon(quad.to_vec(), col, Stroke::NONE));
+        };
+        // moitié axe : ailerons latéraux sombres + bande centrale claire
+        band(0.0, half, -PIN_AXLE_LA, -PIN_AXLE_WA, shade(color, -30));
+        band(0.0, half, -PIN_AXLE_WA, PIN_AXLE_WA, shade(color, 14));
+        band(0.0, half, PIN_AXLE_WA, PIN_AXLE_LA, shade(color, -30));
+        // collerette + tige lisse
+        let prof = pin_profile_axle(hlf);
+        for win in prof.windows(2) {
+            let (t1, r1) = win[0];
+            let (t2, r2) = win[1];
+            let r = r1.max(r2);
+            band(t1, t2, -r, r, dark);
+        }
+        // arêtes longitudinales de la croix
+        let line = Stroke::new(1.0_f32, dark);
+        for u in [-PIN_AXLE_LA, -PIN_AXLE_WA, PIN_AXLE_WA, PIN_AXLE_LA] {
+            let p0 = egui::pos2(pa.x + vx * u * cell, pa.y + vy * u * cell);
+            let p1 = egui::pos2(
+                pa.x + ux * half * cell + vx * u * cell,
+                pa.y + uy * half * cell + vy * u * cell,
+            );
+            painter.line_segment([rot(p0), rot(p1)], line);
+        }
+        return;
+    }
     let prof = pin_profile_of(name, hlf);
     for win in prof.windows(2) {
         let (t1, r1) = win[0];
@@ -5817,6 +5945,183 @@ fn draw_pin_2d(
             rot(egui::pos2(p1.x - vx * r, p1.y - vy * r)),
         ];
         painter.add(egui::Shape::convex_polygon(quad.to_vec(), dark, Stroke::NONE));
+    }
+}
+
+/// Rendu 3D du pin axe 3749 (Kind::Pin, variante « Pin axe ») : moitié axe
+/// cruciforme (prisme de section axle_cross) + collerette et tige lisse
+/// (surfaces de révolution) + trou borgne sombre à l'embout pin. Faces
+/// triées en profondeur comme draw_pin_3d.
+#[allow(clippy::too_many_arguments)]
+fn draw_pin_axe_3d(
+    painter: &egui::Painter,
+    p: &Placement,
+    wl: i32,
+    hl: i32,
+    z0: f32,
+    color: Color32,
+    iso: &impl Fn(f32, f32, f32) -> Pos2,
+    c: f32,
+    s: f32,
+) {
+    let len = hl as f32;
+    let half = len / 2.0;
+    let lxc = 0.0;
+    let zc = z0 + 0.5;
+    let map3 = |lx: f32, ly: f32, z: f32| -> [f32; 3] {
+        let (bx, by) = slope_map(p.x, p.y, p.rot, wl, hl, lx, ly);
+        [bx, by, z]
+    };
+    let view = |nx: f32, ny: f32, nz: f32| -> f32 {
+        let (nx, ny) = rot_normal(p.rot, nx, ny);
+        let rnx = nx * c - ny * s;
+        let rny = nx * s + ny * c;
+        rnx + rny + VIEW_Z * nz
+    };
+    let (vx, vy) = (c + s, c - s);
+    let depth = |q: [f32; 3]| q[0] * vx + q[1] * vy + q[2] * VIEW_Z;
+    let face_col = |dot: f32| shade(color, (-18.0 + 22.0 * dot / 1.4142).round() as i32);
+    let surf = |t: f32, r: f32, th: f32| -> [f32; 3] {
+        map3(lxc + r * th.cos(), t, zc + (r / LAYER_IN_STUDS) * th.sin())
+    };
+    enum Face {
+        Quad([Pos2; 4], Color32),
+        Disc(Pos2, Vec<Pos2>, Color32),
+    }
+    let mut faces: Vec<(f32, Face)> = Vec::new();
+    const N: usize = 16;
+    let tau = std::f32::consts::TAU;
+    // ----- moitié axe cruciforme : prisme de section axle_cross -----
+    // point de la section : (px, py) croix → (x = lxc + px, z = zc + py/1,2)
+    let cpoint = |px: f32, py: f32, t: f32| -> [f32; 3] {
+        map3(lxc + px, t, zc + py / LAYER_IN_STUDS)
+    };
+    let cross = axle_cross(PIN_AXLE_WA, PIN_AXLE_LA);
+    let nc = cross.len();
+    for i in 0..nc {
+        let (ax, ay) = cross[i];
+        let (bx, by) = cross[(i + 1) % nc];
+        // normale sortante dans le plan (x, z) : perpendiculaire à l'arête,
+        // orientée à l'opposé du centre de la section
+        let (ex, ey) = (bx - ax, (by - ay) / LAYER_IN_STUDS);
+        let (mx, my) = ((ax + bx) / 2.0, (ay + by) / 2.0 / LAYER_IN_STUDS);
+        let (mut nx, mut nz) = (ey, -ex);
+        if nx * mx + nz * my < 0.0 {
+            nx = -nx;
+            nz = -nz;
+        }
+        let nl = (nx * nx + nz * nz).sqrt().max(1e-6);
+        let dot = view(nx / nl, 0.0, nz / nl);
+        if dot <= 0.0 {
+            continue;
+        }
+        let q = [
+            cpoint(ax, ay, 0.0),
+            cpoint(bx, by, 0.0),
+            cpoint(bx, by, half),
+            cpoint(ax, ay, half),
+        ];
+        let pts = q.map(|q| iso(q[0], q[1], q[2]));
+        let dep = q.iter().map(|q| depth(*q)).sum::<f32>() / 4.0;
+        faces.push((dep, Face::Quad(pts, face_col(dot))));
+    }
+    // calotte de bout de l'axe : croix pleine (éventail depuis le centre,
+    // la croix est étoilée par rapport à son centre), normale −y
+    {
+        let dot = view(0.0, -1.0, 0.0);
+        if dot > 0.0 {
+            let c3 = map3(lxc, 0.0, zc);
+            let ctr = iso(c3[0], c3[1], c3[2]);
+            let rim: Vec<Pos2> = cross
+                .iter()
+                .map(|(px, py)| {
+                    let m = cpoint(*px, *py, 0.0);
+                    iso(m[0], m[1], m[2])
+                })
+                .collect();
+            faces.push((depth(c3), Face::Disc(ctr, rim, face_col(dot))));
+        }
+    }
+    // ----- collerette + tige lisse : surfaces de révolution -----
+    let prof = pin_profile_axle(len);
+    for win in prof.windows(2) {
+        let (t1, r1) = win[0];
+        let (t2, r2) = win[1];
+        let dr = (r2 - r1) / (t2 - t1).max(1e-6);
+        for i in 0..N {
+            let th0 = i as f32 / N as f32 * tau;
+            let th1 = (i + 1) as f32 / N as f32 * tau;
+            let thm = (th0 + th1) / 2.0;
+            let nx = thm.cos();
+            let ny = -dr;
+            let nz = thm.sin() / LAYER_IN_STUDS;
+            let nl = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-6);
+            let dot = view(nx / nl, ny / nl, nz / nl);
+            if dot <= 0.0 {
+                continue;
+            }
+            let q = [
+                surf(t1, r1, th0),
+                surf(t1, r1, th1),
+                surf(t2, r2, th1),
+                surf(t2, r2, th0),
+            ];
+            let pts = q.map(|q| iso(q[0], q[1], q[2]));
+            let dep = q.iter().map(|q| depth(*q)).sum::<f32>() / 4.0;
+            faces.push((dep, Face::Quad(pts, face_col(dot))));
+        }
+    }
+    // calotte arrière de la collerette (disque r = PIN_HEAD_R, normale −y)
+    {
+        let dot = view(0.0, -1.0, 0.0);
+        if dot > 0.0 {
+            let c3 = map3(lxc, half, zc);
+            let ctr = iso(c3[0], c3[1], c3[2]);
+            let rim: Vec<Pos2> = (0..N)
+                .map(|i| {
+                    let th = i as f32 / N as f32 * tau;
+                    let m = surf(half, PIN_HEAD_R, th);
+                    iso(m[0], m[1], m[2])
+                })
+                .collect();
+            faces.push((depth(c3), Face::Disc(ctr, rim, face_col(dot))));
+        }
+    }
+    // calotte de bout de la tige : disque plein + alésage sombre par-dessus
+    // (même astuce que le connecteur : disque sombre légèrement plus proche
+    // pour passer par-dessus le disque de la calotte au tri en profondeur)
+    {
+        let dot = view(0.0, 1.0, 0.0);
+        if dot > 0.0 {
+            let c3 = map3(lxc, len, zc);
+            let ctr = iso(c3[0], c3[1], c3[2]);
+            let rim: Vec<Pos2> = (0..N)
+                .map(|i| {
+                    let th = i as f32 / N as f32 * tau;
+                    let m = surf(len, PIN_AXLE_SHAFT_R, th);
+                    iso(m[0], m[1], m[2])
+                })
+                .collect();
+            faces.push((depth(c3), Face::Disc(ctr, rim, face_col(dot))));
+            let rim_b: Vec<Pos2> = (0..N)
+                .map(|i| {
+                    let th = i as f32 / N as f32 * tau;
+                    let m = surf(len, PIN_AXLE_BORE_R, th);
+                    iso(m[0], m[1], m[2])
+                })
+                .collect();
+            faces.push((
+                depth(c3) + 0.01,
+                Face::Disc(ctr, rim_b, Color32::from_rgb(30, 30, 30)),
+            ));
+        }
+    }
+    faces.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+    for (_, f) in &faces {
+        match f {
+            Face::Quad(q, col) => fill_quad(painter, *q, *col),
+            Face::Disc(ctr, rim, col) => fill_star(painter, *ctr, rim, *col),
+        }
     }
 }
 
@@ -5836,6 +6141,10 @@ fn draw_pin_3d(
     c: f32,
     s: f32,
 ) {
+    if is_axle_pin(&p.piece_type) {
+        draw_pin_axe_3d(painter, p, wl, hl, z0, color, iso, c, s);
+        return;
+    }
     let len = hl as f32;
     // axe sur le bord local x=0 (coordonnée entière) : les trous Technic
     // étant entre les tenons (positions entières), l'axe du pin peut ainsi
@@ -6580,6 +6889,81 @@ fn draw_piece_front(painter: &egui::Painter, rect: egui::Rect, piece_type: &str,
         let cross = axle_cross(0.09, 0.30);
         let crim: Vec<Pos2> = cross.iter().map(|(lx, ly)| p_at(*lx, *ly)).collect();
         fill_star(painter, p_at(0.0, 0.0), &crim, dark);
+        return;
+    }
+
+    if def.kind == Kind::Pin && is_axle_pin(piece_type) {
+        // pin axe 3749 vu de côté : moitié axe cruciforme (bande + arêtes),
+        // collerette centrale, tige lisse, trou borgne en pointillés
+        let len = l; // longueur = grand côté (en pas)
+        let half = len / 2.0;
+        let ct = PIN_AXLE_COLLAR_T.min(half * 0.5);
+        let sc = ((rect.width() - 16.0) / len)
+            .min((rect.height() - 16.0) / (2.0 * PIN_HEAD_R))
+            .min(MAX_S)
+            .max(4.0);
+        let cx0 = rect.center().x - len * sc / 2.0;
+        let cy = rect.center().y;
+        let band = |t0: f32, t1: f32, r: f32, col: Color32| {
+            let quad = vec![
+                egui::pos2(cx0 + t0 * sc, cy - r * sc),
+                egui::pos2(cx0 + t1 * sc, cy - r * sc),
+                egui::pos2(cx0 + t1 * sc, cy + r * sc),
+                egui::pos2(cx0 + t0 * sc, cy + r * sc),
+            ];
+            painter.add(egui::Shape::convex_polygon(quad, col, Stroke::NONE));
+        };
+        band(0.0, half, PIN_AXLE_LA, col);
+        band(half, half + ct, PIN_HEAD_R, shade(col, 14));
+        band(half + ct, len, PIN_AXLE_SHAFT_R, col);
+        // contour supérieur/inférieur et arêtes de la croix
+        for r in [PIN_AXLE_LA, PIN_HEAD_R, PIN_AXLE_SHAFT_R] {
+            let (t0, t1) = if r == PIN_HEAD_R {
+                (half, half + ct)
+            } else if r == PIN_AXLE_LA {
+                (0.0, half)
+            } else {
+                (half + ct, len)
+            };
+            for sgn in [-1.0, 1.0] {
+                painter.line_segment(
+                    [
+                        egui::pos2(cx0 + t0 * sc, cy + sgn * r * sc),
+                        egui::pos2(cx0 + t1 * sc, cy + sgn * r * sc),
+                    ],
+                    edge_stroke,
+                );
+            }
+        }
+        for du in [-PIN_AXLE_WA, PIN_AXLE_WA] {
+            painter.line_segment(
+                [
+                    egui::pos2(cx0, cy + du * sc),
+                    egui::pos2(cx0 + half * sc, cy + du * sc),
+                ],
+                edge_stroke,
+            );
+        }
+        // bouts verticaux
+        for (t, r) in [(0.0, PIN_AXLE_LA), (half, PIN_HEAD_R), (half + ct, PIN_AXLE_SHAFT_R), (len, PIN_AXLE_SHAFT_R)] {
+            painter.line_segment(
+                [
+                    egui::pos2(cx0 + t * sc, cy - r * sc),
+                    egui::pos2(cx0 + t * sc, cy + r * sc),
+                ],
+                edge_stroke,
+            );
+        }
+        // trou borgne caché : pointillés à ± rayon sur la tige
+        let pointille = Stroke::new(1.0_f32, shade(col, -70));
+        for du in [-PIN_AXLE_BORE_R, PIN_AXLE_BORE_R] {
+            ligne_pointillee(
+                painter,
+                egui::pos2(cx0 + (half + ct) * sc, cy + du * sc),
+                egui::pos2(cx0 + len * sc, cy + du * sc),
+                pointille,
+            );
+        }
         return;
     }
 

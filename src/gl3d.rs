@@ -18,13 +18,14 @@ use glow::HasContext;
 
 use crate::lego_builder::{
     axle_cross, axle_spec, color_hex, gear_geom, gear_lightening_holes, gear_outline, hole_positions,
-    is_connecteur, is_tire, piece_def, piece_dims, piece_height_of, piece_smooth, pin_profile_of,
-    rack_teeth, slope_angle_of,
+    is_axle_pin, is_connecteur, is_tire, piece_def, piece_dims, piece_height_of, piece_smooth, pin_profile_of,
+    pin_profile_axle, rack_teeth, slope_angle_of,
     wheel_holes, norm_rot, rot_normal, wheel_outline, Kind, Placement, GRID_H, GRID_W, LAYER_IN_STUDS,
     DOOR_LINTEL_H, DOOR_PANEL_T, DOOR_POST_W,
     FENCE_BAR_T, FENCE_BAR_W, FENCE_POST_W, FENCE_RAIL_H,
     WINCH_AXLE_R, WINCH_AXLE_Z, WINCH_CRANK_Z, WINCH_FLANGE_R, WINCH_KNOB_R, WINCH_SIDE_MID_TOP,
     WINCH_SLAB_H, WINCH_WALL_T, WINCH_WALL_TOP,
+    PIN_AXLE_BORE_R, PIN_AXLE_LA, PIN_AXLE_SHAFT_R, PIN_AXLE_WA,
     PIN_BORE_R, PIN_HEAD_R, PIN_TIP_R, RACK_TOOTH_H, RACK_TOOTH_LEAN, RACK_TOOTH_T,
 };
 use crate::{
@@ -1072,6 +1073,10 @@ fn add_technic(mb: &mut MeshBuilder, p: &Placement, wl: i32, hl: i32, z0: f32, z
 /// avec le backface culling actif, exactement un des deux est dessiné —
 /// robustesse garantie quel que soit le sens de winding.
 fn add_pin(mb: &mut MeshBuilder, p: &Placement, wl: i32, hl: i32, z0: f32, col: [f32; 3]) {
+    if is_axle_pin(&p.piece_type) {
+        add_pin_axe(mb, p, wl, hl, z0, col);
+        return;
+    }
     let len = hl as f32;
     // axe sur le bord local x=0 (même convention que draw_pin_3d) : alignable
     // sur les trous Technic, qui sont entre les tenons (positions entières)
@@ -1150,6 +1155,128 @@ fn add_pin(mb: &mut MeshBuilder, p: &Placement, wl: i32, hl: i32, z0: f32, col: 
                 mb.tri(c3, a, b, n, col);
                 mb.tri(c3, b, a, n, col); // enroulement inverse
             }
+        }
+    }
+}
+
+/// Pin axe 3749 en GPU : moitié axe cruciforme (prisme de section
+/// axle_cross) + collerette et tige lisse (révolution) + trou borgne
+/// (anneau + disque sombre à l'embout, comme le connecteur). Mêmes volumes
+/// que draw_pin_axe_3d ; les deux enroulements sont émis (culling GPU).
+fn add_pin_axe(mb: &mut MeshBuilder, p: &Placement, wl: i32, hl: i32, z0: f32, col: [f32; 3]) {
+    let len = hl as f32;
+    let half = len / 2.0;
+    let lxc = 0.0;
+    let zc = z0 + 0.5;
+    let prot = p.rot;
+    let map_pt = |lx: f32, ly: f32, z: f32| -> [f32; 3] {
+        let (bx, by) = slope_map(p.x, p.y, prot, wl, hl, lx, ly);
+        [bx, by, z]
+    };
+    let map_n = |nx: f32, ny: f32, nz: f32| -> [f32; 3] {
+        let (rx, ry) = rot_normal(prot, nx, ny);
+        [rx, ry, nz]
+    };
+    let surf = |t: f32, r: f32, th: f32| -> [f32; 3] {
+        map_pt(lxc + r * th.cos(), t, zc + (r / LAYER_IN_STUDS) * th.sin())
+    };
+    let cpoint = |px: f32, py: f32, t: f32| -> [f32; 3] {
+        map_pt(lxc + px, t, zc + py / LAYER_IN_STUDS)
+    };
+    const N: usize = 16;
+    let tau = std::f32::consts::TAU;
+    let dark = [col[0] * 0.15, col[1] * 0.15, col[2] * 0.15];
+    // ----- moitié axe cruciforme -----
+    let cross = axle_cross(PIN_AXLE_WA, PIN_AXLE_LA);
+    let nc = cross.len();
+    for i in 0..nc {
+        let (ax, ay) = cross[i];
+        let (bx, by) = cross[(i + 1) % nc];
+        let (ex, ey) = (bx - ax, (by - ay) / LAYER_IN_STUDS);
+        let (mx, my) = ((ax + bx) / 2.0, (ay + by) / 2.0 / LAYER_IN_STUDS);
+        let (mut nx, mut nz) = (ey, -ex);
+        if nx * mx + nz * my < 0.0 {
+            nx = -nx;
+            nz = -nz;
+        }
+        let nl = (nx * nx + nz * nz).sqrt().max(1e-6);
+        let n = map_n(nx / nl, 0.0, nz / nl);
+        let q = [
+            cpoint(ax, ay, 0.0),
+            cpoint(bx, by, 0.0),
+            cpoint(bx, by, half),
+            cpoint(ax, ay, half),
+        ];
+        mb.quad(q[0], q[1], q[2], q[3], n, col);
+        mb.quad(q[3], q[2], q[1], q[0], n, col); // enroulement inverse
+    }
+    // calotte de bout de l'axe (croix pleine, éventail depuis le centre)
+    {
+        let n = map_n(0.0, -1.0, 0.0);
+        let c3 = map_pt(lxc, 0.0, zc);
+        for i in 0..nc {
+            let (ax, ay) = cross[i];
+            let (bx, by) = cross[(i + 1) % nc];
+            let a = cpoint(ax, ay, 0.0);
+            let b = cpoint(bx, by, 0.0);
+            mb.tri(c3, a, b, n, col);
+            mb.tri(c3, b, a, n, col); // enroulement inverse
+        }
+    }
+    // ----- collerette + tige lisse : révolution -----
+    let prof = pin_profile_axle(len);
+    for win in prof.windows(2) {
+        let (t1, r1) = win[0];
+        let (t2, r2) = win[1];
+        let dr = (r2 - r1) / (t2 - t1).max(1e-6);
+        for i in 0..N {
+            let th0 = i as f32 / N as f32 * tau;
+            let th1 = (i + 1) as f32 / N as f32 * tau;
+            let thm = (th0 + th1) / 2.0;
+            let nx = thm.cos();
+            let ny = -dr;
+            let nz = thm.sin() / LAYER_IN_STUDS;
+            let nl = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-6);
+            let n = map_n(nx / nl, ny / nl, nz / nl);
+            let q = [
+                surf(t1, r1, th0),
+                surf(t1, r1, th1),
+                surf(t2, r2, th1),
+                surf(t2, r2, th0),
+            ];
+            mb.quad(q[0], q[1], q[2], q[3], n, col);
+            mb.quad(q[3], q[2], q[1], q[0], n, col); // enroulement inverse
+        }
+    }
+    // calotte arrière de la collerette (disque r = PIN_HEAD_R, normale −y)
+    {
+        let n = map_n(0.0, -1.0, 0.0);
+        let c3 = map_pt(lxc, half, zc);
+        for i in 0..N {
+            let th0 = i as f32 / N as f32 * tau;
+            let th1 = (i + 1) as f32 / N as f32 * tau;
+            let a = surf(half, PIN_HEAD_R, th0);
+            let b = surf(half, PIN_HEAD_R, th1);
+            mb.tri(c3, a, b, n, col);
+            mb.tri(c3, b, a, n, col);
+        }
+    }
+    // calotte de bout de la tige : anneau (alésage..tige) + disque sombre
+    // de l'alésage dans le même plan (régions complémentaires)
+    {
+        let n = map_n(0.0, 1.0, 0.0);
+        let c3 = map_pt(lxc, len, zc);
+        for i in 0..N {
+            let th0 = i as f32 / N as f32 * tau;
+            let th1 = (i + 1) as f32 / N as f32 * tau;
+            let a0 = surf(len, PIN_AXLE_BORE_R, th0);
+            let a1 = surf(len, PIN_AXLE_BORE_R, th1);
+            let b0 = surf(len, PIN_AXLE_SHAFT_R, th0);
+            let b1 = surf(len, PIN_AXLE_SHAFT_R, th1);
+            mb.quad(a0, a1, b1, b0, n, col);
+            mb.quad(b0, b1, a1, a0, n, col); // enroulement inverse
+            mb.tri(c3, a0, a1, n, dark);
+            mb.tri(c3, a1, a0, n, dark); // enroulement inverse
         }
     }
 }

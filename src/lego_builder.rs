@@ -255,6 +255,9 @@ pub const PIECES: &[(&str, PieceDef)] = &[
     // connecteur double embout type 3673 : collerette centrale qui se coince
     // entre deux pièces, embouts creux à lèvres de retenue (lie deux pièces)
     ("Pin connecteur 1x2", PieceDef { w: 1, h: 2, kind: Kind::Pin, smooth: true, stud_holes: false }),
+    // pin axe 3749 : demi-axe cruciforme 1 tenon + collerette centrale +
+    // demi-pin lisse avec trou rond borgne — 2 tenons de long au total
+    ("Pin axe 1x2", PieceDef { w: 1, h: 2, kind: Kind::Pin, smooth: true, stud_holes: false }),
     // support de volet 3581 : colonne 1x1 de 2 briques avec plots de clips
     // sur la face +x (reçoit le volet 2x2 3582) — catégorie Fenêtres
     ("Support volet 1x1", PieceDef { w: 1, h: 1, kind: Kind::ShutterHolder, smooth: false, stud_holes: false }),
@@ -476,7 +479,7 @@ fn parse_piece_name(name: &str) -> Option<PieceDef> {
         "Technic" | "Technic Bar" => Kind::Technic,
         "Engrenage" => Kind::Gear,
         "Crémaillière" => Kind::Rack,
-        "Pin" | "Pin à friction" | "Pin connecteur" => Kind::Pin,
+        "Pin" | "Pin à friction" | "Pin connecteur" | "Pin axe" => Kind::Pin,
         "Axe" | "Axe Technic" | "Connecteur" | "Connecteur Technic" | "Bague" | "Bague Technic" => {
             Kind::Axle
         }
@@ -816,6 +819,43 @@ pub fn pin_profile(len: f32) -> Vec<(f32, f32)> {
 /// pièces, deux tiges symétriques à lèvres de retenue, embouts creux.
 pub fn is_connecteur(name: &str) -> bool {
     name.starts_with("Pin connecteur")
+}
+
+/// Vrai pour un pin axe type 3749 (nom commençant par « Pin axe ») :
+/// demi-axe cruciforme + collerette centrale + demi-pin lisse avec trou
+/// rond borgne (modèle LDraw 3749.dat / connect8.dat).
+pub fn is_axle_pin(name: &str) -> bool {
+    name.starts_with("Pin axe")
+}
+
+/// Demi-envergure de la croix d'axe du pin axe 3749 (studs) : ⌀ 0,6 stud
+/// (4,8 mm) comme un axe Technic standard.
+pub const PIN_AXLE_LA: f32 = 0.30;
+/// Demi-épaisseur d'un bras de la croix (studs).
+pub const PIN_AXLE_WA: f32 = 0.114;
+/// Rayon de la tige lisse du pin axe (studs) : ⌀ 0,6 (4,8 mm).
+pub const PIN_AXLE_SHAFT_R: f32 = 0.30;
+/// Rayon du trou rond borgne du pin axe (studs) : ⌀ 0,4 (3,2 mm).
+pub const PIN_AXLE_BORE_R: f32 = 0.20;
+/// Épaisseur de la collerette centrale du pin axe (studs) : 2 LDU = 0,1.
+pub const PIN_AXLE_COLLAR_T: f32 = 0.10;
+
+/// Profil de révolution de la partie pin du pin axe 3749 (collerette +
+/// tige lisse), en positions axiales absolues t ∈ [0, len] : la moitié
+/// axe cruciforme occupe t ∈ [0, len/2], la collerette t ∈ [len/2,
+/// len/2 + 0,1] (rayon PIN_HEAD_R), la tige lisse le reste (rayon
+/// PIN_AXLE_SHAFT_R). Le trou borgne (rayon PIN_AXLE_BORE_R) s'ouvre à
+/// t = len et descend jusqu'au dos de la collerette — géré à part par
+/// les renderers (calotte annulaire + alésage sombre).
+pub fn pin_profile_axle(len: f32) -> Vec<(f32, f32)> {
+    let half = len / 2.0;
+    let ct = PIN_AXLE_COLLAR_T.min(half * 0.5);
+    vec![
+        (half, PIN_HEAD_R),
+        (half + ct, PIN_HEAD_R),
+        (half + ct, PIN_AXLE_SHAFT_R),
+        (len, PIN_AXLE_SHAFT_R),
+    ]
 }
 
 /// Rayon de l'alésage des embouts du connecteur (studs) : ⌀0,38 (3 mm).
@@ -2512,6 +2552,27 @@ mod tests {
         // aiguillage du profil selon la variante
         assert_eq!(pin_profile_of("Pin connecteur 1x2", 2.0), prof);
         assert_eq!(pin_profile_of("Pin à friction 1x2", 2.0), pin_profile(2.0));
+    }
+
+    #[test]
+    fn test_pin_axe_3749() {
+        // variante détectée par le préfixe du nom
+        assert!(is_axle_pin("Pin axe 1x2"));
+        assert!(!is_axle_pin("Pin à friction 1x2"));
+        assert!(!is_axle_pin("Pin connecteur 1x2"));
+        // preset et parsing
+        assert_eq!(piece_dims("Pin axe 1x2", 0), (1, 2, Kind::Pin));
+        assert_eq!(piece_dims("Pin axe 1x2", 90), (2, 1, Kind::Pin));
+        assert!(piece_def("Pin axe 1x2").is_some());
+        // profil de la partie pin : collerette à mi-longueur puis tige lisse
+        let prof = pin_profile_axle(2.0);
+        assert_eq!(prof.first().unwrap(), &(1.0, PIN_HEAD_R)); // dos de collerette
+        assert_eq!(prof[1], (1.0 + PIN_AXLE_COLLAR_T, PIN_HEAD_R));
+        assert_eq!(prof[2], (1.0 + PIN_AXLE_COLLAR_T, PIN_AXLE_SHAFT_R));
+        assert_eq!(prof.last().unwrap(), &(2.0, PIN_AXLE_SHAFT_R)); // bout lisse
+        // la croix d'axe et le trou borgne ont leurs rayons dédiés
+        assert!(PIN_AXLE_LA > PIN_AXLE_SHAFT_R - 1e-6); // croix ⌀0,6
+        assert!(PIN_AXLE_BORE_R < PIN_AXLE_SHAFT_R); // trou dans la tige
     }
 
     #[test]

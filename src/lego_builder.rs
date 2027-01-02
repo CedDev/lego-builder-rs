@@ -587,8 +587,10 @@ fn parse_piece_name(name: &str) -> Option<PieceDef> {
     if prefix == "Plaque clip" && (w, h) != (1, 1) {
         return None;
     }
-    // plaque Technic 32001 : géométrie dédiée, taille figée 2x6
-    if prefix == "Plaque Technic" && (w, h) != (2, 6) {
+    // plaque Technic 32001 et variantes 2xN : géométrie dédiée, largeur
+    // figée à 2 (trous verticaux sur la ligne médiane entre les tenons),
+    // longueur libre
+    if prefix == "Plaque Technic" && w != 2 {
         return None;
     }
     // bague à collerettes 3713 : géométrie dédiée, taille figée 1x1
@@ -1091,14 +1093,15 @@ pub fn is_plaque_clip(name: &str) -> bool {
     name.starts_with("Plaque clip")
 }
 
-/// Plaque Technic 32001 « Technic Plate 2x6 with 5 Holes » : plaque 2x6
-/// percée de 5 trous VERTICAUX traversants ⌀ 4,8 mm (r = 0,3 stud)
-/// situés entre les tenons, sur la ligne médiane, aux frontières des
-/// colonnes (géométrie décodée de LDraw 32001.dat, vérifiée par
-/// rasterisation numérique) ; chaque trou est renforcé dessous par un
-/// tube (couronne r = 0,3..0,4 stud sur la moitié basse de la plaque,
-/// dans la cavité du dessous). Repère local : x∈[0,2] (largeur),
-/// y∈[0,6] (longueur), trous en (1,0 ; k) pour k = 1..5.
+/// Plaque Technic 32001 « Technic Plate 2x6 with 5 Holes » et variantes
+/// 2xN (32002 2x8, 32003 2x10…) : plaque de largeur 2 percée de trous
+/// VERTICAUX traversants ⌀ 4,8 mm (r = 0,3 stud) situés entre les
+/// tenons, sur la ligne médiane, aux frontières des colonnes (géométrie
+/// décodée de LDraw 32001.dat, vérifiée par rasterisation numérique) ;
+/// chaque trou est renforcé dessous par un tube (couronne r = 0,3..0,4
+/// stud sur la moitié basse de la plaque, dans la cavité du dessous).
+/// Repère local : x∈[0,2] (largeur), y∈[0,h] (longueur), trous en
+/// (1,0 ; k) pour k = 1..h-1.
 pub fn is_plaque_technic(name: &str) -> bool {
     name.starts_with("Plaque Technic")
 }
@@ -3214,13 +3217,20 @@ mod tests {
         assert_eq!(piece_dims("Plaque Technic 2x6", 90), (6, 2, Kind::Plate));
         assert!(piece_def("Plaque Technic 2x6").is_some());
         assert!(parse_piece_name("Plaque Technic 2x6").is_some());
-        assert!(parse_piece_name("Plaque Technic 2x4").is_none());
+        // variantes 2xN : longueur libre, largeur figée à 2
+        assert_eq!(piece_dims("Plaque Technic 2x8", 0), (2, 8, Kind::Plate));
+        assert_eq!(piece_dims("Plaque Technic 2x4", 0), (2, 4, Kind::Plate));
+        assert!(parse_piece_name("Plaque Technic 3x6").is_none());
         assert!(parse_piece_name("Plaque Technic 6x2").is_none());
+        // variante lisse combinable : « Plaque Technic lisse 2x6 »
+        let d = piece_def("Plaque Technic lisse 2x6").expect("lisse technic");
+        assert!(d.smooth && d.kind == Kind::Plate && (d.w, d.h) == (2, 6));
         // hauteur de plaque et tenons présents
         assert!((piece_height_of("Plaque Technic 2x6") - 1.0 / 3.0).abs() < 1e-6);
         // 5 trous aux frontières de colonnes (1..5), rayon 0,3 stud
         let trous = pt_trous(6);
         assert_eq!(trous, vec![1.0, 2.0, 3.0, 4.0, 5.0]);
+        assert_eq!(pt_trous(8).len(), 7); // variante 2x8 : 7 trous
         assert!((PT_TROU_R - 0.3).abs() < 1e-6);
         assert!((PT_TUBE_R - 0.4).abs() < 1e-6);
     }

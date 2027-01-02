@@ -1067,6 +1067,7 @@ fn draw_piece_preview(
             Color32::from_rgb(30, 30, 30),
             PT_TUBE_R * scale,
             Stroke::new(1.0_f32, Color32::from_black_alpha(120)),
+            !smooth,
         );
         return;
     }
@@ -1559,6 +1560,9 @@ struct LegoApp {
     plate_mode: bool,
     /// Variante lisse (sans tenons) de la pièce courante (plaques uniquement).
     lisse: bool,
+    /// Variante « Technic » (trous verticaux entre les tenons) de la plaque
+    /// courante : largeur bloquée à 2, longueur libre (plaques 2xN type 32001).
+    technic: bool,
     /// Variante « 2 trous » (un trou sous chaque tenon) — Technic Bar uniquement.
     trous2: bool,
     color_idx: usize,
@@ -1632,6 +1636,7 @@ impl LegoApp {
             custom_inv: false,
             plate_mode: false,
             lisse: false,
+            technic: false,
             trous2: false,
             color_idx: 0, // Rouge
             rot: 0,
@@ -1718,6 +1723,11 @@ impl LegoApp {
                 }
             }
         }
+        // variante « Plaque Technic » préservée en saisie libre (case
+        // « Technic ») : trous verticaux entre les tenons, largeur 2
+        if self.current_kind() == Kind::Plate && self.technic {
+            return "Plaque Technic";
+        }
         kind_prefix(self.current_kind())
     }
 
@@ -1739,6 +1749,14 @@ impl LegoApp {
                 apply_category_rules(self.current_kind(), self.custom_w, self.custom_h);
             // variante lisse : « Plaque lisse 3x5 », « Plaque ronde lisse 2x2 »…
             let ck = self.current_kind();
+            // variante « Technic » : plaque percée de trous verticaux entre
+            // les tenons — largeur bloquée à 2 (plaques Technic réelles 2xN),
+            // longueur libre
+            let (w, h) = if self.technic && ck == Kind::Plate {
+                (2, h)
+            } else {
+                (w, h)
+            };
             if ck == Kind::Gear {
                 // engrenage : nom par nombre de dents (emprise carrée = dents/8)
                 return format!("Engrenage {} dents", w * 8);
@@ -2265,18 +2283,26 @@ impl LegoApp {
                     Stroke::new(1.0_f32, Color32::from_black_alpha(80)),
                 );
             } else if is_plaque_technic(&p.piece_type) {
-                // plaque Technic 32001 vue de dessus : emprise 2x6,
-                // 12 tenons, 5 trous traversants (fond sombre) entre les
+                // plaque Technic (32001 et variantes 2xN) vue de dessus :
+                // emprise, tenons, trous traversants (fond sombre) entre les
                 // tenons sur la ligne médiane + tubes cachés en pointillés
+                let d = piece_def(&p.piece_type).unwrap_or(PieceDef {
+                    w: 2,
+                    h: 6,
+                    kind: Kind::Plate,
+                    smooth: false,
+                    stud_holes: false,
+                });
+                let (wl, hl) = (d.w as f32, d.h as f32);
                 let pt = |lx: f32, ly: f32| {
-                    let (bx, by) = slope_map(p.x, p.y, p.rot, 2, 6, lx, ly);
+                    let (bx, by) = slope_map(p.x, p.y, p.rot, d.w, d.h, lx, ly);
                     rotate_pt(origin + egui::vec2(bx * cell, by * cell), center, ang)
                 };
                 draw_pt_dessus(
                     &painter,
                     &pt,
-                    2.0,
-                    6.0,
+                    wl,
+                    hl,
                     color,
                     piece_stroke,
                     stud_r,
@@ -2286,6 +2312,7 @@ impl LegoApp {
                     Color32::from_rgb(30, 30, 30),
                     PT_TUBE_R * cell,
                     Stroke::new(1.0_f32, Color32::from_black_alpha(120)),
+                    !d.smooth,
                 );
             } else if is_plaque_bisautee(&p.piece_type) {
                 // plaque biseautée 2450 vue de dessus : pentagone + 6 tenons
@@ -4774,7 +4801,7 @@ fn draw_vue_dessus_piece(
             // travers) + tubes de renfort cachés en pointillés
             draw_pt_dessus(
                 &painter, &local, wl, hl, remplir, stylo, stud_r, remplir, stylo_fin,
-                PT_TROU_R * cell, fond, PT_TUBE_R * cell, stylo_fin,
+                PT_TROU_R * cell, fond, PT_TUBE_R * cell, stylo_fin, !piece_smooth(piece_name),
             );
         }
         Kind::Plate if is_plaque_bisautee(piece_name) => {
@@ -7540,8 +7567,8 @@ fn emprise_clip_pc(rot: i32, wl: f32, hl: f32) -> (f32, f32, f32, f32) {
 /// fond arrondi ouverte à l'extrémité). Remplissage par tranches
 /// verticales (la fente traversante reste vide) et contour en polyligne.
 /// `pt` mappe le repère local (tourné) vers l'écran.
-/// Vue de dessus de la plaque Technic 32001 : emprise 2x6, 12 tenons
-/// aux centres des cases, 5 trous verticaux traversants (cercles
+/// Vue de dessus d'une plaque Technic (32001 et variantes 2xN) :
+/// emprise, tenons aux centres des cases, trous verticaux traversants (cercles
 /// remplis — on voit le fond au travers) aux frontières de colonnes sur
 /// la ligne médiane, et couronnes en pointillés des tubes de renfort
 /// cachés dessous (r = 0,4 stud). `pt` mappe le repère local (tourné)
@@ -7560,19 +7587,22 @@ fn draw_pt_dessus(
     trou_fill: Color32,
     tube_r: f32,
     pointille: Stroke,
+    tenons: bool,
 ) {
     // emprise
     let quad: Vec<Pos2> = vec![pt(0.0, 0.0), pt(w, 0.0), pt(w, h), pt(0.0, h)];
     painter.add(egui::Shape::convex_polygon(quad, couleur, stylo));
-    // tenons aux centres des cases
-    let mut cx = 0.0;
-    while cx < w {
-        let mut cy = 0.0;
-        while cy < h {
-            painter.circle(pt(cx + 0.5, cy + 0.5), stud_r, stud_fill, stud_stroke);
-            cy += 1.0;
+    // tenons aux centres des cases (sauf variante lisse)
+    if tenons {
+        let mut cx = 0.0;
+        while cx < w {
+            let mut cy = 0.0;
+            while cy < h {
+                painter.circle(pt(cx + 0.5, cy + 0.5), stud_r, stud_fill, stud_stroke);
+                cy += 1.0;
+            }
+            cx += 1.0;
         }
-        cx += 1.0;
     }
     // trous traversants + tubes de renfort cachés (pointillés)
     for k in pt_trous(h as i32) {
@@ -10118,11 +10148,13 @@ fn draw_piece_front(painter: &egui::Painter, rect: egui::Rect, piece_type: &str,
     }
 
     if is_plaque_technic(piece_type) {
-        // plaque Technic 32001 vue de face (rot 0, côté long de 6
-        // tenons) : corps, rangée de tenons dessus, 5 trous verticaux
+        // plaque Technic (32001 et variantes 2xN) vue de face (rot 0,
+        // côté long) : corps, rangée de tenons dessus, trous verticaux
         // traversants cachés en pointillés aux frontières de colonnes
+        let (wl, hl) = (def.w as f32, def.h as f32);
+        let l = wl.max(hl);
         let v_top = PLATE_H; // 0,4 stud
-        let sc = ((rect.width() - 16.0) / 6.4)
+        let sc = ((rect.width() - 16.0) / (l + 0.4))
             .min((rect.height() - 16.0) / 0.9)
             .min(MAX_S)
             .max(4.0);
@@ -10130,25 +10162,29 @@ fn draw_piece_front(painter: &egui::Painter, rect: egui::Rect, piece_type: &str,
         let y_base = rect.center().y + 0.31 * sc;
         let p_at = |u: f32, v: f32| egui::pos2(ccx + u * sc, y_base - v * sc);
         // corps
-        let r = egui::Rect::from_min_max(p_at(-3.0, v_top), p_at(3.0, 0.0));
+        let r = egui::Rect::from_min_max(p_at(-l / 2.0, v_top), p_at(l / 2.0, 0.0));
         painter.rect_filled(r, zero, col);
         painter.rect_stroke(r, zero, edge_stroke, egui::StrokeKind::Middle);
-        // trous cachés (pointillés) aux frontières de colonnes
-        for k in 1..6 {
-            for du in [-PT_TROU_R, PT_TROU_R] {
-                let u = k as f32 - 3.0 + du;
-                ligne_pointillee(painter, p_at(u, 0.0), p_at(u, v_top), edge_stroke);
+        // trous cachés (pointillés) le long de l'axe long (y local)
+        if hl >= wl {
+            for k in 1..def.h {
+                for du in [-PT_TROU_R, PT_TROU_R] {
+                    let u = k as f32 - hl / 2.0 + du;
+                    ligne_pointillee(painter, p_at(u, 0.0), p_at(u, v_top), edge_stroke);
+                }
             }
         }
         // rangée de tenons
-        for i in 0..6 {
-            let uc = i as f32 - 2.5;
-            let rt = egui::Rect::from_min_max(
-                p_at(uc - STUD_RADIUS_STUDS, v_top + STUD_H),
-                p_at(uc + STUD_RADIUS_STUDS, v_top),
-            );
-            painter.rect_filled(rt, zero, shade(col, 35));
-            painter.rect_stroke(rt, zero, edge_stroke, egui::StrokeKind::Middle);
+        if studs {
+            for i in 0..l as i32 {
+                let uc = i as f32 + 0.5 - l / 2.0;
+                let rt = egui::Rect::from_min_max(
+                    p_at(uc - STUD_RADIUS_STUDS, v_top + STUD_H),
+                    p_at(uc + STUD_RADIUS_STUDS, v_top),
+                );
+                painter.rect_filled(rt, zero, shade(col, 35));
+                painter.rect_stroke(rt, zero, edge_stroke, egui::StrokeKind::Middle);
+            }
         }
         return;
     }
@@ -10601,6 +10637,7 @@ impl eframe::App for LegoApp {
                             if !indices.contains(&self.piece_idx) {
                                 self.piece_idx = indices[0];
                                 self.lisse = PIECES[self.piece_idx].1.smooth;
+                                self.technic = is_plaque_technic(PIECES[self.piece_idx].0);
                                 self.trous2 = PIECES[self.piece_idx].1.stud_holes;
                                 self.plate_mode = matches!(
                                     PIECES[self.piece_idx].1.kind,
@@ -10634,7 +10671,16 @@ impl eframe::App for LegoApp {
                             let rules = category_rules(self.current_kind());
                             ui.horizontal(|ui| {
                                 ui.label("Largeur");
-                                if let Some(lw) = rules.lock_width {
+                                // largeur bloquée par les règles de catégorie
+                                // ou par la variante « Technic » (plaques 2xN)
+                                let lock_w = rules.lock_width.or(if self.technic
+                                    && self.current_kind() == Kind::Plate
+                                {
+                                    Some(2)
+                                } else {
+                                    None
+                                });
+                                if let Some(lw) = lock_w {
                                     self.custom_w = lw;
                                     ui.add_enabled(
                                         false,
@@ -10798,6 +10844,41 @@ impl eframe::App for LegoApp {
                                             d.w == w && d.h == h && d.kind == k && d.smooth == self.lisse
                                         }) {
                                             self.piece_idx = i;
+                                            self.technic = is_plaque_technic(PIECES[i].0);
+                                        }
+                                    }
+                                });
+                            }
+                            // option « Technic » (trous verticaux entre les
+                            // tenons) pour les plaques : largeur bloquée à 2,
+                            // longueur libre (variantes 2xN type 32001)
+                            if ck == Kind::Plate {
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .checkbox(&mut self.technic, "🔧 Technic (trous verticaux)")
+                                        .changed()
+                                    {
+                                        if !self.custom_active {
+                                            // basculer vers la variante Technic /
+                                            // ordinaire du preset courant ; à
+                                            // défaut passer en taille libre
+                                            let (w, h, k) =
+                                                piece_dims(&PIECES[self.piece_idx].0, 0);
+                                            if let Some(i) = PIECES.iter().position(|(n, d)| {
+                                                d.w == w
+                                                    && d.h == h
+                                                    && d.kind == k
+                                                    && is_plaque_technic(n) == self.technic
+                                                    && d.smooth == self.lisse
+                                            }) {
+                                                self.piece_idx = i;
+                                            } else {
+                                                self.custom_w = if self.technic { 2 } else { w };
+                                                self.custom_h = h;
+                                                self.custom_active = true;
+                                            }
+                                        } else if self.technic {
+                                            self.custom_w = 2;
                                         }
                                     }
                                 });
@@ -11123,6 +11204,7 @@ impl eframe::App for LegoApp {
                 self.piece_idx = i;
                 self.plate_mode = matches!(PIECES[i].1.kind, Kind::Plate | Kind::RoundPlate);
                 self.lisse = PIECES[i].1.smooth;
+                self.technic = is_plaque_technic(PIECES[i].0);
                 self.trous2 = PIECES[i].1.stud_holes;
                 self.custom_inv = PIECES[i].1.kind == Kind::SlopeInv;
                 // hauteur du preset (suffixe « h<N> » ou défaut du type) pour

@@ -177,10 +177,10 @@ fn stock_cat(kind: Kind) -> Kind {
 
 fn category_label(kind: Kind) -> &'static str {
     match kind {
-        Kind::Brick => "Briques & Plaques",
-        Kind::Plate => "Plaques",
-        Kind::Round => "Ronds & Plaques rondes",
-        Kind::RoundPlate => "Plaques rondes",
+        Kind::Brick => "Briques & Plates",
+        Kind::Plate => "Plates",
+        Kind::Round => "Ronds & Round plates",
+        Kind::RoundPlate => "Round plates",
         Kind::Slope => "🔺 Slope",
         Kind::Headlight => "Spéciales",
         Kind::Technic => "Technic Bar",
@@ -196,7 +196,7 @@ fn category_label(kind: Kind) -> &'static str {
         Kind::ShutterHolder => "🪟 Fenêtres",
         Kind::Fence => "✨ Spéciales",
         Kind::Winch => "✨ Spéciales",
-        Kind::PlateHole => "Briques & Plaques",
+        Kind::PlateHole => "Briques & Plates",
     }
 }
 
@@ -999,6 +999,24 @@ fn draw_piece_preview(
     if kind == Kind::Rack {
         // crémaillière vue de dessus : barre + dents traversantes
         draw_rack_2d(ui.painter(), pr.min.x, pr.min.y, dw, dh, scale, color, rect.center(), 0.0, rot);
+        return;
+    }
+    if is_plaque_bisautee(name) {
+        // plaque biseautée 2450 : aperçu de dessus (pentagone + 6 tenons)
+        let pt = |lx: f32, ly: f32| {
+            let (bx, by) = rot_map(rot, w as f32, h as f32, lx, ly);
+            egui::pos2(pr.min.x + bx * scale, pr.min.y + by * scale)
+        };
+        draw_pb_dessus(
+            ui.painter(),
+            &pt,
+            color,
+            stroke,
+            Stroke::new(1.0_f32, bl(BL_BLACK)),
+            STUD_RADIUS_STUDS * scale,
+            shade(color, 10),
+            Stroke::new(1.0_f32, Color32::from_black_alpha(80)),
+        );
         return;
     }
     if is_pente_double(name) {
@@ -2110,7 +2128,23 @@ impl LegoApp {
             };
             let x0 = origin.x + p.x as f32 * cell;
             let y0 = origin.y + p.y as f32 * cell;
-            if is_pente_double(&p.piece_type) {
+            if is_plaque_bisautee(&p.piece_type) {
+                // plaque biseautée 2450 vue de dessus : pentagone + 6 tenons
+                let pt = |lx: f32, ly: f32| {
+                    let (bx, by) = slope_map(p.x, p.y, p.rot, 3, 3, lx, ly);
+                    rotate_pt(origin + egui::vec2(bx * cell, by * cell), center, ang)
+                };
+                draw_pb_dessus(
+                    &painter,
+                    &pt,
+                    color,
+                    piece_stroke,
+                    Stroke::new(1.0_f32, bl(BL_BLACK)),
+                    stud_r,
+                    shade(color, 10),
+                    Stroke::new(1.0_f32, Color32::from_black_alpha(80)),
+                );
+            } else if is_pente_double(&p.piece_type) {
                 // pente double 3300 vue de dessus : deux versants projetés
                 // en deux teintes + ligne de faîtage (aucun tenon)
                 let d = piece_def(&p.piece_type).expect("pièce inconnue");
@@ -3857,6 +3891,25 @@ fn winch_tenons_u(p: &Placement, vue: VueOrtho) -> Vec<f32> {
     us
 }
 
+/// Centres u des tenons de la plaque biseautée 2450 (6 tenons), projetés
+/// dans la vue et dédoublonnés (plusieurs tenons se projettent au même u).
+fn pb_tenons_u(p: &Placement, vue: VueOrtho) -> Vec<f32> {
+    let mut us: Vec<f32> = Vec::new();
+    for &(lx, ly) in PB_TENONS.iter() {
+        let (bx, by) = rot_map(p.rot, 3.0, 3.0, lx, ly);
+        let (wx, wy) = (p.x as f32 + bx, p.y as f32 + by);
+        let u = match vue {
+            VueOrtho::Face => wx,
+            VueOrtho::Gauche => -wy,
+            VueOrtho::Droite => wy,
+        };
+        if !us.iter().any(|&v| (v - u).abs() < 0.01) {
+            us.push(u);
+        }
+    }
+    us
+}
+
 fn projeter_pieces(model: &[Placement], vue: VueOrtho) -> Vec<PieceProj> {
     let mut liste = Vec::new();
     for (idx, p) in model.iter().enumerate() {
@@ -3930,6 +3983,8 @@ fn projeter_pieces(model: &[Placement], vue: VueOrtho) -> Vec<PieceProj> {
             plate_hole_tenons_u(p, vue)
         } else if kind == Kind::Winch && avec_tenons {
             winch_tenons_u(p, vue)
+        } else if is_plaque_bisautee(&p.piece_type) && avec_tenons {
+            pb_tenons_u(p, vue)
         } else {
             tenons
         };
@@ -4448,6 +4503,11 @@ fn draw_vue_dessus_piece(
                 stylo,
                 stylo_fin,
             );
+        }
+        Kind::Plate if is_plaque_bisautee(piece_name) => {
+            // plaque biseautée 2450 vue de dessus (dessin technique) :
+            // pentagone + arête de coupe + 6 tenons
+            draw_pb_dessus(&painter, &local, remplir, stylo, stylo_fin, stud_r, remplir, stylo_fin);
         }
         Kind::Slope | Kind::SlopeInv if is_pente_double(piece_name) => {
             // pente double 3300 vue de dessus (dessin technique) : deux
@@ -5786,6 +5846,49 @@ fn draw_piece_vue_complete(
                 contour_plot(r, plein);
             }
         }
+        Kind::Plate if is_plaque_bisautee(&p.piece_type) => {
+            // plaque biseautée 2450 : faces latérales visibles selon
+            // l'observateur (analyse dans le repère local, rot multiple de
+            // 90° — l'observateur reste aligné sur un axe local). La
+            // silhouette projetée est toujours le rectangle plein (le
+            // pentagone convexe couvre toute la bande) ; seules les faces
+            // visibles et leurs arêtes changent.
+            let obs_local = match vue {
+                VueOrtho::Face => rot_normal(-p.rot, 0.0, -1.0),
+                VueOrtho::Gauche => rot_normal(-p.rot, -1.0, 0.0),
+                VueOrtho::Droite => rot_normal(-p.rot, 1.0, 0.0),
+            };
+            let faces: [((f32, f32), [(f32, f32); 2]); 5] = [
+                ((0.0, -1.0), [(0.0, 0.0), (1.0, 0.0)]), // avant (y=0)
+                ((0.7071, -0.7071), [(1.0, 0.0), (3.0, 2.0)]), // coupe 45°
+                ((1.0, 0.0), [(3.0, 2.0), (3.0, 3.0)]), // droite (x=3)
+                ((0.0, 1.0), [(3.0, 3.0), (0.0, 3.0)]), // arrière (y=3)
+                ((-1.0, 0.0), [(0.0, 3.0), (0.0, 0.0)]), // gauche (x=0)
+            ];
+            for (nrm, coins) in faces {
+                let dot = nrm.0 * obs_local.0 + nrm.1 * obs_local.1;
+                if dot <= 0.01 {
+                    continue;
+                }
+                let r = rect_uv(
+                    w2u(coins[0].0, coins[0].1),
+                    w2u(coins[1].0, coins[1].1),
+                    z2v(z0),
+                    z2v(z1),
+                );
+                let fill = if dot > 0.99 { couleur } else { shade(couleur, -14) };
+                painter.rect_filled(r, zero, fill);
+                painter.rect_stroke(r, zero, stylo, egui::StrokeKind::Middle);
+            }
+            // silhouette renforcée comme les autres pièces
+            let silhouette = rect_uv(proj.u0, proj.u1, z2v(z0), z2v(z1));
+            painter.rect_stroke(
+                silhouette,
+                zero,
+                Stroke::new(1.5_f32, encre),
+                egui::StrokeKind::Middle,
+            );
+        }
         _ => {}
     }
 }
@@ -6802,6 +6905,108 @@ fn draw_pdouble_3d(
             Face3d::Quad(q, col) => fill_quad(painter, *q, *col),
             Face3d::Disc(ctr, rim, col) => fill_star(painter, *ctr, rim, *col),
         }
+    }
+}
+
+
+// ===== Plaque biseautée 2450 « Wedge Plate 3x3 Cut Corner » =====
+
+/// Vue de dessus de la plaque biseautée 2450 : contour pentagonal (coin
+/// local (3,0) coupé en diagonale de (1,0) à (3,2)), arête de coupe marquée
+/// et 6 tenons. `pt` projette (lx, ly) local -> écran.
+fn draw_pb_dessus(
+    painter: &egui::Painter,
+    pt: &impl Fn(f32, f32) -> Pos2,
+    couleur: Color32,
+    stylo: Stroke,
+    stylo_fin: Stroke,
+    stud_r: f32,
+    stud_fill: Color32,
+    stud_stroke: Stroke,
+) {
+    let contour: Vec<Pos2> = PB_CONTOUR.iter().map(|&(lx, ly)| pt(lx, ly)).collect();
+    painter.add(egui::Shape::convex_polygon(contour, couleur, stylo));
+    // arête de la coupe (diagonale) bien marquée
+    painter.line_segment([pt(1.0, 0.0), pt(3.0, 2.0)], stylo_fin);
+    for &(lx, ly) in PB_TENONS.iter() {
+        painter.circle(pt(lx, ly), stud_r, stud_fill, stud_stroke);
+    }
+}
+
+/// Rendu 3D (painter iso) de la plaque biseautée 2450 : prisme pentagonal
+/// + 6 tenons, faces latérales triées en profondeur (dessus toujours
+/// visible depuis au-dessus, dessous jamais visible).
+fn draw_pb_3d(
+    painter: &egui::Painter,
+    p: &Placement,
+    z0: f32,
+    color: Color32,
+    iso: &impl Fn(f32, f32, f32) -> Pos2,
+    c: f32,
+    s: f32,
+) {
+    let z1 = z0 + piece_height_of(&p.piece_type);
+    let map3 = |lx: f32, ly: f32, z: f32| -> [f32; 3] {
+        let (bx, by) = slope_map(p.x, p.y, p.rot, 3, 3, lx, ly);
+        [bx, by, z]
+    };
+    let view = |nx: f32, ny: f32, nz: f32| -> f32 {
+        let (nx, ny) = rot_normal(p.rot, nx, ny);
+        let rnx = nx * c - ny * s;
+        let rny = nx * s + ny * c;
+        rnx + rny + VIEW_Z * nz
+    };
+    let (vx, vy) = (c + s, c - s);
+    let depth = |q: [f32; 3]| q[0] * vx + q[1] * vy + q[2] * VIEW_Z;
+    let face_col = |dot: f32| shade(color, (-18.0 + 22.0 * dot / 1.4142).round() as i32);
+    let mut faces: Vec<(f32, Face3d)> = Vec::new();
+    let n = PB_CONTOUR.len();
+    // faces latérales : normale sortante de chaque arête du contour
+    for i in 0..n {
+        let (x1, y1) = PB_CONTOUR[i];
+        let (x2, y2) = PB_CONTOUR[(i + 1) % n];
+        let (dx, dy) = (x2 - x1, y2 - y1);
+        let dl = (dx * dx + dy * dy).sqrt().max(1e-6);
+        let dot = view(dy / dl, -dx / dl, 0.0);
+        if dot <= 0.0 {
+            continue;
+        }
+        let q = [
+            map3(x1, y1, z0),
+            map3(x2, y2, z0),
+            map3(x2, y2, z1),
+            map3(x1, y1, z1),
+        ];
+        let pts = q.map(|q| iso(q[0], q[1], q[2]));
+        let dep = q.iter().map(|q| depth(*q)).sum::<f32>() / 4.0;
+        faces.push((dep, Face3d::Quad(pts, face_col(dot))));
+    }
+    // dessus pentagonal (éventail depuis le centroïde)
+    {
+        let dot = view(0.0, 0.0, 1.0);
+        let cx = PB_CONTOUR.iter().map(|c| c.0).sum::<f32>() / n as f32;
+        let cy = PB_CONTOUR.iter().map(|c| c.1).sum::<f32>() / n as f32;
+        let w = map3(cx, cy, z1);
+        let rim: Vec<Pos2> = PB_CONTOUR
+            .iter()
+            .map(|&(lx, ly)| {
+                let q = map3(lx, ly, z1);
+                iso(q[0], q[1], q[2])
+            })
+            .collect();
+        faces.push((depth(w), Face3d::Disc(iso(w[0], w[1], w[2]), rim, face_col(dot))));
+    }
+    faces.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+    for (_, f) in &faces {
+        match f {
+            Face3d::Quad(q, col) => fill_quad(painter, *q, *col),
+            Face3d::Disc(ctr, rim, col) => fill_star(painter, *ctr, rim, *col),
+        }
+    }
+    // 6 tenons par-dessus tout (rien ne les masque depuis au-dessus)
+    for &(lx, ly) in PB_TENONS.iter() {
+        let (bx, by) = slope_map(p.x, p.y, p.rot, 3, 3, lx, ly);
+        draw_stud_3d(painter, iso, bx, by, z1, color, c, s, false);
     }
 }
 
@@ -7975,6 +8180,34 @@ fn draw_piece_front(painter: &egui::Painter, rect: egui::Rect, piece_type: &str,
         return;
     }
 
+    if is_plaque_bisautee(piece_type) {
+        // plaque biseautée 2450 vue de face (rot 0) : silhouette 3 tenons
+        // de large — face avant (x∈[0,1]) puis face de coupe 45° (x∈[1,3])
+        // plus sombre — et 3 tenons projetés sur le dessus
+        let v_top = PLATE_HEIGHT * LAYER_IN_STUDS; // 0,4 stud
+        let sc = ((rect.width() - 16.0) / 3.4)
+            .min((rect.height() - 16.0) / 1.0)
+            .min(MAX_S)
+            .max(4.0);
+        let ccx = rect.center().x;
+        let y_base = rect.center().y + 0.31 * sc;
+        let p_at = |u: f32, v: f32| egui::pos2(ccx + u * sc, y_base - v * sc);
+        for (u0, u1, fill) in [(-1.5, -0.5, col), (-0.5, 1.5, shade(col, -14))] {
+            let r = egui::Rect::from_min_max(p_at(u0, v_top), p_at(u1, 0.0));
+            painter.rect_filled(r, zero, fill);
+            painter.rect_stroke(r, zero, edge_stroke, egui::StrokeKind::Middle);
+        }
+        for uc in [-1.0, 0.0, 1.0] {
+            let r = egui::Rect::from_min_max(
+                p_at(uc - STUD_RADIUS_STUDS, v_top + 0.225),
+                p_at(uc + STUD_RADIUS_STUDS, v_top),
+            );
+            painter.rect_filled(r, zero, shade(col, 14));
+            painter.rect_stroke(r, zero, edge_stroke, egui::StrokeKind::Middle);
+        }
+        return;
+    }
+
     if is_pente_double(piece_type) {
         // pente double 3300 vue de face : pignon (dalle + triangle jusqu'au
         // faîtage) — unités en studs comme le reste de la carte
@@ -9072,8 +9305,8 @@ impl eframe::App for LegoApp {
                             ui.add_space(4.0);
                             ui.label(egui::RichText::new("CATÉGORIE").strong().small());
                             ui.horizontal_wrapped(|ui| {
-                                ui.selectable_value(&mut self.category, Kind::Brick, "▣ Briques & Plaques");
-                                ui.selectable_value(&mut self.category, Kind::Round, "○ Ronds & Plaques rondes");
+                                ui.selectable_value(&mut self.category, Kind::Brick, "▣ Briques & Plates");
+                                ui.selectable_value(&mut self.category, Kind::Round, "○ Ronds & Round plates");
                                 ui.selectable_value(&mut self.category, Kind::Slope, "🔺 Slope");
                                 ui.selectable_value(&mut self.category, Kind::Headlight, "✨ Spéciales");
                                 ui.selectable_value(&mut self.category, Kind::Technic, "🔧 Technic Bar");
@@ -10867,6 +11100,11 @@ fn draw_piece_3d(
 
     if is_pente_double(&p.piece_type) {
         draw_pdouble_3d(painter, p, z0, color, iso, c, s);
+        return;
+    }
+
+    if is_plaque_bisautee(&p.piece_type) {
+        draw_pb_3d(painter, p, z0, color, iso, c, s);
         return;
     }
 

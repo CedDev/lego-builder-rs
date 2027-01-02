@@ -27,7 +27,7 @@ use crate::lego_builder::{
     WINCH_SLAB_H, WINCH_WALL_T, WINCH_WALL_TOP,
     PIN_AXLE_BORE_R, PIN_AXLE_LA, PIN_AXLE_SHAFT_R, PIN_AXLE_WA,
     PIN_BORE_R, PIN_HEAD_R, PIN_TIP_R, RACK_TOOTH_H, RACK_TOOTH_LEAN, RACK_TOOTH_T,
-    is_pente_double, PENTE_DOUBLE_DALLE, PENTE_DOUBLE_H,
+    is_pente_double, is_plaque_bisautee, PB_CONTOUR, PB_TENONS, PENTE_DOUBLE_DALLE, PENTE_DOUBLE_H,
     c3651_profil, is_connecteur_3651, C3651_AXE_Z, C3651_COLLIER_R, C3651_CORPS_H,
     C3651_CROIX_LA, C3651_CROIX_WA, C3651_PIN_BAGUE_R, C3651_PIN_R, C3651_PIN_Y,
     C3651_QUEUE_Y0, C3651_QUEUE_Y1, C3651_TENON_R,
@@ -839,6 +839,57 @@ fn add_gear(mb: &mut MeshBuilder, p: &Placement, n: i32, z0: f32, z1: f32, col: 
 /// de l'axe horizontal (y local, centré dans la largeur), face de bout avec
 /// croix sombre du trou d'axe, bloc arrière + queue arrondie, tenons dessus
 /// et dessous, trou à pin simulé par bague + disque sombre sur les faces ±x.
+/// Plaque biseautée 2450 « Wedge Plate 3x3 Cut Corner » : prisme
+/// pentagonal (coin local (3,0) coupé en diagonale de (1,0) à (3,2),
+/// hauteur 1/3 de brique) + 6 tenons.
+fn add_pb(mb: &mut MeshBuilder, p: &Placement, wl: i32, hl: i32, z0: f32, z1: f32, col: [f32; 3]) {
+    let map_pt = |lx: f32, ly: f32, z: f32| -> [f32; 3] {
+        let (bx, by) = slope_map(p.x, p.y, p.rot, wl, hl, lx, ly);
+        [bx, by, z]
+    };
+    let map_n = |nx: f32, ny: f32, nz: f32| -> [f32; 3] {
+        let (rx, ry) = rot_normal(p.rot, nx, ny);
+        [rx, ry, nz]
+    };
+    let n = PB_CONTOUR.len();
+    // faces latérales : normale sortante de chaque arête du contour
+    for i in 0..n {
+        let (x1, y1) = PB_CONTOUR[i];
+        let (x2, y2) = PB_CONTOUR[(i + 1) % n];
+        let (dx, dy) = (x2 - x1, y2 - y1);
+        let dl = (dx * dx + dy * dy).sqrt().max(1e-6);
+        let nrm = map_n(dy / dl, -dx / dl, 0.0);
+        let q = [
+            map_pt(x1, y1, z0),
+            map_pt(x2, y2, z0),
+            map_pt(x2, y2, z1),
+            map_pt(x1, y1, z1),
+        ];
+        mb.quad(q[0], q[1], q[2], q[3], nrm, col);
+        mb.quad(q[3], q[2], q[1], q[0], nrm, col); // enroulement inverse
+    }
+    // dessus pentagonal + dessous (éventails depuis le centroïde)
+    let cx = PB_CONTOUR.iter().map(|c| c.0).sum::<f32>() / n as f32;
+    let cy = PB_CONTOUR.iter().map(|c| c.1).sum::<f32>() / n as f32;
+    for (z, nz, colf) in [(z1, 1.0, col), (z0, -1.0, mul_col(col, 0.55))] {
+        let nrm = map_n(0.0, 0.0, nz);
+        let c3 = map_pt(cx, cy, z);
+        for i in 0..n {
+            let (x1, y1) = PB_CONTOUR[i];
+            let (x2, y2) = PB_CONTOUR[(i + 1) % n];
+            let a = map_pt(x1, y1, z);
+            let b = map_pt(x2, y2, z);
+            mb.tri(c3, a, b, nrm, colf);
+            mb.tri(c3, b, a, nrm, colf); // enroulement inverse
+        }
+    }
+    // 6 tenons
+    for &(lx, ly) in PB_TENONS.iter() {
+        let (bx, by) = slope_map(p.x, p.y, p.rot, wl, hl, lx, ly);
+        add_stud(mb, bx, by, z1, col);
+    }
+}
+
 /// Pente double 3300 « Slope 33 2x2 Double » : dalle pleine 2x2 (1/6 de
 /// brique) + toit en pignon — deux versants rejoignant une arête de faîtage
 /// selon x à mi-profondeur, pignons triangulaires aux bouts x=0 et x=wl.
@@ -1721,6 +1772,13 @@ pub fn build_mesh(model: &[Placement]) -> Vec<f32> {
         let col = rgb(color_hex(&p.color));
         let (x, y) = (p.x as f32, p.y as f32);
         let (wf, hf) = (w as f32, h as f32);
+        if is_plaque_bisautee(&p.piece_type) {
+            // plaque biseautée 2450 : prisme pentagonal + 6 tenons
+            if let Some(d) = piece_def(&p.piece_type) {
+                add_pb(&mut mb, p, d.w, d.h, z0, z1, col);
+            }
+            continue;
+        }
         match kind {
             Kind::Round | Kind::RoundPlate => {
                 let cx = x + wf / 2.0;

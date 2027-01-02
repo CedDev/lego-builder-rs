@@ -279,6 +279,7 @@ pub const PIECES: &[(&str, PieceDef)] = &[
     // centre), 7/12 de brique de haut au total — catégorie Slope (taille
     // figée 2x2)
     ("Pente double 2x2", PieceDef { w: 2, h: 2, kind: Kind::Slope, smooth: false, stud_holes: false }),
+    ("Plaque biseautée 3x3", PieceDef { w: 3, h: 3, kind: Kind::Plate, smooth: false, stud_holes: false }),
 ];
 
 pub fn color_hex(name: &str) -> &'static str {
@@ -490,7 +491,7 @@ fn parse_piece_name(name: &str) -> Option<PieceDef> {
     };
     let kind = match prefix {
         "Brique" => Kind::Brick,
-        "Plaque" => Kind::Plate,
+        "Plaque" | "Plaque biseautée" => Kind::Plate,
         "Rond" => Kind::Round,
         "Plaque ronde" => Kind::RoundPlate,
         "Pente" | "Sloped Brick" | "Pente double" => Kind::Slope,
@@ -526,6 +527,10 @@ fn parse_piece_name(name: &str) -> Option<PieceDef> {
     }
     // pente double 3300 : géométrie dédiée, taille figée 2x2
     if prefix == "Pente double" && (w, h) != (2, 2) {
+        return None;
+    }
+    // plaque biseautée 2450 : géométrie dédiée, taille figée 3x3
+    if prefix == "Plaque biseautée" && (w, h) != (3, 3) {
         return None;
     }
     // arche : 2 briques de haut à partir de 6 studs de long (3307/3308)
@@ -910,6 +915,35 @@ pub fn c3651_profil() -> Vec<(f32, f32)> {
 pub fn is_pente_double(name: &str) -> bool {
     name.starts_with("Pente double")
 }
+
+/// Plaque biseautée 2450 « Wedge Plate 3x3 Cut Corner » : plaque 3x3 dont
+/// le coin local (x=3, y=0) est coupé par une diagonale de (1,0) à (3,2)
+/// (décodé de ldraw/parts/2450.dat : corps 8 LDU = 1/3 de brique, 6 tenons).
+pub fn is_plaque_bisautee(name: &str) -> bool {
+    name.starts_with("Plaque biseautée")
+}
+
+/// Contour local de la plaque biseautée 2450 (sens anti-horaire, aire
+/// positive) : le coin (3,0) est remplacé par l'arête diagonale (1,0)-(3,2).
+pub const PB_CONTOUR: [(f32, f32); 5] = [
+    (0.0, 0.0),
+    (1.0, 0.0),
+    (3.0, 2.0),
+    (3.0, 3.0),
+    (0.0, 3.0),
+];
+
+/// Centres des 6 tenons de la plaque biseautée 2450 : les cases dont le
+/// centre reste sous la diagonale y = x - 1 (les 3 cases du coin coupé
+/// n'en portent pas, confirmées par le décodage LDraw).
+pub const PB_TENONS: [(f32, f32); 6] = [
+    (0.5, 0.5),
+    (0.5, 1.5),
+    (0.5, 2.5),
+    (1.5, 1.5),
+    (1.5, 2.5),
+    (2.5, 2.5),
+];
 
 /// Hauteur totale de la pente double 3300 (14 LDU = 7/12 de brique).
 pub const PENTE_DOUBLE_H: f32 = 7.0 / 12.0;
@@ -2706,6 +2740,37 @@ mod tests {
         // hauteur : 14 LDU = 7/12 de brique (pas 1 brique comme les pentes)
         assert!((piece_height_of("Pente double 2x2") - 7.0 / 12.0).abs() < 1e-6);
         assert!(PENTE_DOUBLE_DALLE < PENTE_DOUBLE_H);
+    }
+
+    #[test]
+    fn test_plaque_bisautee_2450() {
+        // variante détectée par le préfixe du nom
+        assert!(is_plaque_bisautee("Plaque biseautée 3x3"));
+        assert!(!is_plaque_bisautee("Plaque 2x2"));
+        assert!(!is_plaque_bisautee("Plaque ronde 2x2"));
+        // preset et parsing (taille figée 3x3)
+        assert_eq!(piece_dims("Plaque biseautée 3x3", 0), (3, 3, Kind::Plate));
+        assert_eq!(piece_dims("Plaque biseautée 3x3", 90), (3, 3, Kind::Plate));
+        assert!(piece_def("Plaque biseautée 3x3").is_some());
+        assert!(parse_piece_name("Plaque biseautée 3x3").is_some());
+        assert!(parse_piece_name("Plaque biseautée 2x2").is_none());
+        assert!(parse_piece_name("Plaque biseautée 3x4").is_none());
+        // hauteur de plaque (1/3 de brique) et tenons présents
+        assert!((piece_height_of("Plaque biseautée 3x3") - 1.0 / 3.0).abs() < 1e-6);
+        // géométrie : contour pentagonal convexe, 6 tenons sous la diagonale
+        assert_eq!(PB_CONTOUR.len(), 5);
+        assert_eq!(PB_TENONS.len(), 6);
+        for &(lx, ly) in PB_TENONS.iter() {
+            assert!(ly > lx - 1.0, "tenon hors pièce : ({lx}, {ly})");
+        }
+        // aire du contour = 9 - 2 = 7 studs² (coin coupé = triangle 2x2/2)
+        let mut aire = 0.0;
+        for i in 0..PB_CONTOUR.len() {
+            let (x1, y1) = PB_CONTOUR[i];
+            let (x2, y2) = PB_CONTOUR[(i + 1) % PB_CONTOUR.len()];
+            aire += x1 * y2 - x2 * y1;
+        }
+        assert!((aire / 2.0 - 7.0).abs() < 1e-6);
     }
 
     #[test]

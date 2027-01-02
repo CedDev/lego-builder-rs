@@ -27,7 +27,7 @@ use crate::lego_builder::{
     WINCH_SLAB_H, WINCH_WALL_T, WINCH_WALL_TOP,
     PIN_AXLE_BORE_R, PIN_AXLE_LA, PIN_AXLE_SHAFT_R, PIN_AXLE_WA,
     PIN_BORE_R, PIN_HEAD_R, PIN_TIP_R, RACK_TOOTH_H, RACK_TOOTH_LEAN, RACK_TOOTH_T,
-    is_pente_double, is_plaque_bisautee, is_plaque_clip, is_plaque_jumper, pc_tranches, PB_CONTOUR, PB_TENONS, PJ_TENON,
+    is_pente_double, is_bague_collerettes, is_plaque_bisautee, is_plaque_clip, is_plaque_jumper, pc_tranches, BC_PROFIL, BC_TROU_R, PB_CONTOUR, PB_TENONS, PJ_TENON,
     PJ_TROU_R, PENTE_DOUBLE_DALLE, PENTE_DOUBLE_H,
     c3651_profil, is_connecteur_3651, C3651_AXE_Z, C3651_COLLIER_R, C3651_CORPS_H,
     C3651_CROIX_LA, C3651_CROIX_WA, C3651_PIN_BAGUE_R, C3651_PIN_R, C3651_PIN_Y,
@@ -1337,6 +1337,92 @@ fn add_axle(mb: &mut MeshBuilder, p: &Placement, z0: f32, col: [f32; 3]) {
     }
 }
 
+/// Bague à collerettes 3713 en GPU : tube de révolution — surface
+/// extérieure étagée (collerettes ⌀ 0,9 aux bouts, chanfreins, corps
+/// ⌀ 0,7), surface intérieure du trou traversant ⌀ 0,6 (normales vers
+/// l'axe) et couronnes d'extrémité. Miroir de draw_bc_3d. L'axe suit la
+/// rotation (1x1 : piece_dims ne bascule pas, on déduit de rot).
+fn add_bc(mb: &mut MeshBuilder, p: &Placement, z0: f32, col: [f32; 3]) {
+    let r_max = 0.45f32;
+    let zs = 1.0 / LAYER_IN_STUDS;
+    let cz = z0 + r_max * zs; // la bague repose sur z0
+    let horizontal = matches!(norm_rot(p.rot), 0 | 180);
+    let (cp, t0, t1) = if horizontal {
+        (p.y as f32 + 0.5, p.x as f32, p.x as f32 + 1.0)
+    } else {
+        (p.x as f32 + 0.5, p.y as f32, p.y as f32 + 1.0)
+    };
+    let map = |a: f32, b: f32, t: f32| -> [f32; 3] {
+        if horizontal {
+            [t, cp + a, cz + b * zs]
+        } else {
+            [cp + a, t, cz + b * zs]
+        }
+    };
+    let nmap = |na: f32, nb: f32, nt: f32| -> [f32; 3] {
+        if horizontal {
+            [nt, na, nb]
+        } else {
+            [na, nt, nb]
+        }
+    };
+    const N: usize = 16;
+    let tau = std::f32::consts::TAU;
+    let t_of = |f: f32| t0 + (t1 - t0) * f;
+    // surface extérieure étagée (normales radiales sortantes)
+    for w in BC_PROFIL.windows(2) {
+        let (f0, r0) = w[0];
+        let (f1, r1) = w[1];
+        let (ta, tb) = (t_of(f0), t_of(f1));
+        for i in 0..N {
+            let a0 = i as f32 / N as f32 * tau;
+            let a1 = (i + 1) as f32 / N as f32 * tau;
+            let am = (a0 + a1) / 2.0;
+            let n = nmap(am.cos(), am.sin(), 0.0);
+            mb.quad(
+                map(r0 * a0.cos(), r0 * a0.sin(), ta),
+                map(r0 * a1.cos(), r0 * a1.sin(), ta),
+                map(r1 * a1.cos(), r1 * a1.sin(), tb),
+                map(r1 * a0.cos(), r1 * a0.sin(), tb),
+                n,
+                col,
+            );
+        }
+    }
+    // surface intérieure du trou traversant (normales vers l'axe)
+    let col_in = mul_col(col, 0.85);
+    for i in 0..N {
+        let a0 = i as f32 / N as f32 * tau;
+        let a1 = (i + 1) as f32 / N as f32 * tau;
+        let am = (a0 + a1) / 2.0;
+        let n = nmap(-am.cos(), -am.sin(), 0.0);
+        mb.quad(
+            map(BC_TROU_R * a0.cos(), BC_TROU_R * a0.sin(), t0),
+            map(BC_TROU_R * a1.cos(), BC_TROU_R * a1.sin(), t0),
+            map(BC_TROU_R * a1.cos(), BC_TROU_R * a1.sin(), t1),
+            map(BC_TROU_R * a0.cos(), BC_TROU_R * a0.sin(), t1),
+            n,
+            col_in,
+        );
+    }
+    // couronnes d'extrémité (anneaux entre le trou et la collerette)
+    for (t, nt) in [(t0, -1.0f32), (t1, 1.0f32)] {
+        let n = nmap(0.0, 0.0, nt);
+        for i in 0..N {
+            let a0 = i as f32 / N as f32 * tau;
+            let a1 = (i + 1) as f32 / N as f32 * tau;
+            mb.quad(
+                map(BC_TROU_R * a0.cos(), BC_TROU_R * a0.sin(), t),
+                map(BC_TROU_R * a1.cos(), BC_TROU_R * a1.sin(), t),
+                map(r_max * a1.cos(), r_max * a1.sin(), t),
+                map(r_max * a0.cos(), r_max * a0.sin(), t),
+                n,
+                col,
+            );
+        }
+    }
+}
+
 /// Barre Technic redessinée comme la brique réelle : vrais trous traversants
 /// sur les grandes faces ±x locales (face triangulée autour de chaque
 /// ouverture + tube interne visible à travers) et tenons creux sur le dessus.
@@ -1920,7 +2006,9 @@ pub fn build_mesh(model: &[Placement]) -> (Vec<f32>, Vec<f32>) {
                 add_gear(&mut mb, p, w, z0, z1, col, smooth);
             }
             Kind::Axle => {
-                if is_connecteur_3651(&p.piece_type) {
+                if is_bague_collerettes(&p.piece_type) {
+                    add_bc(&mut mb, p, z0, col);
+                } else if is_connecteur_3651(&p.piece_type) {
                     if let Some(d) = piece_def(&p.piece_type) {
                         add_c3651(&mut mb, p, d.w, d.h, z0, col);
                     }

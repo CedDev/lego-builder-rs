@@ -240,6 +240,12 @@ pub const PIECES: &[(&str, PieceDef)] = &[
     ("Axe avec butée", PieceDef { w: 1, h: 4, kind: Kind::Axle, smooth: false, stud_holes: false }),
     ("Connecteur Technic", PieceDef { w: 1, h: 2, kind: Kind::Axle, smooth: false, stud_holes: false }),
     ("Bague Technic", PieceDef { w: 1, h: 1, kind: Kind::Axle, smooth: false, stud_holes: false }),
+    // bague à collerettes 3713 « Technic Bush » (LDraw 3713.dat + p/bush*.dat) :
+    // tube d'1 tenon de long qui coulisse sur un axe, avec une collerette
+    // ⌀ 0,9 stud à chaque bout, un corps central ⌀ 0,7 et un trou traversant
+    // ⌀ 0,6 stud (4,8 mm — le diamètre d'un axe Technic) — catégorie
+    // Axes & Connecteurs (taille figée 1x1)
+    ("Bague à collerettes", PieceDef { w: 1, h: 1, kind: Kind::Axle, smooth: false, stud_holes: false }),
     ("Pneu Technic", PieceDef { w: 2, h: 2, kind: Kind::RoundPlate, smooth: true, stud_holes: false }),
     ("Roue Technic", PieceDef { w: 3, h: 3, kind: Kind::Gear, smooth: true, stud_holes: false }),
     // crémaillères Technic (gear racks) : dents au pas de 0,4 stud (10 dents / 4 studs)
@@ -534,7 +540,7 @@ fn parse_piece_name(name: &str) -> Option<PieceDef> {
         "Engrenage" => Kind::Gear,
         "Crémaillière" => Kind::Rack,
         "Pin" | "Pin à friction" | "Pin connecteur" | "Pin axe" => Kind::Pin,
-        "Axe" | "Axe Technic" | "Connecteur" | "Connecteur Technic" | "Connecteur axe-pin" | "Bague" | "Bague Technic" => {
+        "Axe" | "Axe Technic" | "Connecteur" | "Connecteur Technic" | "Connecteur axe-pin" | "Bague" | "Bague Technic" | "Bague à collerettes" => {
             Kind::Axle
         }
         "Pente inversée" => Kind::SlopeInv,
@@ -573,6 +579,10 @@ fn parse_piece_name(name: &str) -> Option<PieceDef> {
     }
     // plaque clip 4085b : géométrie dédiée, taille figée 1x1
     if prefix == "Plaque clip" && (w, h) != (1, 1) {
+        return None;
+    }
+    // bague à collerettes 3713 : géométrie dédiée, taille figée 1x1
+    if prefix == "Bague à collerettes" && (w, h) != (1, 1) {
         return None;
     }
     // arche : 2 briques de haut à partir de 6 studs de long (3307/3308)
@@ -819,7 +829,9 @@ pub fn new_id() -> String {
 /// (diamètre en studs, butée d'arrêt présente). Axe standard ⌀ 0,55 ;
 /// connecteur ⌀ 0,9 ; bague ⌀ 1,0 ; « Axe avec butée » = axe + disque d'arrêt.
 pub fn axle_spec(name: &str) -> (f32, bool) {
-    if name.starts_with("Connecteur") {
+    if is_bague_collerettes(name) {
+        (0.9, false) // collerettes ⌀ 0,9 stud (corps central ⌀ 0,7)
+    } else if name.starts_with("Connecteur") {
         (0.9, false)
     } else if name.starts_with("Bague") {
         (1.0, false)
@@ -828,6 +840,47 @@ pub fn axle_spec(name: &str) -> (f32, bool) {
     } else {
         (0.55, false)
     }
+}
+
+/// Bague à collerettes 3713 « Technic Bush » : tube d'1 tenon de long
+/// coulissant sur un axe Technic, avec une collerette à chaque bout.
+/// Décodé de LDraw 3713.dat + p/bush.dat + p/bush0/bush1.dat : collerettes
+/// de rayon 9 LDU (0,45 stud) sur 3 LDU à chaque bout, chanfreins de 1 LDU,
+/// corps central de rayon 7 LDU (0,35 stud), trou traversant de rayon 6 LDU
+/// (0,30 stud = ⌀ 4,8 mm, le diamètre d'un axe Technic). Partie symétrique.
+pub fn is_bague_collerettes(name: &str) -> bool {
+    name.starts_with("Bague à collerettes")
+}
+
+/// Profil extérieur de la bague à collerettes : points (t, rayon en studs)
+/// le long de l'axe (t = 0..1 sur la longueur d'1 tenon) — collerette
+/// r=0,45 aux deux bouts, chanfrein, corps central r=0,35.
+pub const BC_PROFIL: &[(f32, f32)] = &[
+    (0.00, 0.45),
+    (0.15, 0.45),
+    (0.20, 0.35),
+    (0.80, 0.35),
+    (0.85, 0.45),
+    (1.00, 0.45),
+];
+
+/// Rayon du trou traversant de la bague à collerettes (0,30 stud = ⌀ 4,8 mm,
+/// comme les trous Technic — un axe ⌀ 0,55 y coulisse).
+pub const BC_TROU_R: f32 = 0.30;
+
+/// Rayon extérieur de la bague à collerettes à la fraction t de sa longueur
+/// (interpolation linéaire entre les points de BC_PROFIL).
+pub fn bc_rayon(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    for w in BC_PROFIL.windows(2) {
+        let (t0, r0) = w[0];
+        let (t1, r1) = w[1];
+        if t >= t0 && t <= t1 {
+            let u = if t1 > t0 { (t - t0) / (t1 - t0) } else { 0.0 };
+            return r0 + (r1 - r0) * u;
+        }
+    }
+    BC_PROFIL[BC_PROFIL.len() - 1].1
 }
 
 /// Pas des dents d'une crémaillière Technic : 0,4 stud (3,2 mm) — 10 dents
@@ -2120,6 +2173,24 @@ mod tests {
         assert_eq!(axle_spec("Connecteur Technic"), (0.9, false));
         assert_eq!(axle_spec("Bague Technic"), (1.0, false));
         assert_eq!(axle_spec("Axe avec butée"), (0.55, true));
+        // bague à collerettes 3713 : preset, parsing figé 1x1, spec ⌀ 0,9
+        assert!(is_bague_collerettes("Bague à collerettes"));
+        assert!(!is_bague_collerettes("Bague Technic"));
+        assert_eq!(piece_dims("Bague à collerettes", 0), (1, 1, Kind::Axle));
+        assert!(piece_def("Bague à collerettes").is_some());
+        assert!(parse_piece_name("Bague à collerettes 1x1").is_some());
+        assert!(parse_piece_name("Bague à collerettes 1x2").is_none());
+        assert_eq!(axle_spec("Bague à collerettes"), (0.9, false));
+        // profil : collerettes r=0,45 aux bouts, corps r=0,35 au centre,
+        // trou traversant r=0,30 (⌀ 4,8 mm = diamètre d'un axe Technic)
+        assert!((bc_rayon(0.0) - 0.45).abs() < 1e-6);
+        assert!((bc_rayon(0.10) - 0.45).abs() < 1e-6);
+        assert!((bc_rayon(0.175) - 0.40).abs() < 1e-6); // milieu du chanfrein
+        assert!((bc_rayon(0.50) - 0.35).abs() < 1e-6);
+        assert!((bc_rayon(0.90) - 0.45).abs() < 1e-6);
+        assert!((bc_rayon(1.0) - 0.45).abs() < 1e-6);
+        assert!(BC_TROU_R < 0.35 && BC_TROU_R > 0.25);
+        assert!(bc_rayon(0.5) > BC_TROU_R);
         assert_eq!(kind_prefix(Kind::Axle), "Axe Technic");
         assert_eq!(kind_prefix(Kind::Rack), "Crémaillière");
         // crémaillière : presets, parsing taille libre, largeur bloquée à 1

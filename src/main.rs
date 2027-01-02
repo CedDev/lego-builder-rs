@@ -979,6 +979,22 @@ fn draw_piece_preview(
         );
         return;
     }
+    if is_bague_collerettes(name) {
+        // bague à collerettes 3713 : aperçu de dessus (profil étagé +
+        // trou traversant caché en pointillés)
+        let pt = |lx: f32, ly: f32| {
+            let (bx, by) = rot_map(rot, 1.0, 1.0, lx, ly + 0.5);
+            egui::pos2(pr.min.x + bx * scale, pr.min.y + by * scale)
+        };
+        draw_bc_dessus(
+            ui.painter(),
+            &pt,
+            color,
+            stroke,
+            Stroke::new(1.0_f32, Color32::from_black_alpha(120)),
+        );
+        return;
+    }
     if kind == Kind::Axle {
         // tige Technic vue de dessus : baguette + sections cruciformes
         let (diam, stop) = axle_spec(name);
@@ -2636,6 +2652,20 @@ impl LegoApp {
                     color,
                     piece_stroke,
                     Stroke::new(1.0_f32, Color32::from_black_alpha(80)),
+                    Stroke::new(1.0_f32, Color32::from_black_alpha(120)),
+                );
+            } else if is_bague_collerettes(&p.piece_type) {
+                // bague à collerettes 3713 vue de dessus : profil étagé
+                // (collerettes, corps) + trou traversant en pointillés
+                let pt = |lx: f32, ly: f32| {
+                    let (bx, by) = slope_map(p.x, p.y, p.rot, 1, 1, lx, ly + 0.5);
+                    rotate_pt(origin + egui::vec2(bx * cell, by * cell), center, ang)
+                };
+                draw_bc_dessus(
+                    &painter,
+                    &pt,
+                    color,
+                    piece_stroke,
                     Stroke::new(1.0_f32, Color32::from_black_alpha(120)),
                 );
             } else if kind == Kind::Axle {
@@ -4553,6 +4583,12 @@ fn draw_vue_dessus_piece(
             // connecteur 3651 vu de dessus (dessin technique)
             draw_c3651_dessus(&painter, &local, cell, remplir, stylo, stylo_fin, stylo_fin);
         }
+        Kind::Axle if is_bague_collerettes(piece_name) => {
+            // bague à collerettes 3713 vue de dessus (dessin technique) :
+            // profil étagé + trou traversant caché en pointillés
+            let pt = |lx: f32, ly: f32| local(lx, ly + 0.5);
+            draw_bc_dessus(&painter, &pt, remplir, stylo, stylo_fin);
+        }
         Kind::Axle => {
             // tige Technic vue de dessus : reprise de draw_axle_2d — 3 bandes
             // (ailerons latéraux + âme centrale) avec arêtes à ±la / ±wa,
@@ -5048,6 +5084,12 @@ fn draw_piece_vue_complete(
         // pente double 3300 : dalle + versant (vue dans l'axe des versants)
         // ou pignon triangulaire (vue dans l'axe du faîtage)
         draw_pdouble_vue_ortho(painter, p, vue, sx, sy, couleur, encre);
+        return;
+    }
+    if is_bague_collerettes(&p.piece_type) {
+        // bague à collerettes 3713 : anneau dans l'axe, profil étagé
+        // perpendiculairement (draw_axe_vue ne convient pas)
+        draw_bc_vue_ortho(painter, p, vue, sx, sy, cell, couleur, encre);
         return;
     }
     match kind {
@@ -7457,6 +7499,299 @@ fn draw_pc_3d(
     draw_stud_3d(painter, iso, bx, by, z1, color, c, s, false);
 }
 
+/// Vue de dessus de la bague à collerettes 3713 : tube d'1 tenon de long
+/// vu de dessus — profil étagé (collerettes ⌀ 0,9 aux bouts, chanfreins,
+/// corps ⌀ 0,7 au centre) et trou traversant caché en pointillés (⌀ 0,6).
+/// `pt` mappe le repère local (lx = 0..1 le long de l'axe, ly = -0,5..0,5
+/// en travers, centré) vers l'écran.
+fn draw_bc_dessus(
+    painter: &egui::Painter,
+    pt: &impl Fn(f32, f32) -> Pos2,
+    couleur: Color32,
+    stylo: Stroke,
+    pointille: Stroke,
+) {
+    // 5 bandes convexes le long de l'axe (profil symétrique)
+    let bandes: [(f32, f32, f32, f32, i32); 5] = [
+        (0.00, 0.15, 0.45, 0.45, 0),   // collerette
+        (0.15, 0.20, 0.45, 0.35, -8),  // chanfrein
+        (0.20, 0.80, 0.35, 0.35, -14), // corps central (plus bas)
+        (0.80, 0.85, 0.35, 0.45, -8),  // chanfrein
+        (0.85, 1.00, 0.45, 0.45, 0),   // collerette
+    ];
+    for (t0, t1, r0, r1, ombre) in bandes {
+        let quad = vec![pt(t0, -r0), pt(t1, -r1), pt(t1, r1), pt(t0, r0)];
+        painter.add(egui::Shape::convex_polygon(quad, shade(couleur, ombre), Stroke::NONE));
+    }
+    // contour étagé fermé (les bouts sont les faces d'extrémité vues de bord)
+    let moitie: Vec<(f32, f32)> = BC_PROFIL.iter().map(|&(f, r)| (f, -r)).collect();
+    let mut contour: Vec<Pos2> = moitie.iter().map(|&(f, r)| pt(f, r)).collect();
+    for &(f, r) in BC_PROFIL.iter().rev() {
+        contour.push(pt(f, r));
+    }
+    contour.push(contour[0]);
+    painter.add(egui::Shape::line(contour, stylo));
+    // trou traversant caché sous la surface : pointillés à ±BC_TROU_R
+    for ly in [-BC_TROU_R, BC_TROU_R] {
+        ligne_pointillee(painter, pt(0.0, ly), pt(1.0, ly), pointille);
+    }
+}
+
+/// Bague à collerettes 3713 dans une vue orthographique (FACE/GAUCHE/
+/// DROITE) : vue dans l'axe = anneau (collerette ⌀ 0,9, trou ⌀ 0,6
+/// visible) ; vue perpendiculaire = profil étagé + trou caché en
+/// pointillés. La bague repose sur z0 (centre à z0 + 0,45 stud) et son
+/// axe suit la rotation (1x1 : piece_dims ne bascule pas, on déduit
+/// l'orientation de rot).
+fn draw_bc_vue_ortho(
+    painter: &egui::Painter,
+    p: &Placement,
+    vue: VueOrtho,
+    sx: &impl Fn(f32) -> f32,
+    sy: &impl Fn(f32) -> f32,
+    cell: f32,
+    couleur: Color32,
+    encre: Color32,
+) {
+    let r_max = 0.45f32;
+    let v_centre = p.z0() * LAYER_IN_STUDS + r_max;
+    let horizontal = matches!(norm_rot(p.rot), 0 | 180);
+    let (cp, t0, t1) = if horizontal {
+        (p.y as f32 + 0.5, p.x as f32, p.x as f32 + 1.0)
+    } else {
+        (p.x as f32 + 0.5, p.y as f32, p.y as f32 + 1.0)
+    };
+    let dans_axe = match vue {
+        VueOrtho::Face => !horizontal,
+        VueOrtho::Gauche | VueOrtho::Droite => horizontal,
+    };
+    let sombre = shade(couleur, -16);
+    let stylo = Stroke::new(1.0_f32, shade(couleur, -70));
+    let stylo_fin = Stroke::new(1.0_f32, encre);
+    if dans_axe {
+        // anneau : collerette pleine + trou traversant visible (le fond
+        // ou la pièce derrière se voit au travers du trou)
+        let u_centre = match vue {
+            VueOrtho::Face => cp,
+            VueOrtho::Gauche => -cp,
+            VueOrtho::Droite => cp,
+        };
+        let centre = egui::pos2(sx(u_centre), sy(v_centre));
+        const N: usize = 24;
+        let tau = std::f32::consts::TAU;
+        for i in 0..N {
+            let a0 = i as f32 / N as f32 * tau;
+            let a1 = (i + 1) as f32 / N as f32 * tau;
+            let quad = vec![
+                egui::pos2(sx(u_centre + r_max * a0.cos()), sy(v_centre + r_max * a0.sin())),
+                egui::pos2(sx(u_centre + r_max * a1.cos()), sy(v_centre + r_max * a1.sin())),
+                egui::pos2(sx(u_centre + BC_TROU_R * a1.cos()), sy(v_centre + BC_TROU_R * a1.sin())),
+                egui::pos2(sx(u_centre + BC_TROU_R * a0.cos()), sy(v_centre + BC_TROU_R * a0.sin())),
+            ];
+            painter.add(egui::Shape::convex_polygon(quad, shade(couleur, 14), Stroke::NONE));
+        }
+        painter.circle(centre, r_max * cell, Color32::TRANSPARENT, stylo_fin);
+        painter.circle(centre, BC_TROU_R * cell, Color32::TRANSPARENT, stylo_fin);
+        return;
+    }
+    // vue perpendiculaire : profil étagé le long de u (pièce symétrique :
+    // le sens de parcours de ua vers ub importe peu)
+    let (ua, ub) = match vue {
+        VueOrtho::Face => (t0, t1),
+        VueOrtho::Gauche => (-t1, -t0),
+        VueOrtho::Droite => (t0, t1),
+    };
+    let u_of = |f: f32| ua + (ub - ua) * f;
+    let bandes: [(f32, f32, f32, f32, Color32); 5] = [
+        (0.00, 0.15, r_max, r_max, couleur),
+        (0.15, 0.20, r_max, 0.35, sombre),
+        (0.20, 0.80, 0.35, 0.35, shade(couleur, -8)),
+        (0.80, 0.85, 0.35, r_max, sombre),
+        (0.85, 1.00, r_max, r_max, couleur),
+    ];
+    for (f0, f1, r0, r1, col) in bandes {
+        let quad = vec![
+            egui::pos2(sx(u_of(f0)), sy(v_centre - r0)),
+            egui::pos2(sx(u_of(f1)), sy(v_centre - r1)),
+            egui::pos2(sx(u_of(f1)), sy(v_centre + r1)),
+            egui::pos2(sx(u_of(f0)), sy(v_centre + r0)),
+        ];
+        painter.add(egui::Shape::convex_polygon(quad, col, Stroke::NONE));
+    }
+    // contour étagé (dessus et dessous) + faces d'extrémité
+    let haut: Vec<Pos2> = BC_PROFIL
+        .iter()
+        .map(|&(f, r)| egui::pos2(sx(u_of(f)), sy(v_centre + r)))
+        .collect();
+    let bas: Vec<Pos2> = BC_PROFIL
+        .iter()
+        .map(|&(f, r)| egui::pos2(sx(u_of(f)), sy(v_centre - r)))
+        .collect();
+    painter.add(egui::Shape::line(haut, stylo_fin));
+    painter.add(egui::Shape::line(bas, stylo_fin));
+    for u in [ua, ub] {
+        painter.line_segment(
+            [
+                egui::pos2(sx(u), sy(v_centre - r_max)),
+                egui::pos2(sx(u), sy(v_centre + r_max)),
+            ],
+            stylo_fin,
+        );
+    }
+    // lignes de jonction aux changements de rayon
+    for &(f, _) in &BC_PROFIL[1..BC_PROFIL.len() - 1] {
+        let r = bc_rayon(f);
+        let u = u_of(f);
+        painter.line_segment(
+            [
+                egui::pos2(sx(u), sy(v_centre - r)),
+                egui::pos2(sx(u), sy(v_centre + r)),
+            ],
+            stylo,
+        );
+    }
+    // trou traversant caché : pointillés longitudinaux à ±BC_TROU_R
+    for dv in [-BC_TROU_R, BC_TROU_R] {
+        ligne_pointillee(
+            painter,
+            egui::pos2(sx(ua), sy(v_centre + dv)),
+            egui::pos2(sx(ub), sy(v_centre + dv)),
+            stylo,
+        );
+    }
+}
+
+/// Rendu 3D (painter iso) de la bague à collerettes 3713 : tube de
+/// révolution — surface extérieure étagée (collerettes, chanfreins,
+/// corps), surface intérieure du trou traversant (normales vers l'axe)
+/// et couronnes d'extrémité. Miroir de add_bc (gl3d).
+fn draw_bc_3d(
+    painter: &egui::Painter,
+    p: &Placement,
+    iso: &impl Fn(f32, f32, f32) -> Pos2,
+    c: f32,
+    s: f32,
+) {
+    let color = hex_to_color32(color_hex(&p.color));
+    let z0 = p.z0();
+    let r_max = 0.45f32;
+    let zs = 1.0 / LAYER_IN_STUDS;
+    let cz = z0 + r_max * zs; // la bague repose sur z0
+    let horizontal = matches!(norm_rot(p.rot), 0 | 180);
+    let (cp, t0, t1) = if horizontal {
+        (p.y as f32 + 0.5, p.x as f32, p.x as f32 + 1.0)
+    } else {
+        (p.x as f32 + 0.5, p.y as f32, p.y as f32 + 1.0)
+    };
+    // map (a, b, t) : a = décalage perpendiculaire (studs), b = vertical
+    // (studs, converti en couches), t = position axiale monde
+    let map = |a: f32, b: f32, t: f32| -> [f32; 3] {
+        if horizontal {
+            [t, cp + a, cz + b * zs]
+        } else {
+            [cp + a, t, cz + b * zs]
+        }
+    };
+    let nrm = |na: f32, nb: f32, nt: f32| -> (f32, f32, f32) {
+        if horizontal {
+            (nt, na, nb)
+        } else {
+            (na, nt, nb)
+        }
+    };
+    let view = |nx: f32, ny: f32, nz: f32| -> f32 {
+        let rnx = nx * c - ny * s;
+        let rny = nx * s + ny * c;
+        rnx + rny + VIEW_Z * nz
+    };
+    let (vx, vy) = (c + s, c - s);
+    let depth = |q: [f32; 3]| q[0] * vx + q[1] * vy + q[2] * VIEW_Z;
+    let face_col = |dot: f32| shade(color, (-18.0 + 22.0 * dot / 1.4142).round() as i32);
+    let mut faces: Vec<(f32, Face3d)> = Vec::new();
+    let push_quad = |faces: &mut Vec<(f32, Face3d)>, pts: [[f32; 3]; 4], n: (f32, f32, f32)| {
+        let dot = view(n.0, n.1, n.2);
+        if dot <= 0.0 {
+            return;
+        }
+        let d = pts.iter().map(|q| depth(*q)).sum::<f32>() / 4.0;
+        let quad = [
+            iso(pts[0][0], pts[0][1], pts[0][2]),
+            iso(pts[1][0], pts[1][1], pts[1][2]),
+            iso(pts[2][0], pts[2][1], pts[2][2]),
+            iso(pts[3][0], pts[3][1], pts[3][2]),
+        ];
+        faces.push((d, Face3d::Quad(quad, face_col(dot))));
+    };
+    const N: usize = 16;
+    let tau = std::f32::consts::TAU;
+    let t_of = |f: f32| t0 + (t1 - t0) * f;
+    // surface extérieure étagée (normales radiales sortantes)
+    for w in BC_PROFIL.windows(2) {
+        let (f0, r0) = w[0];
+        let (f1, r1) = w[1];
+        let (ta, tb) = (t_of(f0), t_of(f1));
+        for i in 0..N {
+            let a0 = i as f32 / N as f32 * tau;
+            let a1 = (i + 1) as f32 / N as f32 * tau;
+            let am = (a0 + a1) / 2.0;
+            let n = nrm(am.cos(), am.sin(), 0.0);
+            push_quad(
+                &mut faces,
+                [
+                    map(r0 * a0.cos(), r0 * a0.sin(), ta),
+                    map(r0 * a1.cos(), r0 * a1.sin(), ta),
+                    map(r1 * a1.cos(), r1 * a1.sin(), tb),
+                    map(r1 * a0.cos(), r1 * a0.sin(), tb),
+                ],
+                n,
+            );
+        }
+    }
+    // surface intérieure du trou (normales vers l'axe)
+    for i in 0..N {
+        let a0 = i as f32 / N as f32 * tau;
+        let a1 = (i + 1) as f32 / N as f32 * tau;
+        let am = (a0 + a1) / 2.0;
+        let n = nrm(-am.cos(), -am.sin(), 0.0);
+        push_quad(
+            &mut faces,
+            [
+                map(BC_TROU_R * a0.cos(), BC_TROU_R * a0.sin(), t0),
+                map(BC_TROU_R * a1.cos(), BC_TROU_R * a1.sin(), t0),
+                map(BC_TROU_R * a1.cos(), BC_TROU_R * a1.sin(), t1),
+                map(BC_TROU_R * a0.cos(), BC_TROU_R * a0.sin(), t1),
+            ],
+            n,
+        );
+    }
+    // couronnes d'extrémité (anneaux entre le trou et la collerette)
+    for (t, nt) in [(t0, -1.0f32), (t1, 1.0f32)] {
+        let n = nrm(0.0, 0.0, nt);
+        for i in 0..N {
+            let a0 = i as f32 / N as f32 * tau;
+            let a1 = (i + 1) as f32 / N as f32 * tau;
+            push_quad(
+                &mut faces,
+                [
+                    map(BC_TROU_R * a0.cos(), BC_TROU_R * a0.sin(), t),
+                    map(BC_TROU_R * a1.cos(), BC_TROU_R * a1.sin(), t),
+                    map(r_max * a1.cos(), r_max * a1.sin(), t),
+                    map(r_max * a0.cos(), r_max * a0.sin(), t),
+                ],
+                n,
+            );
+        }
+    }
+    // tri loin -> proche puis dessin
+    faces.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+    for (_, f) in &faces {
+        match f {
+            Face3d::Quad(q, col) => fill_quad(painter, *q, *col),
+            Face3d::Disc(ctr, rim, col) => fill_star(painter, *ctr, rim, *col),
+        }
+    }
+}
+
 fn draw_pin_2d(
     painter: &egui::Painter,
     ox: f32,
@@ -8799,6 +9134,59 @@ fn draw_piece_front(painter: &egui::Painter, rect: egui::Rect, piece_type: &str,
         }
         return;
     }
+    if is_bague_collerettes(piece_type) {
+        // bague à collerettes 3713 vue de face : profil étagé (collerettes
+        // ⌀ 0,9 aux bouts, chanfreins, corps ⌀ 0,7) + trou traversant
+        // caché en pointillés (⌀ 0,6)
+        let r_max = 0.45f32;
+        let cy = (y_top + y_bottom) / 2.0;
+        let x_end = x0 + l * s;
+        let u_of = |f: f32| x0 + (x_end - x0) * f;
+        let v_of = |r: f32| cy - r * s;
+        let bandes: [(f32, f32, f32, f32, Color32); 5] = [
+            (0.00, 0.15, r_max, r_max, col),
+            (0.15, 0.20, r_max, 0.35, shade(col, -16)),
+            (0.20, 0.80, 0.35, 0.35, shade(col, -8)),
+            (0.80, 0.85, 0.35, r_max, shade(col, -16)),
+            (0.85, 1.00, r_max, r_max, col),
+        ];
+        for (f0, f1, r0, r1, bcol) in bandes {
+            let quad = vec![
+                egui::pos2(u_of(f0), v_of(-r0)),
+                egui::pos2(u_of(f1), v_of(-r1)),
+                egui::pos2(u_of(f1), v_of(r1)),
+                egui::pos2(u_of(f0), v_of(r0)),
+            ];
+            painter.add(egui::Shape::convex_polygon(quad, bcol, Stroke::NONE));
+        }
+        let haut: Vec<Pos2> = BC_PROFIL
+            .iter()
+            .map(|&(f, r)| egui::pos2(u_of(f), v_of(r)))
+            .collect();
+        let bas: Vec<Pos2> = BC_PROFIL
+            .iter()
+            .map(|&(f, r)| egui::pos2(u_of(f), v_of(-r)))
+            .collect();
+        painter.add(egui::Shape::line(haut, edge_stroke));
+        painter.add(egui::Shape::line(bas, edge_stroke));
+        for u in [x0, x_end] {
+            painter.line_segment(
+                [egui::pos2(u, v_of(-r_max)), egui::pos2(u, v_of(r_max))],
+                edge_stroke,
+            );
+        }
+        let pointille = Stroke::new(1.0_f32, Color32::from_black_alpha(120));
+        for r in [-BC_TROU_R, BC_TROU_R] {
+            ligne_pointillee(
+                painter,
+                egui::pos2(x0, v_of(r)),
+                egui::pos2(x_end, v_of(r)),
+                pointille,
+            );
+        }
+        return;
+    }
+
     if def.kind == Kind::Axle {
         // tige vue de face : profil en croix (+) — trois bandes longitudinales
         // (aileron horizontal face à nous, aileron vertical vu de côté en haut
@@ -11635,6 +12023,11 @@ fn draw_piece_3d(
 
     if is_plaque_clip(&p.piece_type) {
         draw_pc_3d(painter, p, z0, color, iso, c, s);
+        return;
+    }
+
+    if is_bague_collerettes(&p.piece_type) {
+        draw_bc_3d(painter, p, iso, c, s);
         return;
     }
 

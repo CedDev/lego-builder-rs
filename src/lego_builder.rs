@@ -305,6 +305,12 @@ pub const PIECES: &[(&str, PieceDef)] = &[
     // déborde de 0,7 stud et couvre toute la hauteur de la plaque —
     // catégorie Briques & Plates (taille figée 1x1)
     ("Plaque clip 1x1", PieceDef { w: 1, h: 1, kind: Kind::Plate, smooth: false, stud_holes: false }),
+    // plaque Technic 32001 « Technic Plate 2x6 with 5 Holes » : plaque
+    // 2x6 (1/3 de brique) avec 12 tenons et 5 trous VERTICAUX
+    // traversants ⌀ 4,8 mm entre les tenons, sur la ligne médiane
+    // (frontières de colonnes) — catégorie Briques & Plates (taille
+    // figée 2x6)
+    ("Plaque Technic 2x6", PieceDef { w: 2, h: 6, kind: Kind::Plate, smooth: false, stud_holes: false }),
 ];
 
 pub fn color_hex(name: &str) -> &'static str {
@@ -531,7 +537,7 @@ fn parse_piece_name(name: &str) -> Option<PieceDef> {
     };
     let kind = match prefix {
         "Brique" => Kind::Brick,
-        "Plaque" | "Plaque biseautée" | "Plaque jumper" | "Plaque clip" => Kind::Plate,
+        "Plaque" | "Plaque biseautée" | "Plaque jumper" | "Plaque clip" | "Plaque Technic" => Kind::Plate,
         "Rond" => Kind::Round,
         "Plaque ronde" => Kind::RoundPlate,
         "Pente" | "Sloped Brick" | "Pente double" => Kind::Slope,
@@ -579,6 +585,10 @@ fn parse_piece_name(name: &str) -> Option<PieceDef> {
     }
     // plaque clip 4085b : géométrie dédiée, taille figée 1x1
     if prefix == "Plaque clip" && (w, h) != (1, 1) {
+        return None;
+    }
+    // plaque Technic 32001 : géométrie dédiée, taille figée 2x6
+    if prefix == "Plaque Technic" && (w, h) != (2, 6) {
         return None;
     }
     // bague à collerettes 3713 : géométrie dédiée, taille figée 1x1
@@ -1079,6 +1089,31 @@ pub const PJ_RAINURE_PROF: f32 = 1.0 / 6.0;
 /// hauteur de la plaque. Repère local : x∈[0,1], y∈[0,1], clip en y<0.
 pub fn is_plaque_clip(name: &str) -> bool {
     name.starts_with("Plaque clip")
+}
+
+/// Plaque Technic 32001 « Technic Plate 2x6 with 5 Holes » : plaque 2x6
+/// percée de 5 trous VERTICAUX traversants ⌀ 4,8 mm (r = 0,3 stud)
+/// situés entre les tenons, sur la ligne médiane, aux frontières des
+/// colonnes (géométrie décodée de LDraw 32001.dat, vérifiée par
+/// rasterisation numérique) ; chaque trou est renforcé dessous par un
+/// tube (couronne r = 0,3..0,4 stud sur la moitié basse de la plaque,
+/// dans la cavité du dessous). Repère local : x∈[0,2] (largeur),
+/// y∈[0,6] (longueur), trous en (1,0 ; k) pour k = 1..5.
+pub fn is_plaque_technic(name: &str) -> bool {
+    name.starts_with("Plaque Technic")
+}
+
+/// Rayon des trous traversants verticaux (6 LDU = 0,3 stud = ⌀ 4,8 mm,
+/// comme un trou Technic).
+pub const PT_TROU_R: f32 = 0.3;
+
+/// Rayon extérieur des tubes de renfort sous les trous (8 LDU = 0,4 stud).
+pub const PT_TUBE_R: f32 = 0.4;
+
+/// Positions locales y des trous (frontières de colonnes) pour une
+/// plaque Technic de longueur h : 1, 2, …, h-1.
+pub fn pt_trous(h: i32) -> Vec<f32> {
+    (1..h).map(|k| k as f32).collect()
 }
 
 /// Demi-largeur du col du clip (4 LDU = 0,2 stud).
@@ -3166,6 +3201,28 @@ mod tests {
         // ... et son point le plus bas est l'extrémité des bras
         let ly_min = c.iter().map(|p| p.1).fold(f32::INFINITY, f32::min);
         assert!((ly_min + PC_DEBORD).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_plaque_technic_32001() {
+        // variante détectée par le préfixe du nom
+        assert!(is_plaque_technic("Plaque Technic 2x6"));
+        assert!(!is_plaque_technic("Plaque 2x6"));
+        assert!(!is_plaque_technic("Plaque clip 1x1"));
+        // preset et parsing (taille figée 2x6)
+        assert_eq!(piece_dims("Plaque Technic 2x6", 0), (2, 6, Kind::Plate));
+        assert_eq!(piece_dims("Plaque Technic 2x6", 90), (6, 2, Kind::Plate));
+        assert!(piece_def("Plaque Technic 2x6").is_some());
+        assert!(parse_piece_name("Plaque Technic 2x6").is_some());
+        assert!(parse_piece_name("Plaque Technic 2x4").is_none());
+        assert!(parse_piece_name("Plaque Technic 6x2").is_none());
+        // hauteur de plaque et tenons présents
+        assert!((piece_height_of("Plaque Technic 2x6") - 1.0 / 3.0).abs() < 1e-6);
+        // 5 trous aux frontières de colonnes (1..5), rayon 0,3 stud
+        let trous = pt_trous(6);
+        assert_eq!(trous, vec![1.0, 2.0, 3.0, 4.0, 5.0]);
+        assert!((PT_TROU_R - 0.3).abs() < 1e-6);
+        assert!((PT_TUBE_R - 0.4).abs() < 1e-6);
     }
 
     #[test]

@@ -27,8 +27,8 @@ use crate::lego_builder::{
     WINCH_SLAB_H, WINCH_WALL_T, WINCH_WALL_TOP,
     PIN_AXLE_BORE_R, PIN_AXLE_LA, PIN_AXLE_SHAFT_R, PIN_AXLE_WA,
     PIN_BORE_R, PIN_HEAD_R, PIN_TIP_R, RACK_TOOTH_H, RACK_TOOTH_LEAN, RACK_TOOTH_T,
-    is_pente_double, is_bague_collerettes, is_plaque_bisautee, is_plaque_clip, is_plaque_jumper, pc_tranches, BC_PROFIL, BC_TROU_R, PB_CONTOUR, PB_TENONS, PJ_TENON,
-    PJ_TROU_R, PENTE_DOUBLE_DALLE, PENTE_DOUBLE_H,
+    is_pente_double, is_bague_collerettes, is_plaque_bisautee, is_plaque_clip, is_plaque_jumper, is_plaque_technic, pc_tranches, BC_PROFIL, BC_TROU_R, PB_CONTOUR, PB_TENONS, PJ_TENON,
+    PJ_TROU_R, PT_TROU_R, PENTE_DOUBLE_DALLE, PENTE_DOUBLE_H,
     c3651_profil, is_connecteur_3651, C3651_AXE_Z, C3651_COLLIER_R, C3651_CORPS_H,
     C3651_CROIX_LA, C3651_CROIX_WA, C3651_PIN_BAGUE_R, C3651_PIN_R, C3651_PIN_Y,
     C3651_QUEUE_Y0, C3651_QUEUE_Y1, C3651_TENON_R,
@@ -1917,6 +1917,67 @@ pub fn build_mesh(model: &[Placement]) -> (Vec<f32>, Vec<f32>) {
                     z1,
                     col,
                 );
+            }
+            continue;
+        }
+        if is_plaque_technic(&p.piece_type) {
+            // plaque Technic 32001 : plaque 2x6 découpée en tranches le
+            // long de y, coupées autour des 5 trous verticaux
+            // traversants ⌀ 4,8 mm (vrais vides traversants, z-buffer
+            // GPU) + 12 tenons aux centres des cases
+            let d = piece_def(&p.piece_type).expect("pièce inconnue");
+            let (wlf, hlf) = (d.w as f32, d.h as f32);
+            let r_trou = PT_TROU_R;
+            let add_local = |mb: &mut MeshBuilder, lx0: f32, ly0: f32, lx1: f32, ly1: f32| {
+                let (ax, ay) = slope_map(p.x, p.y, p.rot, d.w, d.h, lx0, ly0);
+                let (bx, by) = slope_map(p.x, p.y, p.rot, d.w, d.h, lx1, ly1);
+                add_box(
+                    mb,
+                    ax.min(bx),
+                    ay.min(by),
+                    z0,
+                    (bx - ax).abs(),
+                    (by - ay).abs(),
+                    z1,
+                    col,
+                );
+            };
+            // les trous sont distants d'1 stud : une tranche n'en coupe qu'un
+            const N: i32 = 60;
+            for i in 0..N {
+                let ya = hlf * i as f32 / N as f32;
+                let yb = hlf * (i + 1) as f32 / N as f32;
+                let ym = (ya + yb) / 2.0;
+                let k = ym.round();
+                let dy = ym - k;
+                if k >= 1.0 && k <= hlf - 1.0 && dy.abs() < r_trou {
+                    let dx = (r_trou * r_trou - dy * dy).sqrt();
+                    let xc = wlf / 2.0;
+                    if xc - dx > 1e-4 {
+                        add_local(&mut mb, 0.0, ya, xc - dx, yb);
+                    }
+                    if wlf - (xc + dx) > 1e-4 {
+                        add_local(&mut mb, xc + dx, ya, wlf, yb);
+                    }
+                } else {
+                    add_local(&mut mb, 0.0, ya, wlf, yb);
+                }
+            }
+            if !smooth {
+                for sx in 0..d.w {
+                    for sy in 0..d.h {
+                        let (bx, by) = slope_map(
+                            p.x,
+                            p.y,
+                            p.rot,
+                            d.w,
+                            d.h,
+                            sx as f32 + 0.5,
+                            sy as f32 + 0.5,
+                        );
+                        add_stud(&mut mb, bx, by, z1, col);
+                    }
+                }
             }
             continue;
         }

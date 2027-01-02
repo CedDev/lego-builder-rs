@@ -1046,6 +1046,30 @@ fn draw_piece_preview(
         );
         return;
     }
+    if is_plaque_technic(name) {
+        // plaque Technic 32001 : aperçu de dessus (emprise 2x6, tenons,
+        // trous traversants sur la ligne médiane + tubes en pointillés)
+        let pt = |lx: f32, ly: f32| {
+            let (bx, by) = rot_map(rot, w as f32, h as f32, lx, ly);
+            egui::pos2(pr.min.x + bx * scale, pr.min.y + by * scale)
+        };
+        draw_pt_dessus(
+            ui.painter(),
+            &pt,
+            w as f32,
+            h as f32,
+            color,
+            stroke,
+            STUD_RADIUS_STUDS * scale,
+            shade(color, 10),
+            Stroke::new(1.0_f32, Color32::from_black_alpha(80)),
+            PT_TROU_R * scale,
+            Color32::from_rgb(30, 30, 30),
+            PT_TUBE_R * scale,
+            Stroke::new(1.0_f32, Color32::from_black_alpha(120)),
+        );
+        return;
+    }
     if is_plaque_clip(name) {
         // plaque clip 4085b : aperçu de dessus centré sur l'emprise
         // étendue — le clip déborde de 0,7 stud du côté local -y
@@ -2239,6 +2263,29 @@ impl LegoApp {
                     stud_r,
                     shade(color, 10),
                     Stroke::new(1.0_f32, Color32::from_black_alpha(80)),
+                );
+            } else if is_plaque_technic(&p.piece_type) {
+                // plaque Technic 32001 vue de dessus : emprise 2x6,
+                // 12 tenons, 5 trous traversants (fond sombre) entre les
+                // tenons sur la ligne médiane + tubes cachés en pointillés
+                let pt = |lx: f32, ly: f32| {
+                    let (bx, by) = slope_map(p.x, p.y, p.rot, 2, 6, lx, ly);
+                    rotate_pt(origin + egui::vec2(bx * cell, by * cell), center, ang)
+                };
+                draw_pt_dessus(
+                    &painter,
+                    &pt,
+                    2.0,
+                    6.0,
+                    color,
+                    piece_stroke,
+                    stud_r,
+                    shade(color, 10),
+                    Stroke::new(1.0_f32, Color32::from_black_alpha(80)),
+                    PT_TROU_R * cell,
+                    Color32::from_rgb(30, 30, 30),
+                    PT_TUBE_R * cell,
+                    Stroke::new(1.0_f32, Color32::from_black_alpha(120)),
                 );
             } else if is_plaque_bisautee(&p.piece_type) {
                 // plaque biseautée 2450 vue de dessus : pentagone + 6 tenons
@@ -4214,6 +4261,27 @@ fn ligne_pointillee(painter: &egui::Painter, a: Pos2, b: Pos2, stylo: Stroke) {
     }
 }
 
+/// Cercle en pointillés (arête cachée circulaire, ex. tube de renfort
+/// sous une plaque Technic) : segments d'arc alternés.
+fn cercle_pointille(painter: &egui::Painter, c: Pos2, r: f32, stylo: Stroke) {
+    const N: usize = 24;
+    let tau = std::f32::consts::TAU;
+    for i in 0..N {
+        if i % 2 == 1 {
+            continue;
+        }
+        let a0 = i as f32 / N as f32 * tau;
+        let a1 = (i + 1) as f32 / N as f32 * tau;
+        painter.line_segment(
+            [
+                egui::pos2(c.x + r * a0.cos(), c.y + r * a0.sin()),
+                egui::pos2(c.x + r * a1.cos(), c.y + r * a1.sin()),
+            ],
+            stylo,
+        );
+    }
+}
+
 /// Cote style dessin technique entre deux points écran `a` et `b` :
 /// lignes d'attache, ligne de cote décalée de `deport` pixels le long de
 /// la perpendiculaire (−d.y, d.x), flèches pleines aux deux extrémités et
@@ -4699,6 +4767,15 @@ fn draw_vue_dessus_piece(
             // emprise, tenon central, clip en U (fente traversante
             // laissée vide — on voit le fond au travers)
             draw_pc_dessus(&painter, &local, remplir, stylo, stud_r, remplir, stylo_fin);
+        }
+        Kind::Plate if is_plaque_technic(piece_name) => {
+            // plaque Technic 32001 vue de dessus (dessin technique) :
+            // emprise, 12 tenons, 5 trous traversants (fond visible au
+            // travers) + tubes de renfort cachés en pointillés
+            draw_pt_dessus(
+                &painter, &local, wl, hl, remplir, stylo, stud_r, remplir, stylo_fin,
+                PT_TROU_R * cell, fond, PT_TUBE_R * cell, stylo_fin,
+            );
         }
         Kind::Plate if is_plaque_bisautee(piece_name) => {
             // plaque biseautée 2450 vue de dessus (dessin technique) :
@@ -6046,6 +6123,50 @@ fn draw_piece_vue_complete(
                 };
                 painter.rect_filled(r, zero, if plein { clair } else { couleur });
                 contour_plot(r, plein);
+            }
+        }
+        Kind::Plate if is_plaque_technic(&p.piece_type) => {
+            // plaque Technic 32001 : trous verticaux traversants cachés
+            // dans les vues de côté -> pointillés. Trous en (wl/2, k),
+            // k = 1..hl-1, r = 0,3 stud, pleine hauteur de plaque ;
+            // tubes de renfort (r = 0,4) sur la moitié basse (z0..z0+1/6)
+            // avec leur plafond. Les trous projetés au même u (vue dans
+            // l'axe de la rangée) ne sont tracés qu'une fois.
+            let v_bas = z2v(z0);
+            let v_haut = z2v(z1);
+            let v_tube = z2v(z0 + 1.0 / 6.0);
+            let mut us: Vec<f32> = Vec::new();
+            for k in pt_trous(d.h) {
+                let u = w2u(wl / 2.0, k);
+                if !us.iter().any(|&v| (v - u).abs() < 0.01) {
+                    us.push(u);
+                }
+            }
+            for &u in &us {
+                // parois du trou (pleine hauteur)
+                for du in [-PT_TROU_R, PT_TROU_R] {
+                    ligne_pointillee(
+                        painter,
+                        egui::pos2(sx(u + du), sy(v_bas)),
+                        egui::pos2(sx(u + du), sy(v_haut)),
+                        stylo,
+                    );
+                }
+                // tube de renfort (moitié basse) + son plafond
+                for du in [-PT_TUBE_R, PT_TUBE_R] {
+                    ligne_pointillee(
+                        painter,
+                        egui::pos2(sx(u + du), sy(v_bas)),
+                        egui::pos2(sx(u + du), sy(v_tube)),
+                        stylo,
+                    );
+                }
+                ligne_pointillee(
+                    painter,
+                    egui::pos2(sx(u - PT_TUBE_R), sy(v_tube)),
+                    egui::pos2(sx(u + PT_TUBE_R), sy(v_tube)),
+                    stylo,
+                );
             }
         }
         Kind::Plate if is_plaque_jumper(&p.piece_type) => {
@@ -7419,6 +7540,218 @@ fn emprise_clip_pc(rot: i32, wl: f32, hl: f32) -> (f32, f32, f32, f32) {
 /// fond arrondi ouverte à l'extrémité). Remplissage par tranches
 /// verticales (la fente traversante reste vide) et contour en polyligne.
 /// `pt` mappe le repère local (tourné) vers l'écran.
+/// Vue de dessus de la plaque Technic 32001 : emprise 2x6, 12 tenons
+/// aux centres des cases, 5 trous verticaux traversants (cercles
+/// remplis — on voit le fond au travers) aux frontières de colonnes sur
+/// la ligne médiane, et couronnes en pointillés des tubes de renfort
+/// cachés dessous (r = 0,4 stud). `pt` mappe le repère local (tourné)
+/// vers l'écran ; `trou_r`/`tube_r` sont en pixels écran.
+fn draw_pt_dessus(
+    painter: &egui::Painter,
+    pt: &impl Fn(f32, f32) -> Pos2,
+    w: f32,
+    h: f32,
+    couleur: Color32,
+    stylo: Stroke,
+    stud_r: f32,
+    stud_fill: Color32,
+    stud_stroke: Stroke,
+    trou_r: f32,
+    trou_fill: Color32,
+    tube_r: f32,
+    pointille: Stroke,
+) {
+    // emprise
+    let quad: Vec<Pos2> = vec![pt(0.0, 0.0), pt(w, 0.0), pt(w, h), pt(0.0, h)];
+    painter.add(egui::Shape::convex_polygon(quad, couleur, stylo));
+    // tenons aux centres des cases
+    let mut cx = 0.0;
+    while cx < w {
+        let mut cy = 0.0;
+        while cy < h {
+            painter.circle(pt(cx + 0.5, cy + 0.5), stud_r, stud_fill, stud_stroke);
+            cy += 1.0;
+        }
+        cx += 1.0;
+    }
+    // trous traversants + tubes de renfort cachés (pointillés)
+    for k in pt_trous(h as i32) {
+        let c = pt(w / 2.0, k);
+        painter.circle(c, trou_r, trou_fill, stud_stroke);
+        cercle_pointille(painter, c, tube_r, pointille);
+    }
+}
+
+/// Rendu 3D (painter iso) de la plaque Technic 32001 : plaque 2x6
+/// découpée en tranches le long de y, coupées autour des 5 trous
+/// verticaux traversants (vrais vides — les parois se voient au
+/// travers) ; contour explicite par-dessus les tranches + 12 tenons.
+fn draw_pt_3d(
+    painter: &egui::Painter,
+    p: &Placement,
+    z0: f32,
+    color: Color32,
+    iso: &impl Fn(f32, f32, f32) -> Pos2,
+    c: f32,
+    s: f32,
+) {
+    let d = piece_def(&p.piece_type).expect("pièce inconnue");
+    let (wlf, hlf) = (d.w as f32, d.h as f32); // 2 x 6
+    let z1 = z0 + piece_height_of(&p.piece_type);
+    let r_trou = PT_TROU_R;
+    let mp = |lx: f32, ly: f32, lz: f32| {
+        let (bx, by) = slope_map(p.x, p.y, p.rot, d.w, d.h, lx, ly);
+        iso(bx, by, lz)
+    };
+    let face_shade = |nx: f32, ny: f32, nz: f32| -> Option<i32> {
+        let (rx, ry) = rot_normal(p.rot, nx, ny);
+        let rnx = rx * c - ry * s;
+        let rny = rx * s + ry * c;
+        if rnx + rny + VIEW_Z * nz <= 0.0 {
+            return None;
+        }
+        Some(if nx == 0.0 && ny == 0.0 {
+            0
+        } else if rnx.abs() >= rny.abs() {
+            -12
+        } else {
+            -25
+        })
+    };
+    // boîte locale axis-alignée : 5 faces SANS trait (contour explicite
+    // tracé après, pour éviter les lignes internes entre tranches)
+    let draw_box = |lx0: f32, ly0: f32, lx1: f32, ly1: f32, za: f32, zb: f32| {
+        let faces: [((f32, f32, f32), [Pos2; 4]); 5] = [
+            (
+                (0.0, 0.0, 1.0),
+                [mp(lx0, ly0, zb), mp(lx1, ly0, zb), mp(lx1, ly1, zb), mp(lx0, ly1, zb)],
+            ),
+            (
+                (1.0, 0.0, 0.0),
+                [mp(lx1, ly0, zb), mp(lx1, ly1, zb), mp(lx1, ly1, za), mp(lx1, ly0, za)],
+            ),
+            (
+                (-1.0, 0.0, 0.0),
+                [mp(lx0, ly0, zb), mp(lx0, ly1, zb), mp(lx0, ly1, za), mp(lx0, ly0, za)],
+            ),
+            (
+                (0.0, 1.0, 0.0),
+                [mp(lx0, ly1, zb), mp(lx1, ly1, zb), mp(lx1, ly1, za), mp(lx0, ly1, za)],
+            ),
+            (
+                (0.0, -1.0, 0.0),
+                [mp(lx0, ly0, zb), mp(lx1, ly0, zb), mp(lx1, ly0, za), mp(lx0, ly0, za)],
+            ),
+        ];
+        for ((nx, ny, nz), quad) in faces {
+            if let Some(sh) = face_shade(nx, ny, nz) {
+                painter.add(egui::Shape::convex_polygon(
+                    quad.to_vec(),
+                    shade(color, sh),
+                    Stroke::NONE,
+                ));
+            }
+        }
+    };
+    // tranches le long de y, coupées autour des trous (x = wl/2 ± dx) ;
+    // les trous sont distants d'1 stud : une tranche n'en coupe qu'un
+    const N: i32 = 60;
+    let mut boites: Vec<(f32, f32, f32, f32)> = Vec::new(); // (xa, xb, ya, yb)
+    for i in 0..N {
+        let ya = hlf * i as f32 / N as f32;
+        let yb = hlf * (i + 1) as f32 / N as f32;
+        let ym = (ya + yb) / 2.0;
+        let k = ym.round();
+        let dy = ym - k;
+        if k >= 1.0 && k <= hlf - 1.0 && dy.abs() < r_trou {
+            let dx = (r_trou * r_trou - dy * dy).sqrt();
+            let xc = wlf / 2.0;
+            if xc - dx > 1e-4 {
+                boites.push((0.0, xc - dx, ya, yb));
+            }
+            if wlf - (xc + dx) > 1e-4 {
+                boites.push((xc + dx, wlf, ya, yb));
+            }
+        } else {
+            boites.push((0.0, wlf, ya, yb));
+        }
+    }
+    // tri du plus lointain au plus proche (profondeur caméra du centre)
+    let depth = |x: f32, y: f32| {
+        let (bx, by) = slope_map(p.x, p.y, p.rot, d.w, d.h, x, y);
+        let rx2 = bx * c - by * s;
+        let ry2 = bx * s + by * c;
+        rx2 + ry2
+    };
+    boites.sort_by(|a, b| {
+        depth((a.0 + a.1) / 2.0, (a.2 + a.3) / 2.0)
+            .total_cmp(&depth((b.0 + b.1) / 2.0, (b.2 + b.3) / 2.0))
+    });
+    for (xa, xb, ya, yb) in &boites {
+        draw_box(*xa, *ya, *xb, *yb, z0, z1);
+    }
+    // contour explicite par-dessus les tranches
+    let stylo = Stroke::new(1.0_f32, bl(BL_BLACK));
+    // bord supérieur de l'emprise (visible en entier depuis une caméra
+    // au-dessus)
+    let bord: Vec<Pos2> = vec![
+        mp(0.0, 0.0, z1),
+        mp(wlf, 0.0, z1),
+        mp(wlf, hlf, z1),
+        mp(0.0, hlf, z1),
+        mp(0.0, 0.0, z1),
+    ];
+    for seg in bord.windows(2) {
+        painter.line_segment([seg[0], seg[1]], stylo);
+    }
+    // cercles des trous sur le dessus (bords des vides)
+    for k in pt_trous(d.h) {
+        let cercle: Vec<Pos2> = (0..=48)
+            .map(|i| {
+                let a = i as f32 / 48.0 * std::f32::consts::TAU;
+                mp(wlf / 2.0 + r_trou * a.cos(), k + r_trou * a.sin(), z1)
+            })
+            .collect();
+        for seg in cercle.windows(2) {
+            painter.line_segment([seg[0], seg[1]], stylo);
+        }
+    }
+    // arêtes verticales visibles (coin dont une face adjacente est visible)
+    for (cx, cy, nx, ny) in [
+        (0.0_f32, 0.0_f32, -1.0_f32, -1.0_f32),
+        (wlf, 0.0, 1.0, -1.0),
+        (wlf, hlf, 1.0, 1.0),
+        (0.0, hlf, -1.0, 1.0),
+    ] {
+        if face_shade(nx, 0.0, 0.0).is_some() || face_shade(0.0, ny, 0.0).is_some() {
+            painter.line_segment([mp(cx, cy, z0), mp(cx, cy, z1)], stylo);
+        }
+    }
+    // bords du bas visibles (à z0)
+    if face_shade(0.0, -1.0, 0.0).is_some() {
+        painter.line_segment([mp(0.0, 0.0, z0), mp(wlf, 0.0, z0)], stylo);
+    }
+    if face_shade(-1.0, 0.0, 0.0).is_some() {
+        painter.line_segment([mp(0.0, 0.0, z0), mp(0.0, hlf, z0)], stylo);
+    }
+    if face_shade(1.0, 0.0, 0.0).is_some() {
+        painter.line_segment([mp(wlf, 0.0, z0), mp(wlf, hlf, z0)], stylo);
+    }
+    if face_shade(0.0, 1.0, 0.0).is_some() {
+        painter.line_segment([mp(0.0, hlf, z0), mp(wlf, hlf, z0)], stylo);
+    }
+    // tenons (12, aux centres des cases)
+    if !d.smooth {
+        for sx in 0..d.w {
+            for sy in 0..d.h {
+                let (bx, by) =
+                    slope_map(p.x, p.y, p.rot, d.w, d.h, sx as f32 + 0.5, sy as f32 + 0.5);
+                draw_stud_3d(painter, iso, bx, by, z1, color, c, s, false);
+            }
+        }
+    }
+}
+
 fn draw_pc_dessus(
     painter: &egui::Painter,
     pt: &impl Fn(f32, f32) -> Pos2,
@@ -9784,6 +10117,42 @@ fn draw_piece_front(painter: &egui::Painter, rect: egui::Rect, piece_type: &str,
         return;
     }
 
+    if is_plaque_technic(piece_type) {
+        // plaque Technic 32001 vue de face (rot 0, côté long de 6
+        // tenons) : corps, rangée de tenons dessus, 5 trous verticaux
+        // traversants cachés en pointillés aux frontières de colonnes
+        let v_top = PLATE_H; // 0,4 stud
+        let sc = ((rect.width() - 16.0) / 6.4)
+            .min((rect.height() - 16.0) / 0.9)
+            .min(MAX_S)
+            .max(4.0);
+        let ccx = rect.center().x;
+        let y_base = rect.center().y + 0.31 * sc;
+        let p_at = |u: f32, v: f32| egui::pos2(ccx + u * sc, y_base - v * sc);
+        // corps
+        let r = egui::Rect::from_min_max(p_at(-3.0, v_top), p_at(3.0, 0.0));
+        painter.rect_filled(r, zero, col);
+        painter.rect_stroke(r, zero, edge_stroke, egui::StrokeKind::Middle);
+        // trous cachés (pointillés) aux frontières de colonnes
+        for k in 1..6 {
+            for du in [-PT_TROU_R, PT_TROU_R] {
+                let u = k as f32 - 3.0 + du;
+                ligne_pointillee(painter, p_at(u, 0.0), p_at(u, v_top), edge_stroke);
+            }
+        }
+        // rangée de tenons
+        for i in 0..6 {
+            let uc = i as f32 - 2.5;
+            let rt = egui::Rect::from_min_max(
+                p_at(uc - STUD_RADIUS_STUDS, v_top + STUD_H),
+                p_at(uc + STUD_RADIUS_STUDS, v_top),
+            );
+            painter.rect_filled(rt, zero, shade(col, 35));
+            painter.rect_stroke(rt, zero, edge_stroke, egui::StrokeKind::Middle);
+        }
+        return;
+    }
+
     // pièce rectangulaire (brique, plaque, technic) : grande face + tenons
     let body = egui::Rect::from_min_max(egui::pos2(x0, y_top), egui::pos2(x0 + l * s, y_bottom));
     painter.rect_filled(body, zero, col);
@@ -12028,6 +12397,11 @@ fn draw_piece_3d(
 
     if is_bague_collerettes(&p.piece_type) {
         draw_bc_3d(painter, p, iso, c, s);
+        return;
+    }
+
+    if is_plaque_technic(&p.piece_type) {
+        draw_pt_3d(painter, p, z0, color, iso, c, s);
         return;
     }
 

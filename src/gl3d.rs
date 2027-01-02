@@ -27,6 +27,7 @@ use crate::lego_builder::{
     WINCH_SLAB_H, WINCH_WALL_T, WINCH_WALL_TOP,
     PIN_AXLE_BORE_R, PIN_AXLE_LA, PIN_AXLE_SHAFT_R, PIN_AXLE_WA,
     PIN_BORE_R, PIN_HEAD_R, PIN_TIP_R, RACK_TOOTH_H, RACK_TOOTH_LEAN, RACK_TOOTH_T,
+    is_pente_double, PENTE_DOUBLE_DALLE, PENTE_DOUBLE_H,
     c3651_profil, is_connecteur_3651, C3651_AXE_Z, C3651_COLLIER_R, C3651_CORPS_H,
     C3651_CROIX_LA, C3651_CROIX_WA, C3651_PIN_BAGUE_R, C3651_PIN_R, C3651_PIN_Y,
     C3651_QUEUE_Y0, C3651_QUEUE_Y1, C3651_TENON_R,
@@ -838,6 +839,105 @@ fn add_gear(mb: &mut MeshBuilder, p: &Placement, n: i32, z0: f32, z1: f32, col: 
 /// de l'axe horizontal (y local, centré dans la largeur), face de bout avec
 /// croix sombre du trou d'axe, bloc arrière + queue arrondie, tenons dessus
 /// et dessous, trou à pin simulé par bague + disque sombre sur les faces ±x.
+/// Pente double 3300 « Slope 33 2x2 Double » : dalle pleine 2x2 (1/6 de
+/// brique) + toit en pignon — deux versants rejoignant une arête de faîtage
+/// selon x à mi-profondeur, pignons triangulaires aux bouts x=0 et x=wl.
+/// Aucun tenon sur le dessus. Faîtage à 7/12 de brique, égouts à 1/6.
+fn add_pdouble(mb: &mut MeshBuilder, p: &Placement, wl: i32, hl: i32, z0: f32, col: [f32; 3]) {
+    let map_pt = |lx: f32, ly: f32, z: f32| -> [f32; 3] {
+        let (bx, by) = slope_map(p.x, p.y, p.rot, wl, hl, lx, ly);
+        [bx, by, z]
+    };
+    let map_n = |nx: f32, ny: f32, nz: f32| -> [f32; 3] {
+        let (rx, ry) = rot_normal(p.rot, nx, ny);
+        [rx, ry, nz]
+    };
+    let (wlf, hlf) = (wl as f32, hl as f32);
+    let z_dalle = z0 + PENTE_DOUBLE_DALLE;
+    let z_faite = z0 + PENTE_DOUBLE_H;
+    let hm = hlf / 2.0;
+    // Normale des versants : tangente (0, hm, dz*LAYER_IN_STUDS) en unités
+    // studs — la composante z est convertie pour un angle d'éclairage juste.
+    let dzs = (z_faite - z_dalle) * LAYER_IN_STUDS;
+    let nl = (hm * hm + dzs * dzs).sqrt().max(1e-6);
+
+    let mut quad = |n: [f32; 3], q: [[f32; 3]; 4], colr: [f32; 3]| {
+        let nw = map_n(n[0], n[1], n[2]);
+        mb.quad(q[0], q[1], q[2], q[3], nw, colr);
+        mb.quad(q[3], q[2], q[1], q[0], nw, colr); // enroulement inverse
+    };
+
+    // ----- dalle pleine (dessous compris) -----
+    for (lx, nx) in [(0.0f32, -1.0f32), (wlf, 1.0f32)] {
+        quad(
+            [nx, 0.0, 0.0],
+            [
+                map_pt(lx, 0.0, z0),
+                map_pt(lx, hlf, z0),
+                map_pt(lx, hlf, z_dalle),
+                map_pt(lx, 0.0, z_dalle),
+            ],
+            col,
+        );
+    }
+    for (ly, ny) in [(0.0f32, -1.0f32), (hlf, 1.0f32)] {
+        quad(
+            [0.0, ny, 0.0],
+            [
+                map_pt(0.0, ly, z0),
+                map_pt(wlf, ly, z0),
+                map_pt(wlf, ly, z_dalle),
+                map_pt(0.0, ly, z_dalle),
+            ],
+            col,
+        );
+    }
+    quad(
+        [0.0, 0.0, -1.0],
+        [
+            map_pt(0.0, 0.0, z0),
+            map_pt(wlf, 0.0, z0),
+            map_pt(wlf, hlf, z0),
+            map_pt(0.0, hlf, z0),
+        ],
+        mul_col(col, 0.55),
+    );
+
+    // ----- versants du toit -----
+    // versant avant (égout y=0 -> faîtage y=hm), normale (-y, +z)
+    quad(
+        [0.0, -dzs / nl, hm / nl],
+        [
+            map_pt(0.0, 0.0, z_dalle),
+            map_pt(wlf, 0.0, z_dalle),
+            map_pt(wlf, hm, z_faite),
+            map_pt(0.0, hm, z_faite),
+        ],
+        col,
+    );
+    // versant arrière (égout y=hl -> faîtage), normale (+y, +z)
+    quad(
+        [0.0, dzs / nl, hm / nl],
+        [
+            map_pt(0.0, hlf, z_dalle),
+            map_pt(wlf, hlf, z_dalle),
+            map_pt(wlf, hm, z_faite),
+            map_pt(0.0, hm, z_faite),
+        ],
+        col,
+    );
+
+    // ----- pignons triangulaires (lx = 0 et lx = wl) -----
+    for (lx, nx) in [(0.0f32, -1.0f32), (wlf, 1.0f32)] {
+        let n = map_n(nx, 0.0, 0.0);
+        let a = map_pt(lx, 0.0, z_dalle);
+        let b = map_pt(lx, hlf, z_dalle);
+        let c = map_pt(lx, hm, z_faite);
+        mb.tri(a, b, c, n, col);
+        mb.tri(a, c, b, n, col); // enroulement inverse
+    }
+}
+
 fn add_c3651(mb: &mut MeshBuilder, p: &Placement, wl: i32, hl: i32, z0: f32, col: [f32; 3]) {
     let map_pt = |lx: f32, ly: f32, z: f32| -> [f32; 3] {
         let (bx, by) = slope_map(p.x, p.y, p.rot, wl, hl, lx, ly);
@@ -1669,7 +1769,12 @@ pub fn build_mesh(model: &[Placement]) -> Vec<f32> {
                 }
             }
             Kind::Slope | Kind::SlopeInv => {
-                if let Some(d) = piece_def(&p.piece_type) {
+                if is_pente_double(&p.piece_type) {
+                    // pente double 3300 : dalle + toit en pignon (pas de tenons)
+                    if let Some(d) = piece_def(&p.piece_type) {
+                        add_pdouble(&mut mb, p, d.w, d.h, z0, col);
+                    }
+                } else if let Some(d) = piece_def(&p.piece_type) {
                     add_slope(
                         &mut mb,
                         p,

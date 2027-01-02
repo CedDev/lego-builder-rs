@@ -274,6 +274,11 @@ pub const PIECES: &[(&str, PieceDef)] = &[
     // traversant selon x, un tenon dessus et un dessous — catégorie
     // Axes & Connecteurs (taille figée 1x2)
     ("Connecteur axe-pin 1x2", PieceDef { w: 1, h: 2, kind: Kind::Axle, smooth: false, stud_holes: false }),
+    // pente double 3300 « Slope 33 2x2 Double » (LDraw 3300.dat) : dalle 2x2
+    // de 1/6 de brique + toit en pignon sans tenons (faîtage selon x au
+    // centre), 7/12 de brique de haut au total — catégorie Slope (taille
+    // figée 2x2)
+    ("Pente double 2x2", PieceDef { w: 2, h: 2, kind: Kind::Slope, smooth: false, stud_holes: false }),
 ];
 
 pub fn color_hex(name: &str) -> &'static str {
@@ -356,6 +361,10 @@ pub fn piece_height_of(piece_type: &str) -> f32 {
     // dessous dessinés en plus, comme pour les briques)
     if is_connecteur_3651(name) {
         return C3651_CORPS_H;
+    }
+    // pente double 3300 : 14 LDU = 7/12 de brique (dalle + toit en pignon)
+    if is_pente_double(name) {
+        return PENTE_DOUBLE_H;
     }
     piece_def(piece_type)
         .map(|d| piece_height(d.kind))
@@ -484,7 +493,7 @@ fn parse_piece_name(name: &str) -> Option<PieceDef> {
         "Plaque" => Kind::Plate,
         "Rond" => Kind::Round,
         "Plaque ronde" => Kind::RoundPlate,
-        "Pente" | "Sloped Brick" => Kind::Slope,
+        "Pente" | "Sloped Brick" | "Pente double" => Kind::Slope,
         "Phare" => Kind::Headlight,
         "Technic" | "Technic Bar" => Kind::Technic,
         "Engrenage" => Kind::Gear,
@@ -513,6 +522,10 @@ fn parse_piece_name(name: &str) -> Option<PieceDef> {
     }
     // connecteur 3651 : géométrie dédiée, taille figée 1x2
     if prefix == "Connecteur axe-pin" && (w, h) != (1, 2) {
+        return None;
+    }
+    // pente double 3300 : géométrie dédiée, taille figée 2x2
+    if prefix == "Pente double" && (w, h) != (2, 2) {
         return None;
     }
     // arche : 2 briques de haut à partir de 6 studs de long (3307/3308)
@@ -889,6 +902,19 @@ pub fn c3651_profil() -> Vec<(f32, f32)> {
         (C3651_BARILLET_Y1, C3651_BARILLET_R),
     ]
 }
+
+/// Vrai pour la pente double 3300 « Slope 33 2x2 Double » (nom commençant
+/// par « Pente double ») : dalle 2x2 de 1/6 de brique + toit en pignon sans
+/// tenons — le faîtage court selon x au centre (y = 1), les égouts sont aux
+/// bords y = 0 et y = 2 à hauteur de dalle, 7/12 de brique au total.
+pub fn is_pente_double(name: &str) -> bool {
+    name.starts_with("Pente double")
+}
+
+/// Hauteur totale de la pente double 3300 (14 LDU = 7/12 de brique).
+pub const PENTE_DOUBLE_H: f32 = 7.0 / 12.0;
+/// Épaisseur de la dalle de base de la pente double (4 LDU = 1/6 de brique).
+pub const PENTE_DOUBLE_DALLE: f32 = 1.0 / 6.0;
 
 /// Demi-envergure de la croix d'axe du pin axe 3749 (studs) : ⌀ 0,6 stud
 /// (4,8 mm) comme un axe Technic standard.
@@ -2662,6 +2688,24 @@ mod tests {
         assert!(C3651_TROU_Y1 < C3651_PIN_Y - C3651_PIN_BAGUE_R);
         // la croix du trou d'axe tient dans le manchon
         assert!(C3651_CROIX_LA <= C3651_MANCHON_R + 1e-6);
+    }
+
+    #[test]
+    fn test_pente_double_3300() {
+        // variante détectée par le préfixe du nom
+        assert!(is_pente_double("Pente double 2x2"));
+        assert!(!is_pente_double("Pente 1x2"));
+        assert!(!is_pente_double("Pente inversée 1x2"));
+        // preset et parsing (taille figée 2x2)
+        assert_eq!(piece_dims("Pente double 2x2", 0), (2, 2, Kind::Slope));
+        assert_eq!(piece_dims("Pente double 2x2", 90), (2, 2, Kind::Slope));
+        assert!(piece_def("Pente double 2x2").is_some());
+        assert!(parse_piece_name("Pente double 2x2").is_some());
+        assert!(parse_piece_name("Pente double 2x3").is_none());
+        assert!(parse_piece_name("Pente double 1x2").is_none());
+        // hauteur : 14 LDU = 7/12 de brique (pas 1 brique comme les pentes)
+        assert!((piece_height_of("Pente double 2x2") - 7.0 / 12.0).abs() < 1e-6);
+        assert!(PENTE_DOUBLE_DALLE < PENTE_DOUBLE_H);
     }
 
     #[test]

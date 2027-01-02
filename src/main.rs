@@ -181,14 +181,14 @@ fn category_label(kind: Kind) -> &'static str {
         Kind::Plate => "Plaques",
         Kind::Round => "Ronds & Plaques rondes",
         Kind::RoundPlate => "Plaques rondes",
-        Kind::Slope => "🔺 Pentes & inversées",
+        Kind::Slope => "🔺 Slope",
         Kind::Headlight => "Spéciales",
         Kind::Technic => "Technic Bar",
         Kind::Gear => "⚙ Engrenages",
         Kind::Axle => "🔧 Axes & Connecteurs",
         Kind::Rack => "📐 Crémaillères",
         Kind::Pin => "📌 Pins",
-        Kind::SlopeInv => "🔺 Pentes & inversées",
+        Kind::SlopeInv => "🔺 Slope",
         Kind::Arch | Kind::ArchTall => "🏛 Arches",
         Kind::Window => "🪟 Fenêtres",
         Kind::Door => "🚪 Portes",
@@ -999,6 +999,23 @@ fn draw_piece_preview(
     if kind == Kind::Rack {
         // crémaillière vue de dessus : barre + dents traversantes
         draw_rack_2d(ui.painter(), pr.min.x, pr.min.y, dw, dh, scale, color, rect.center(), 0.0, rot);
+        return;
+    }
+    if is_pente_double(name) {
+        // pente double 3300 : aperçu de dessus (deux versants + faîtage)
+        let pt = |lx: f32, ly: f32| {
+            let (bx, by) = rot_map(rot, w as f32, h as f32, lx, ly);
+            egui::pos2(pr.min.x + bx * scale, pr.min.y + by * scale)
+        };
+        draw_pdouble_dessus(
+            ui.painter(),
+            &pt,
+            w as f32,
+            h as f32,
+            color,
+            stroke,
+            Stroke::new(1.0_f32, bl(BL_BLACK)),
+        );
         return;
     }
     if kind == Kind::Slope || kind == Kind::SlopeInv {
@@ -2093,7 +2110,24 @@ impl LegoApp {
             };
             let x0 = origin.x + p.x as f32 * cell;
             let y0 = origin.y + p.y as f32 * cell;
-            if kind == Kind::Slope || kind == Kind::SlopeInv {
+            if is_pente_double(&p.piece_type) {
+                // pente double 3300 vue de dessus : deux versants projetés
+                // en deux teintes + ligne de faîtage (aucun tenon)
+                let d = piece_def(&p.piece_type).expect("pièce inconnue");
+                let pt = |lx: f32, ly: f32| {
+                    let (bx, by) = slope_map(p.x, p.y, p.rot, d.w, d.h, lx, ly);
+                    rotate_pt(origin + egui::vec2(bx * cell, by * cell), center, ang)
+                };
+                draw_pdouble_dessus(
+                    &painter,
+                    &pt,
+                    d.w as f32,
+                    d.h as f32,
+                    color,
+                    piece_stroke,
+                    Stroke::new(1.0_f32, bl(BL_BLACK)),
+                );
+            } else if kind == Kind::Slope || kind == Kind::SlopeInv {
                 let d = piece_def(&p.piece_type).expect("pièce inconnue");
                 let (wl, hl) = (d.w, d.h);
                 let inv = kind == Kind::SlopeInv;
@@ -3734,6 +3768,10 @@ fn emprise_modele(model: &[Placement]) -> Option<EmpriseModele> {
 /// vues 2D/3D existantes : pas de tenons sur phares, engrenages, axes,
 /// pins, crémaillères, ni sur les variantes lisses).
 fn a_tenons_dessus(piece_type: &str) -> bool {
+    // pente double 3300 : toit en pignon, aucun tenon sur le dessus
+    if is_pente_double(piece_type) {
+        return false;
+    }
     match piece_def(piece_type) {
         Some(d) => {
             // la clôture porte des tenons sur sa lisse haute malgré son
@@ -4411,6 +4449,11 @@ fn draw_vue_dessus_piece(
                 stylo_fin,
             );
         }
+        Kind::Slope | Kind::SlopeInv if is_pente_double(piece_name) => {
+            // pente double 3300 vue de dessus (dessin technique) : deux
+            // versants en deux teintes + ligne de faîtage
+            draw_pdouble_dessus(&painter, &local, wl, hl, remplir, stylo, stylo_fin);
+        }
         _ => {
             // pièce rectangulaire : emprise tournée + tenons en cercles
             let r = egui::Rect::from_min_max(
@@ -4779,6 +4822,12 @@ fn draw_piece_vue_complete(
     // ----- rendus de remplacement (la boîte générique ne convient pas) -----
     if is_connecteur_3651(&p.piece_type) {
         draw_c3651_vue_ortho(painter, p, vue, sx, sy, cell, couleur, encre);
+        return;
+    }
+    if is_pente_double(&p.piece_type) {
+        // pente double 3300 : dalle + versant (vue dans l'axe des versants)
+        // ou pignon triangulaire (vue dans l'axe du faîtage)
+        draw_pdouble_vue_ortho(painter, p, vue, sx, sy, couleur, encre);
         return;
     }
     match kind {
@@ -6536,6 +6585,226 @@ fn draw_c3651_3d(
     }
 }
 
+
+// ===== Pente double 3300 « Slope 33 2x2 Double » =====
+
+/// Vue de dessus de la pente double 3300 (repère local x∈[0,wl], y∈[0,hl],
+/// faîtage selon x à y=hl/2) : les deux versants projetés en deux moitiés de
+/// teinte différente, contour et ligne de faîtage. `pt` projette (lx, ly)
+/// local -> écran.
+fn draw_pdouble_dessus(
+    painter: &egui::Painter,
+    pt: &impl Fn(f32, f32) -> Pos2,
+    wl: f32,
+    hl: f32,
+    couleur: Color32,
+    stylo: Stroke,
+    stylo_fin: Stroke,
+) {
+    let quad = |x0: f32, y0: f32, x1: f32, y1: f32| -> Vec<Pos2> {
+        vec![pt(x0, y0), pt(x1, y0), pt(x1, y1), pt(x0, y1)]
+    };
+    let hm = hl / 2.0;
+    // deux versants projetés (moitiés avant / arrière)
+    painter.add(egui::Shape::convex_polygon(
+        quad(0.0, 0.0, wl, hm),
+        couleur,
+        Stroke::NONE,
+    ));
+    painter.add(egui::Shape::convex_polygon(
+        quad(0.0, hm, wl, hl),
+        shade(couleur, -10),
+        Stroke::NONE,
+    ));
+    // contour de l'emprise + ligne de faîtage
+    painter.add(egui::Shape::convex_polygon(
+        quad(0.0, 0.0, wl, hl),
+        Color32::TRANSPARENT,
+        stylo,
+    ));
+    painter.line_segment([pt(0.0, hm), pt(wl, hm)], stylo_fin);
+}
+
+/// Vues orthographiques (Face / Gauche / Droite) de la pente double 3300.
+/// Vue dans l'axe des versants (Face à rot 0) : dalle + bande du versant
+/// proche. Vue dans l'axe du faîtage (Gauche/Droite à rot 0) : pignon de
+/// face (dalle + triangle).
+fn draw_pdouble_vue_ortho(
+    painter: &egui::Painter,
+    p: &Placement,
+    vue: VueOrtho,
+    sx: &impl Fn(f32) -> f32,
+    sy: &impl Fn(f32) -> f32,
+    couleur: Color32,
+    encre: Color32,
+) {
+    let Some(d) = piece_def(&p.piece_type) else {
+        return;
+    };
+    let (wl, hl) = (d.w as f32, d.h as f32);
+    let z0 = p.z0();
+    let zero = egui::CornerRadius::ZERO;
+    let w2u = |lx: f32, ly: f32| -> f32 {
+        let (bx, by) = rot_map(p.rot, wl, hl, lx, ly);
+        let (wx, wy) = (p.x as f32 + bx, p.y as f32 + by);
+        match vue {
+            VueOrtho::Face => wx,
+            VueOrtho::Gauche => -wy,
+            VueOrtho::Droite => wy,
+        }
+    };
+    let z2v = |z: f32| z * LAYER_IN_STUDS;
+    let (axx, axy) = rot_normal(p.rot, 1.0, 0.0);
+    let (ayx, ayy) = rot_normal(p.rot, 0.0, 1.0);
+    let (vx, vy) = match vue {
+        VueOrtho::Face => (0.0, 1.0),
+        VueOrtho::Gauche => (1.0, 0.0),
+        VueOrtho::Droite => (-1.0, 0.0),
+    };
+    let long_x = (vx * axx + vy * axy).abs() > 0.5;
+    let long_y = (vx * ayx + vy * ayy).abs() > 0.5;
+    let stylo = Stroke::new(1.0_f32, shade(couleur, -70));
+    let stylo_fin = Stroke::new(1.0_f32, encre);
+    let v_bas = z2v(z0);
+    let v_dalle = z2v(z0 + PENTE_DOUBLE_DALLE);
+    let v_faite = z2v(z0 + PENTE_DOUBLE_H);
+    let p_at = |u: f32, v: f32| egui::pos2(sx(u), sy(v));
+    let box_uv = |u_a: f32, u_b: f32, v_a: f32, v_b: f32, fill: Color32, st: Stroke| {
+        let r = egui::Rect::from_min_max(
+            egui::pos2(sx(u_a.min(u_b)), sy(v_a.max(v_b))),
+            egui::pos2(sx(u_a.max(u_b)), sy(v_a.min(v_b))),
+        );
+        painter.rect_filled(r, zero, fill);
+        painter.rect_stroke(r, zero, st, egui::StrokeKind::Middle);
+    };
+
+    if long_y {
+        // vue dans l'axe des versants : dalle + versant proche projeté
+        let (u_a, u_b) = (w2u(0.0, 0.0), w2u(wl, 0.0));
+        box_uv(u_a, u_b, v_bas, v_dalle, couleur, stylo);
+        box_uv(u_a, u_b, v_dalle, v_faite, shade(couleur, -10), stylo);
+        painter.line_segment([p_at(u_a, v_dalle), p_at(u_b, v_dalle)], stylo_fin);
+    } else if long_x {
+        // vue dans l'axe du faîtage : pignon de face (dalle + triangle)
+        let (u_a, u_b) = (w2u(0.0, 0.0), w2u(0.0, hl));
+        let u_m = w2u(0.0, hl / 2.0);
+        box_uv(u_a, u_b, v_bas, v_dalle, couleur, stylo);
+        painter.add(egui::Shape::convex_polygon(
+            vec![
+                p_at(u_a, v_dalle),
+                p_at(u_b, v_dalle),
+                p_at(u_m, v_faite),
+            ],
+            shade(couleur, -10),
+            stylo,
+        ));
+        painter.line_segment([p_at(u_a, v_dalle), p_at(u_b, v_dalle)], stylo_fin);
+    }
+}
+
+/// Rendu 3D (painter iso) de la pente double 3300 : dalle pleine 2x2 +
+/// deux versants + deux pignons triangulaires, faces triées en profondeur.
+fn draw_pdouble_3d(
+    painter: &egui::Painter,
+    p: &Placement,
+    z0: f32,
+    color: Color32,
+    iso: &impl Fn(f32, f32, f32) -> Pos2,
+    c: f32,
+    s: f32,
+) {
+    let Some(d) = piece_def(&p.piece_type) else {
+        return;
+    };
+    let (wl, hl) = (d.w, d.h);
+    let (wlf, hlf) = (wl as f32, hl as f32);
+    let map3 = |lx: f32, ly: f32, z: f32| -> [f32; 3] {
+        let (bx, by) = slope_map(p.x, p.y, p.rot, wl, hl, lx, ly);
+        [bx, by, z]
+    };
+    let view = |nx: f32, ny: f32, nz: f32| -> f32 {
+        let (nx, ny) = rot_normal(p.rot, nx, ny);
+        let rnx = nx * c - ny * s;
+        let rny = nx * s + ny * c;
+        rnx + rny + VIEW_Z * nz
+    };
+    let (vx, vy) = (c + s, c - s);
+    let depth = |q: [f32; 3]| q[0] * vx + q[1] * vy + q[2] * VIEW_Z;
+    let face_col = |dot: f32| shade(color, (-18.0 + 22.0 * dot / 1.4142).round() as i32);
+    let mut faces: Vec<(f32, Face3d)> = Vec::new();
+    let z_dalle = z0 + PENTE_DOUBLE_DALLE;
+    let z_faite = z0 + PENTE_DOUBLE_H;
+    let hm = hlf / 2.0;
+
+    // dalle pleine (avec dessous)
+    push_box3d(
+        &mut faces, &map3, &view, &depth, iso, &face_col, 0.0, wlf, 0.0, hlf, z0, z_dalle, true,
+    );
+
+    let mut quad = |n: [f32; 3], q: [[f32; 3]; 4]| {
+        let dot = view(n[0], n[1], n[2]);
+        if dot <= 0.0 {
+            return;
+        }
+        let pts = q.map(|q| iso(q[0], q[1], q[2]));
+        let dep = q.iter().map(|q| depth(*q)).sum::<f32>() / 4.0;
+        faces.push((dep, Face3d::Quad(pts, face_col(dot))));
+    };
+    // versants : normale perpendiculaire à la pente dans le plan (y, z)
+    let dz = z_faite - z_dalle;
+    let nl = (hm * hm + dz * dz).sqrt().max(1e-6);
+    // versant avant (égouts y=0 -> faîtage y=hm), normale (-y, +z)
+    quad(
+        [0.0, -dz / nl, hm / nl],
+        [
+            map3(0.0, 0.0, z_dalle),
+            map3(wlf, 0.0, z_dalle),
+            map3(wlf, hm, z_faite),
+            map3(0.0, hm, z_faite),
+        ],
+    );
+    // versant arrière (égouts y=hl -> faîtage), normale (+y, +z)
+    quad(
+        [0.0, dz / nl, hm / nl],
+        [
+            map3(0.0, hlf, z_dalle),
+            map3(wlf, hlf, z_dalle),
+            map3(wlf, hm, z_faite),
+            map3(0.0, hm, z_faite),
+        ],
+    );
+    // pignons triangulaires (lx = 0 et lx = wl)
+    for (lx, nx) in [(0.0f32, -1.0f32), (wlf, 1.0f32)] {
+        let dot = view(nx, 0.0, 0.0);
+        if dot <= 0.0 {
+            continue;
+        }
+        let a = map3(lx, 0.0, z_dalle);
+        let b = map3(lx, hlf, z_dalle);
+        let cc = map3(lx, hm, z_faite);
+        let cen = [
+            (a[0] + b[0] + cc[0]) / 3.0,
+            (a[1] + b[1] + cc[1]) / 3.0,
+            (a[2] + b[2] + cc[2]) / 3.0,
+        ];
+        let rim = vec![
+            iso(a[0], a[1], a[2]),
+            iso(b[0], b[1], b[2]),
+            iso(cc[0], cc[1], cc[2]),
+        ];
+        let ctr = iso(cen[0], cen[1], cen[2]);
+        faces.push((depth(cen), Face3d::Disc(ctr, rim, face_col(dot))));
+    }
+
+    faces.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+    for (_, f) in &faces {
+        match f {
+            Face3d::Quad(q, col) => fill_quad(painter, *q, *col),
+            Face3d::Disc(ctr, rim, col) => fill_star(painter, *ctr, rim, *col),
+        }
+    }
+}
+
 fn draw_pin_2d(
     painter: &egui::Painter,
     ox: f32,
@@ -7706,6 +7975,40 @@ fn draw_piece_front(painter: &egui::Painter, rect: egui::Rect, piece_type: &str,
         return;
     }
 
+    if is_pente_double(piece_type) {
+        // pente double 3300 vue de face : pignon (dalle + triangle jusqu'au
+        // faîtage) — unités en studs comme le reste de la carte
+        let v_dalle = PENTE_DOUBLE_DALLE * LAYER_IN_STUDS;
+        let v_faite = PENTE_DOUBLE_H * LAYER_IN_STUDS;
+        let sc = ((rect.width() - 16.0) / 2.2)
+            .min((rect.height() - 16.0) / (v_faite + 0.2))
+            .min(MAX_S)
+            .max(4.0);
+        let ccx = rect.center().x;
+        let y_base = rect.center().y + v_faite * 0.5 * sc;
+        let p_at = |u: f32, v: f32| egui::pos2(ccx + u * sc, y_base - v * sc);
+        // dalle pleine largeur
+        let r = egui::Rect::from_min_max(p_at(-1.0, v_dalle), p_at(1.0, 0.0));
+        painter.rect_filled(r, zero, col);
+        painter.rect_stroke(r, zero, edge_stroke, egui::StrokeKind::Middle);
+        // pignon triangulaire (versants vus de bout)
+        painter.add(egui::Shape::convex_polygon(
+            vec![
+                p_at(-1.0, v_dalle),
+                p_at(1.0, v_dalle),
+                p_at(0.0, v_faite),
+            ],
+            shade(col, -10),
+            edge_stroke,
+        ));
+        // ligne d'égout entre dalle et pignon
+        painter.line_segment(
+            [p_at(-1.0, v_dalle), p_at(1.0, v_dalle)],
+            Stroke::new(1.0_f32, bl(BL_BLACK)),
+        );
+        return;
+    }
+
     if is_connecteur_3651(piece_type) {
         // connecteur 3651 vu de face : manchon de face (collerette + croix
         // du trou d'axe), corps et tenons derrière
@@ -8771,7 +9074,7 @@ impl eframe::App for LegoApp {
                             ui.horizontal_wrapped(|ui| {
                                 ui.selectable_value(&mut self.category, Kind::Brick, "▣ Briques & Plaques");
                                 ui.selectable_value(&mut self.category, Kind::Round, "○ Ronds & Plaques rondes");
-                                ui.selectable_value(&mut self.category, Kind::Slope, "🔺 Pentes & inversées");
+                                ui.selectable_value(&mut self.category, Kind::Slope, "🔺 Slope");
                                 ui.selectable_value(&mut self.category, Kind::Headlight, "✨ Spéciales");
                                 ui.selectable_value(&mut self.category, Kind::Technic, "🔧 Technic Bar");
                                 ui.selectable_value(&mut self.category, Kind::Gear, "⚙ Engrenages");
@@ -8862,7 +9165,10 @@ impl eframe::App for LegoApp {
                             // inversées) et les clôtures (3185 = 2 briques,
                             // 3633 = 1 brique, suffixe « h<N> »)
                             let ck_ui = self.current_kind();
-                            if self.category == Kind::Slope || ck_ui == Kind::Fence {
+                            // pente double 3300 : taille et forme fixes (2x2,
+                            // hauteur 7/12 de brique) — pas de réglages
+                            let pd_ui = is_pente_double(&self.selected_piece());
+                            if (self.category == Kind::Slope && !pd_ui) || ck_ui == Kind::Fence {
                                 ui.horizontal(|ui| {
                                     ui.label("Hauteur");
                                     let resp = ui.add(
@@ -8884,6 +9190,7 @@ impl eframe::App for LegoApp {
                                     }
                                     ui.label("brique(s)");
                                     if self.category == Kind::Slope
+                                        && !pd_ui
                                         && ui.checkbox(&mut self.custom_inv, "🔻 Inversée").changed()
                                     {
                                         if !self.custom_active {
@@ -8896,7 +9203,7 @@ impl eframe::App for LegoApp {
                                     }
                                 });
                             }
-                            if self.category == Kind::Slope {
+                            if self.category == Kind::Slope && !pd_ui {
                                 // angle de rampe paramétrable (pentes raides type 45° et +)
                                 ui.horizontal(|ui| {
                                     ui.label("Angle rampe");
@@ -10555,6 +10862,11 @@ fn draw_piece_3d(
 
     if is_connecteur_3651(&p.piece_type) {
         draw_c3651_3d(painter, p, z0, color, iso, c, s);
+        return;
+    }
+
+    if is_pente_double(&p.piece_type) {
+        draw_pdouble_3d(painter, p, z0, color, iso, c, s);
         return;
     }
 

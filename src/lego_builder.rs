@@ -181,6 +181,13 @@ pub const LEGO_COLORS: &[(&str, &str)] = &[
     // 0x80 (≈ 50 %) ; l'alpha est lu par hex_to_color32 (vues CPU) et
     // color_alpha (passe GPU dédiée).
     ("Transparente", "#C9E4EA80"),
+    // Variantes transparentes teintées : même teinte que la couleur opaque
+    // de la palette, avec alpha 0x80 (≈ 50 %) — comme les vrais éléments
+    // LEGO « Trans » (Trans-Yellow, Trans-Orange, Trans-Blue, Trans-Red).
+    ("Transparente jaune", "#FFDA1980"),
+    ("Transparente orange", "#FF8D3480"),
+    ("Transparente bleu", "#196BCF80"),
+    ("Transparente rouge", "#D8242480"),
 ];
 
 /// Les 14 pièces : (nom, déf) ; hauteur brique = 1, plaque = 1/3.
@@ -303,9 +310,9 @@ pub fn color_hex(name: &str) -> &'static str {
 }
 
 /// Alpha d'une couleur (1.0 = opaque) : lu dans le hex étendu #RRGGBBAA.
-/// Seule « Transparente » porte un alpha < 1 pour l'instant ; sert à
-/// séparer les pièces transparentes dans le maillage GPU (seconde passe
-/// avec blending) et à connaître l'alpha uniforme de cette passe.
+/// Les couleurs « Transparente … » portent un alpha < 1 ; sert à séparer
+/// les pièces transparentes dans le maillage GPU (seconde passe avec
+/// blending) et à connaître l'alpha uniforme de cette passe.
 pub fn color_alpha(name: &str) -> f32 {
     let h = color_hex(name).trim_start_matches('#');
     if h.len() >= 8 {
@@ -2993,6 +3000,20 @@ mod tests {
         assert_eq!(color_alpha("Inconnue"), 1.0); // repli #999999 sans alpha
         // la palette contient bien l'option
         assert!(LEGO_COLORS.iter().any(|(n, _)| *n == "Transparente"));
+        // variantes teintées : même teinte que l'opaque, alpha ≈ 50 %
+        for (nom, opaque) in [
+            ("Transparente jaune", "Jaune"),
+            ("Transparente orange", "Orange"),
+            ("Transparente bleu", "Bleu"),
+            ("Transparente rouge", "Rouge"),
+        ] {
+            let h = color_hex(nom);
+            assert_eq!(h.len(), 9, "{nom} doit avoir un hex étendu #RRGGBBAA");
+            assert!(color_alpha(nom) > 0.4 && color_alpha(nom) < 0.6, "{nom} alpha");
+            // teinte identique à la couleur opaque correspondante
+            assert_eq!(&h[..7], color_hex(opaque), "{nom} teinte");
+            assert!(LEGO_COLORS.iter().any(|(n, _)| *n == nom));
+        }
     }
 
     #[test]

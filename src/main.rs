@@ -1030,6 +1030,34 @@ fn draw_piece_preview(
         );
         return;
     }
+    if is_plaque_clip(name) {
+        // plaque clip 4085b : aperçu de dessus centré sur l'emprise
+        // étendue — le clip déborde de 0,7 stud du côté local -y
+        let Some(d) = piece_def(name) else {
+            return;
+        };
+        let (wl, hl) = (d.w as f32, d.h as f32);
+        let (mnx, mxx, mny, mxy) = emprise_clip_pc(rot, wl, hl);
+        let sc = ((rect.width() - 16.0) / (mxx - mnx).max(0.5))
+            .min((rect.height() - 16.0) / (mxy - mny).max(0.5))
+            .clamp(4.0, 22.0);
+        let ox = rect.center().x - (mnx + (mxx - mnx) / 2.0) * sc;
+        let oy = rect.center().y - (mny + (mxy - mny) / 2.0) * sc;
+        let pt = |lx: f32, ly: f32| {
+            let (bx, by) = rot_map(rot, wl, hl, lx, ly);
+            egui::pos2(ox + bx * sc, oy + by * sc)
+        };
+        draw_pc_dessus(
+            ui.painter(),
+            &pt,
+            color,
+            stroke,
+            (sc * STUD_RADIUS_STUDS).max(2.0),
+            shade(color, 10),
+            Stroke::new(1.0_f32, Color32::from_black_alpha(80)),
+        );
+        return;
+    }
     if is_plaque_bisautee(name) {
         // plaque biseautée 2450 : aperçu de dessus (pentagone + 6 tenons)
         let pt = |lx: f32, ly: f32| {
@@ -2178,6 +2206,23 @@ impl LegoApp {
                     shade(color, 10),
                     Stroke::new(1.0_f32, Color32::from_black_alpha(80)),
                     Color32::from_rgb(30, 30, 30),
+                );
+            } else if is_plaque_clip(&p.piece_type) {
+                // plaque clip 4085b vue de dessus : emprise 1x1 + tenon
+                // central, clip en U qui déborde du côté local -y (la
+                // fente traversante laisse voir ce qui est dessous)
+                let pt = |lx: f32, ly: f32| {
+                    let (bx, by) = slope_map(p.x, p.y, p.rot, 1, 1, lx, ly);
+                    rotate_pt(origin + egui::vec2(bx * cell, by * cell), center, ang)
+                };
+                draw_pc_dessus(
+                    &painter,
+                    &pt,
+                    color,
+                    piece_stroke,
+                    stud_r,
+                    shade(color, 10),
+                    Stroke::new(1.0_f32, Color32::from_black_alpha(80)),
                 );
             } else if is_plaque_bisautee(&p.piece_type) {
                 // plaque biseautée 2450 vue de dessus : pentagone + 6 tenons
@@ -4053,6 +4098,26 @@ fn projeter_pieces(model: &[Placement], vue: VueOrtho) -> Vec<PieceProj> {
         } else {
             (u0, u1)
         };
+        // plaque clip 4085b : le clip déborde du côté local -y — on étend
+        // la bande u pour inclure la fourche dans le cadrage de la vue
+        let (u0, u1) = if is_plaque_clip(&p.piece_type) {
+            if let Some(d) = piece_def(&p.piece_type) {
+                let (wl, hl) = (d.w as f32, d.h as f32);
+                let (mnx, mxx, mny, mxy) = emprise_clip_pc(p.rot, wl, hl);
+                let (wx0, wy0) = (p.x as f32 + mnx, p.y as f32 + mny);
+                let (wx1, wy1) = (p.x as f32 + mxx, p.y as f32 + mxy);
+                let (a, b) = match vue {
+                    VueOrtho::Face => (wx0, wx1),
+                    VueOrtho::Gauche => (-wy1, -wy0),
+                    VueOrtho::Droite => (wy0, wy1),
+                };
+                (u0.min(a), u1.max(b))
+            } else {
+                (u0, u1)
+            }
+        } else {
+            (u0, u1)
+        };
         let tenons = if kind == Kind::PlateHole && avec_tenons {
             plate_hole_tenons_u(p, vue)
         } else if kind == Kind::Winch && avec_tenons {
@@ -4393,6 +4458,11 @@ fn draw_vue_dessus_piece(
             mxy = mxy.max(by);
         }
         (mxx - mnx, mxy - mny, mnx, mny)
+    } else if is_plaque_clip(piece_name) {
+        // plaque clip 4085b : le clip déborde du côté local -y — on
+        // centre la vue sur l'emprise étendue (coins passés par rot_map)
+        let (mnx, mxx, mny, mxy) = emprise_clip_pc(rot, wl, hl);
+        (mxx - mnx, mxy - mny, mnx, mny)
     } else {
         (w as f32, h as f32, 0.0, 0.0)
     };
@@ -4587,6 +4657,12 @@ fn draw_vue_dessus_piece(
                 &painter, &local, wl, hl, remplir, stylo, stylo_fin, stud_r, remplir, stylo_fin,
                 fond,
             );
+        }
+        Kind::Plate if is_plaque_clip(piece_name) => {
+            // plaque clip 4085b vue de dessus (dessin technique) :
+            // emprise, tenon central, clip en U (fente traversante
+            // laissée vide — on voit le fond au travers)
+            draw_pc_dessus(&painter, &local, remplir, stylo, stud_r, remplir, stylo_fin);
         }
         Kind::Plate if is_plaque_bisautee(piece_name) => {
             // plaque biseautée 2450 vue de dessus (dessin technique) :
@@ -6003,6 +6079,76 @@ fn draw_piece_vue_complete(
                 egui::StrokeKind::Middle,
             );
         }
+        Kind::Plate if is_plaque_clip(&p.piece_type) => {
+            // plaque clip 4085b : arêtes du clip selon la vue. Le clip
+            // couvre toute la hauteur de la plaque (z0..z1) et déborde du
+            // côté local -y ; la bande u a déjà été étendue dans
+            // projeter_pieces pour les vues perpendiculaires.
+            let v_bas = z2v(z0);
+            let v_haut = z2v(z1);
+            // direction de l'observateur en repère local (vers lui)
+            let obs_local = match vue {
+                VueOrtho::Face => rot_normal(-p.rot, 0.0, -1.0),
+                VueOrtho::Gauche => rot_normal(-p.rot, -1.0, 0.0),
+                VueOrtho::Droite => rot_normal(-p.rot, 1.0, 0.0),
+            };
+            // le clip (direction locale (0,-1)) pointe-t-il vers
+            // l'observateur, à l'opposé, ou perpendiculairement ?
+            let dot = -obs_local.1;
+            if dot > 0.5 {
+                // clip vers l'observateur : fourche de face (pleine
+                // hauteur, devant le corps) et ouverture de la fente
+                let r = rect_uv(
+                    w2u(0.5 - PC_FOURCH_DEMI, -PC_DEBORD),
+                    w2u(0.5 + PC_FOURCH_DEMI, -PC_DEBORD),
+                    v_bas,
+                    v_haut,
+                );
+                painter.rect_filled(r, zero, clair);
+                painter.rect_stroke(r, zero, stylo, egui::StrokeKind::Middle);
+                for lx in [0.5 - PC_OUVERT_DEMI, 0.5 + PC_OUVERT_DEMI] {
+                    let u = w2u(lx, -PC_DEBORD);
+                    painter.line_segment(
+                        [egui::pos2(sx(u), sy(v_bas)), egui::pos2(sx(u), sy(v_haut))],
+                        stylo_fin,
+                    );
+                }
+            } else if dot < -0.5 {
+                // clip à l'opposé : caché derrière le corps -> pointillés
+                for lx in [
+                    0.5 - PC_FOURCH_DEMI,
+                    0.5 + PC_FOURCH_DEMI,
+                    0.5 - PC_OUVERT_DEMI,
+                    0.5 + PC_OUVERT_DEMI,
+                ] {
+                    let u = w2u(lx, -PC_DEBORD);
+                    ligne_pointillee(
+                        painter,
+                        egui::pos2(sx(u), sy(v_bas)),
+                        egui::pos2(sx(u), sy(v_haut)),
+                        stylo,
+                    );
+                }
+            } else {
+                // vue perpendiculaire : le débord est dans la silhouette
+                // (bande u étendue) ; jonctions de surface visibles sur le
+                // près (épaulement) et fente cachée en pointillés
+                for ly in [0.0, -PC_COL_L, -0.45] {
+                    let u = w2u(0.5, ly);
+                    painter.line_segment(
+                        [egui::pos2(sx(u), sy(v_bas)), egui::pos2(sx(u), sy(v_haut))],
+                        stylo_fin,
+                    );
+                }
+                let u_fond = w2u(0.5, -0.30);
+                ligne_pointillee(
+                    painter,
+                    egui::pos2(sx(u_fond), sy(v_bas)),
+                    egui::pos2(sx(u_fond), sy(v_haut)),
+                    stylo,
+                );
+            }
+        }
         _ => {}
     }
 }
@@ -7199,6 +7345,116 @@ fn draw_pj_3d(
     // tenon central creux (effet tube : fond sombre + paroi interne)
     let (bx, by) = slope_map(p.x, p.y, p.rot, 1, 2, PJ_TENON.0, PJ_TENON.1);
     draw_stud_3d(painter, iso, bx, by, z1, color, c, s, true);
+}
+
+/// Emprise tournée (mnx, mxx, mny, mxy) d'une plaque clip 4085b :
+/// empreinte 1x1 + débord du clip (côté local -y), coins passés par
+/// rot_map — utilisée pour centrer les aperçus et étendre les cadrages.
+fn emprise_clip_pc(rot: i32, wl: f32, hl: f32) -> (f32, f32, f32, f32) {
+    let mut mnx = f32::INFINITY;
+    let mut mxx = f32::NEG_INFINITY;
+    let mut mny = f32::INFINITY;
+    let mut mxy = f32::NEG_INFINITY;
+    for (lx, ly) in [
+        (0.0, 0.0),
+        (wl, 0.0),
+        (wl, hl),
+        (0.0, hl),
+        (0.5 - PC_FOURCH_DEMI, -PC_DEBORD),
+        (0.5 + PC_FOURCH_DEMI, -PC_DEBORD),
+    ] {
+        let (bx, by) = rot_map(rot, wl, hl, lx, ly);
+        mnx = mnx.min(bx);
+        mxx = mxx.max(bx);
+        mny = mny.min(by);
+        mxy = mxy.max(by);
+    }
+    (mnx, mxx, mny, mxy)
+}
+
+/// Vue de dessus de la plaque clip 4085b : emprise 1x1 + tenon central,
+/// clip en U sur le côté local -y (col, épaules évasées, bras, fente à
+/// fond arrondi ouverte à l'extrémité). Remplissage par tranches
+/// verticales (la fente traversante reste vide) et contour en polyligne.
+/// `pt` mappe le repère local (tourné) vers l'écran.
+fn draw_pc_dessus(
+    painter: &egui::Painter,
+    pt: &impl Fn(f32, f32) -> Pos2,
+    couleur: Color32,
+    stylo: Stroke,
+    stud_r: f32,
+    stud_fill: Color32,
+    stud_stroke: Stroke,
+) {
+    // emprise 1x1
+    let quad: Vec<Pos2> = vec![pt(0.0, 0.0), pt(1.0, 0.0), pt(1.0, 1.0), pt(0.0, 1.0)];
+    painter.add(egui::Shape::convex_polygon(quad, couleur, stylo));
+    // clip : remplissage par tranches (léger chevauchement pour éviter
+    // les coutures d'anticrénelage entre tranches adjacentes)
+    for (lx0, ly0, lx1, ly1) in pc_tranches(28) {
+        let q = vec![
+            pt(lx0, ly0 - 0.004),
+            pt(lx1, ly0 - 0.004),
+            pt(lx1, ly1 + 0.004),
+            pt(lx0, ly1 + 0.004),
+        ];
+        painter.add(egui::Shape::convex_polygon(q, couleur, Stroke::NONE));
+    }
+    // contour du clip (polyligne ouverte, du col gauche au col droit)
+    let contour: Vec<Pos2> = pc_contour().iter().map(|&(lx, ly)| pt(lx, ly)).collect();
+    painter.add(egui::Shape::line(contour, stylo));
+    // tenon central
+    let cc = pt(0.5, 0.5);
+    painter.circle(cc, stud_r, stud_fill, stud_stroke);
+}
+
+/// Rendu 3D (painter iso) de la plaque clip 4085b : boîte 1x1 + tenon
+/// central + clip en U découpé en tranches verticales (col, épaules,
+/// bras ; la fente à fond arrondi reste vide entre les bras).
+fn draw_pc_3d(
+    painter: &egui::Painter,
+    p: &Placement,
+    z0: f32,
+    color: Color32,
+    iso: &impl Fn(f32, f32, f32) -> Pos2,
+    c: f32,
+    s: f32,
+) {
+    let z1 = z0 + piece_height_of(&p.piece_type);
+    let map3 = |lx: f32, ly: f32, z: f32| -> [f32; 3] {
+        let (bx, by) = slope_map(p.x, p.y, p.rot, 1, 1, lx, ly);
+        [bx, by, z]
+    };
+    let view = |nx: f32, ny: f32, nz: f32| -> f32 {
+        let (nx, ny) = rot_normal(p.rot, nx, ny);
+        let rnx = nx * c - ny * s;
+        let rny = nx * s + ny * c;
+        rnx + rny + VIEW_Z * nz
+    };
+    let (vx, vy) = (c + s, c - s);
+    let depth = |q: [f32; 3]| q[0] * vx + q[1] * vy + q[2] * VIEW_Z;
+    let face_col = |dot: f32| shade(color, (-18.0 + 22.0 * dot / 1.4142).round() as i32);
+    let mut faces: Vec<(f32, Face3d)> = Vec::new();
+    // corps 1x1
+    push_box3d(
+        &mut faces, &map3, &view, &depth, iso, &face_col, 0.0, 1.0, 0.0, 1.0, z0, z1, true,
+    );
+    // clip en tranches verticales
+    for (lx0, ly0, lx1, ly1) in pc_tranches(20) {
+        push_box3d(
+            &mut faces, &map3, &view, &depth, iso, &face_col, lx0, lx1, ly0, ly1, z0, z1, false,
+        );
+    }
+    faces.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+    for (_, f) in &faces {
+        match f {
+            Face3d::Quad(q, col) => fill_quad(painter, *q, *col),
+            Face3d::Disc(ctr, rim, col) => fill_star(painter, *ctr, rim, *col),
+        }
+    }
+    // tenon central
+    let (bx, by) = slope_map(p.x, p.y, p.rot, 1, 1, 0.5, 0.5);
+    draw_stud_3d(painter, iso, bx, by, z1, color, c, s, false);
 }
 
 fn draw_pin_2d(
@@ -8406,6 +8662,41 @@ fn draw_piece_front(painter: &egui::Painter, rect: egui::Rect, piece_type: &str,
             ligne_pointillee(painter, p_at(u, 0.0), p_at(u, v_trou), pointille);
         }
         ligne_pointillee(painter, p_at(-0.8, v_trou), p_at(0.8, v_trou), pointille);
+        return;
+    }
+
+    if is_plaque_clip(piece_type) {
+        // plaque clip 4085b vue de face (rot 0, clip vers l'observateur) :
+        // corps 1 tenon de large, fourche du clip en avant (pleine
+        // hauteur de plaque), ouverture de la fente, tenon central
+        let v_top = PLATE_HEIGHT * LAYER_IN_STUDS; // 0,4 stud
+        let sc = ((rect.width() - 16.0) / 1.4)
+            .min((rect.height() - 16.0) / 0.9)
+            .min(MAX_S)
+            .max(4.0);
+        let ccx = rect.center().x;
+        let y_base = rect.center().y + 0.31 * sc;
+        let p_at = |u: f32, v: f32| egui::pos2(ccx + u * sc, y_base - v * sc);
+        // corps
+        let r = egui::Rect::from_min_max(p_at(-0.5, v_top), p_at(0.5, 0.0));
+        painter.rect_filled(r, zero, col);
+        painter.rect_stroke(r, zero, edge_stroke, egui::StrokeKind::Middle);
+        // fourche du clip en avant (un peu plus claire)
+        let rf =
+            egui::Rect::from_min_max(p_at(-PC_FOURCH_DEMI, v_top), p_at(PC_FOURCH_DEMI, 0.0));
+        painter.rect_filled(rf, zero, shade(col, 14));
+        painter.rect_stroke(rf, zero, edge_stroke, egui::StrokeKind::Middle);
+        // ouverture de la fente (parois visibles de face)
+        for u in [-PC_OUVERT_DEMI, PC_OUVERT_DEMI] {
+            painter.line_segment([p_at(u, 0.0), p_at(u, v_top)], edge_stroke);
+        }
+        // tenon central sur le dessus
+        let rt = egui::Rect::from_min_max(
+            p_at(-STUD_RADIUS_STUDS, v_top + 0.225),
+            p_at(STUD_RADIUS_STUDS, v_top),
+        );
+        painter.rect_filled(rt, zero, shade(col, 14));
+        painter.rect_stroke(rt, zero, edge_stroke, egui::StrokeKind::Middle);
         return;
     }
 
@@ -11339,6 +11630,11 @@ fn draw_piece_3d(
 
     if is_plaque_jumper(&p.piece_type) {
         draw_pj_3d(painter, p, z0, color, iso, c, s);
+        return;
+    }
+
+    if is_plaque_clip(&p.piece_type) {
+        draw_pc_3d(painter, p, z0, color, iso, c, s);
         return;
     }
 

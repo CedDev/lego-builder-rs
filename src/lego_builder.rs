@@ -285,6 +285,13 @@ pub const PIECES: &[(&str, PieceDef)] = &[
     ("Pente double 2x2", PieceDef { w: 2, h: 2, kind: Kind::Slope, smooth: false, stud_holes: false }),
     ("Plaque biseautée 3x3", PieceDef { w: 3, h: 3, kind: Kind::Plate, smooth: false, stud_holes: false }),
     ("Plaque jumper 1x2", PieceDef { w: 1, h: 2, kind: Kind::Plate, smooth: false, stud_holes: false }),
+    // plaque clip 4085b « Plate 1x1 with U Clip Thin (Vertical Grip) »
+    // (LDraw 4085b.dat + p/clip10.dat) : plaque 1x1 avec un tenon central
+    // et, sur le côté local -y, un clip en U vertical (col, épaules
+    // évasées, deux bras, fente à fond arrondi ouverte à l'extrémité) qui
+    // déborde de 0,7 stud et couvre toute la hauteur de la plaque —
+    // catégorie Briques & Plates (taille figée 1x1)
+    ("Plaque clip 1x1", PieceDef { w: 1, h: 1, kind: Kind::Plate, smooth: false, stud_holes: false }),
 ];
 
 pub fn color_hex(name: &str) -> &'static str {
@@ -511,7 +518,7 @@ fn parse_piece_name(name: &str) -> Option<PieceDef> {
     };
     let kind = match prefix {
         "Brique" => Kind::Brick,
-        "Plaque" | "Plaque biseautée" | "Plaque jumper" => Kind::Plate,
+        "Plaque" | "Plaque biseautée" | "Plaque jumper" | "Plaque clip" => Kind::Plate,
         "Rond" => Kind::Round,
         "Plaque ronde" => Kind::RoundPlate,
         "Pente" | "Sloped Brick" | "Pente double" => Kind::Slope,
@@ -555,6 +562,10 @@ fn parse_piece_name(name: &str) -> Option<PieceDef> {
     }
     // plaque jumper 15573 : géométrie dédiée, taille figée 1x2
     if prefix == "Plaque jumper" && (w, h) != (1, 2) {
+        return None;
+    }
+    // plaque clip 4085b : géométrie dédiée, taille figée 1x1
+    if prefix == "Plaque clip" && (w, h) != (1, 1) {
         return None;
     }
     // arche : 2 briques de haut à partir de 6 studs de long (3307/3308)
@@ -994,6 +1005,154 @@ pub const PJ_RAINURE: (f32, f32, f32, f32) = (0.2, 0.2, 0.8, 1.8);
 /// Profondeur de la rainure : 4 LDU sur 8 = 1/6 de brique (moitié de
 /// l'épaisseur de la plaque).
 pub const PJ_RAINURE_PROF: f32 = 1.0 / 6.0;
+
+/// Plaque clip 4085b « Plate 1x1 with U Clip Thin (Vertical Grip) » :
+/// plaque 1x1 (1/3 de brique) avec un tenon central et, sur le côté local
+/// -y, un clip en U vertical décodé de LDraw 4085b.dat + p/clip10.dat
+/// (géométrie vérifiée par rasterisation de la projection de dessus) :
+/// col de 0,4 stud de large sur 0,175 stud, épaules évasées jusqu'à
+/// 0,656 stud de large, deux bras jusqu'à 0,7 stud au-delà du bord, et
+/// une fente traversante (ouverte en haut et en bas) de 0,4 stud de
+/// diamètre à fond arrondi (disque r=0,2 centré à 0,5 stud du bord)
+/// dont l'ouverture à l'extrémité est plus étroite (0,37 stud) — pince
+/// ressort qui retient une barre verticale. Le clip couvre toute la
+/// hauteur de la plaque. Repère local : x∈[0,1], y∈[0,1], clip en y<0.
+pub fn is_plaque_clip(name: &str) -> bool {
+    name.starts_with("Plaque clip")
+}
+
+/// Demi-largeur du col du clip (4 LDU = 0,2 stud).
+pub const PC_COL_DEMI: f32 = 0.2;
+/// Longueur du col avant l'évasement des épaules (3,5 LDU = 0,175 stud).
+pub const PC_COL_L: f32 = 0.175;
+/// Débord total du clip au-delà du bord local y=0 (14 LDU = 0,7 stud).
+pub const PC_DEBORD: f32 = 0.7;
+/// Demi-largeur hors tout de la fourche (6,56 LDU ≈ 0,328 stud).
+pub const PC_FOURCH_DEMI: f32 = 0.328;
+/// Rayon du fond arrondi de la fente (4 LDU = 0,2 stud) ; le disque est
+/// centré en (0,5 ; -0,5) en repère local.
+pub const PC_ARC_R: f32 = 0.2;
+/// Demi-largeur de l'ouverture de la fente aux extrémités des bras
+/// (3,70 LDU = 0,185 stud) — plus étroite que le diamètre de la fente
+/// (0,4 stud) : c'est la pince ressort qui retient la barre.
+pub const PC_OUVERT_DEMI: f32 = 0.185;
+/// Ordonnée locale de la jonction entre le fond arrondi et les parois
+/// droites de l'ouverture : -0,5 - √(0,2² − 0,185²) ≈ -0,576.
+pub const PC_JONCTION_LY: f32 = -0.576;
+
+/// Demi-largeur extérieure du clip à l'ordonnée locale ly (≤ 0) : col
+/// droit puis épaules évasées (points relevés sur la projection LDraw),
+/// puis parois droites des bras jusqu'à l'extrémité.
+pub fn pc_demi_ext(ly: f32) -> f32 {
+    // points (ly, demi-largeur) mesurés sur le rendu LDraw
+    const PTS: &[(f32, f32)] = &[
+        (0.0, PC_COL_DEMI),
+        (-PC_COL_L, PC_COL_DEMI),
+        (-0.25, 0.2425),
+        (-0.30, 0.2875),
+        (-0.40, 0.320),
+        (-0.45, PC_FOURCH_DEMI),
+        (-PC_DEBORD, PC_FOURCH_DEMI),
+    ];
+    if ly >= 0.0 {
+        return PC_COL_DEMI;
+    }
+    if ly <= -PC_DEBORD {
+        return PC_FOURCH_DEMI;
+    }
+    for w in PTS.windows(2) {
+        let (l0, d0) = w[0];
+        let (l1, d1) = w[1];
+        if ly <= l0 && ly >= l1 {
+            let t = (ly - l0) / (l1 - l0);
+            return d0 + (d1 - d0) * t;
+        }
+    }
+    PC_FOURCH_DEMI
+}
+
+/// Demi-largeur de la fente (vide) à l'ordonnée locale ly : disque de
+/// rayon PC_ARC_R centré en (0,5 ;-0,5) pour le fond arrondi (nul au-delà
+/// de ly=-0,30, maximal à ly=-0,5), puis canal droit de demi-largeur
+/// PC_OUVERT_DEMI vers l'ouverture.
+pub fn pc_demi_fente(ly: f32) -> f32 {
+    if ly >= PC_JONCTION_LY {
+        let dy = ly + 0.5;
+        (PC_ARC_R * PC_ARC_R - dy * dy).max(0.0).sqrt()
+    } else {
+        PC_OUVERT_DEMI
+    }
+}
+
+/// Intervalles pleins (lx0, lx1) de la section horizontale du clip à
+/// l'ordonnée locale ly (≤ 0) : un seul intervalle dans le col et les
+/// épaules, deux dans la fourche (bras séparés par la fente).
+pub fn pc_intervalles(ly: f32) -> Vec<(f32, f32)> {
+    let de = pc_demi_ext(ly);
+    let df = pc_demi_fente(ly);
+    if df <= 1e-4 {
+        vec![(0.5 - de, 0.5 + de)]
+    } else {
+        vec![(0.5 - de, 0.5 - df), (0.5 + df, 0.5 + de)]
+    }
+}
+
+/// Découpage du clip en tranches verticales (boîtes locales
+/// (lx0, ly0, lx1, ly1), clip en y < 0) pour les rendus 3D : `n` tranches
+/// le long de y qui approximent col, épaules, bras et fente à fond
+/// arrondi (la fente reste vide entre les bras).
+pub fn pc_tranches(n: usize) -> Vec<(f32, f32, f32, f32)> {
+    let n = n.max(4);
+    let mut v = Vec::new();
+    for i in 0..n {
+        let ly0 = -PC_DEBORD * (i + 1) as f32 / n as f32;
+        let ly1 = -PC_DEBORD * i as f32 / n as f32;
+        let lym = (ly0 + ly1) / 2.0;
+        for (lx0, lx1) in pc_intervalles(lym) {
+            if lx1 - lx0 > 1e-4 {
+                v.push((lx0, ly0, lx1, ly1));
+            }
+        }
+    }
+    v
+}
+
+/// Contour du clip (polyligne ouverte, du coin gauche du col sur le bord
+/// de la plaque jusqu'au coin droit) pour les vues de dessus : bord
+/// extérieur gauche, extrémité du bras gauche, paroi et fond arrondi de
+/// la fente, extrémité du bras droit, bord extérieur droit.
+pub fn pc_contour() -> Vec<(f32, f32)> {
+    let mut pts: Vec<(f32, f32)> = Vec::new();
+    // bord extérieur gauche (col -> épaule -> bras), échantillonné
+    let n = 24;
+    for i in 0..=n {
+        let ly = -PC_DEBORD * i as f32 / n as f32;
+        pts.push((0.5 - pc_demi_ext(ly), ly));
+    }
+    // extrémité du bras gauche puis paroi droite de la fente
+    pts.push((0.5 - PC_OUVERT_DEMI, -PC_DEBORD));
+    pts.push((0.5 - PC_OUVERT_DEMI, PC_JONCTION_LY));
+    // fond arrondi : arc du disque r=PC_ARC_R centré (0,5 ;-0,5), de la
+    // jonction gauche (angle ~-158°) à la jonction droite (angle ~-22°
+    // moins 2π) en balayant par le sommet (0,5 ;-0,3) côté plaque
+    let dy_j = PC_JONCTION_LY + 0.5;
+    let a_debut = dy_j.atan2(-PC_OUVERT_DEMI);
+    let a_fin = dy_j.atan2(PC_OUVERT_DEMI) - 2.0 * std::f32::consts::PI;
+    const NA: usize = 16;
+    for k in 1..NA {
+        let a = a_debut + (a_fin - a_debut) * k as f32 / NA as f32;
+        pts.push((0.5 + PC_ARC_R * a.cos(), -0.5 + PC_ARC_R * a.sin()));
+    }
+    // paroi droite puis extrémité du bras droit
+    pts.push((0.5 + PC_OUVERT_DEMI, PC_JONCTION_LY));
+    pts.push((0.5 + PC_OUVERT_DEMI, -PC_DEBORD));
+    // bord extérieur droit (bras -> épaule -> col), remontant vers la plaque
+    for i in (0..=n).rev() {
+        let ly = -PC_DEBORD * i as f32 / n as f32;
+        pts.push((0.5 + pc_demi_ext(ly), ly));
+    }
+    pts
+}
 
 /// Hauteur totale de la pente double 3300 (14 LDU = 7/12 de brique).
 pub const PENTE_DOUBLE_H: f32 = 7.0 / 12.0;
@@ -2862,6 +3021,59 @@ mod tests {
         // le tenon central tombe dans la rainure vue de dessus (cohérent :
         // la rainure passe sous le tenon)
         assert!(PJ_TENON.0 > x0 && PJ_TENON.0 < x1 && PJ_TENON.1 > y0 && PJ_TENON.1 < y1);
+    }
+
+    #[test]
+    fn test_plaque_clip_4085b() {
+        // variante détectée par le préfixe du nom
+        assert!(is_plaque_clip("Plaque clip 1x1"));
+        assert!(!is_plaque_clip("Plaque 1x1"));
+        assert!(!is_plaque_clip("Plaque jumper 1x2"));
+        // preset et parsing (taille figée 1x1)
+        assert_eq!(piece_dims("Plaque clip 1x1", 0), (1, 1, Kind::Plate));
+        assert_eq!(piece_dims("Plaque clip 1x1", 90), (1, 1, Kind::Plate));
+        assert!(piece_def("Plaque clip 1x1").is_some());
+        assert!(parse_piece_name("Plaque clip 1x1").is_some());
+        assert!(parse_piece_name("Plaque clip 2x2").is_none());
+        assert!(parse_piece_name("Plaque clip 1x2").is_none());
+        // hauteur de plaque et tenon présent
+        assert!((piece_height_of("Plaque clip 1x1") - 1.0 / 3.0).abs() < 1e-6);
+        // section du col : un seul intervalle plein de 0,3 à 0,7
+        let iv = pc_intervalles(-0.1);
+        assert_eq!(iv.len(), 1);
+        assert!((iv[0].0 - 0.3).abs() < 1e-4 && (iv[0].1 - 0.7).abs() < 1e-4);
+        // section dans la fourche : deux bras séparés par la fente
+        let iv = pc_intervalles(-0.6);
+        assert_eq!(iv.len(), 2);
+        assert!((iv[0].1 - (0.5 - PC_OUVERT_DEMI)).abs() < 1e-4);
+        assert!((iv[1].0 - (0.5 + PC_OUVERT_DEMI)).abs() < 1e-4);
+        assert!((iv[0].0 - (0.5 - PC_FOURCH_DEMI)).abs() < 1e-4);
+        // fond de fente : fermé au-delà de ly=-0,30, diamètre maximal
+        // (0,4 stud) au centre du disque (ly=-0,5), ouverture plus
+        // étroite (pince ressort) vers l'extrémité
+        assert!(pc_demi_fente(-0.29) <= 1e-4);
+        assert!((pc_demi_fente(-0.5) - PC_ARC_R).abs() < 1e-4);
+        assert!(pc_demi_fente(-0.65) < pc_demi_fente(-0.5));
+        assert!((pc_demi_fente(-0.65) - PC_OUVERT_DEMI).abs() < 1e-4);
+        // épaules : le col (0,4 de large) s'évase jusqu'à la fourche
+        assert!(pc_demi_ext(-0.1) < pc_demi_ext(-0.35));
+        assert!((pc_demi_ext(-0.6) - PC_FOURCH_DEMI).abs() < 1e-4);
+        // les tranches couvrent tout le débord sans déborder
+        let tr = pc_tranches(24);
+        assert!(!tr.is_empty());
+        for (lx0, ly0, lx1, ly1) in &tr {
+            assert!(lx1 > lx0 && ly1 > ly0);
+            assert!(*ly0 >= -PC_DEBORD - 1e-4 && *ly1 <= 1e-4);
+            assert!(*lx0 >= 0.5 - PC_FOURCH_DEMI - 1e-4);
+            assert!(*lx1 <= 0.5 + PC_FOURCH_DEMI + 1e-4);
+        }
+        // le contour commence et finit sur le bord de la plaque (ly=0)
+        let c = pc_contour();
+        assert!(c.len() > 20);
+        assert!(c[0].1.abs() < 1e-4 && c[c.len() - 1].1.abs() < 1e-4);
+        // ... et son point le plus bas est l'extrémité des bras
+        let ly_min = c.iter().map(|p| p.1).fold(f32::INFINITY, f32::min);
+        assert!((ly_min + PC_DEBORD).abs() < 1e-4);
     }
 
     #[test]

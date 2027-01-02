@@ -27,7 +27,7 @@ use crate::lego_builder::{
     WINCH_SLAB_H, WINCH_WALL_T, WINCH_WALL_TOP,
     PIN_AXLE_BORE_R, PIN_AXLE_LA, PIN_AXLE_SHAFT_R, PIN_AXLE_WA,
     PIN_BORE_R, PIN_HEAD_R, PIN_TIP_R, RACK_TOOTH_H, RACK_TOOTH_LEAN, RACK_TOOTH_T,
-    is_pente_double, is_plaque_bisautee, is_plaque_jumper, PB_CONTOUR, PB_TENONS, PJ_TENON,
+    is_pente_double, is_plaque_bisautee, is_plaque_clip, is_plaque_jumper, pc_tranches, PB_CONTOUR, PB_TENONS, PJ_TENON,
     PJ_TROU_R, PENTE_DOUBLE_DALLE, PENTE_DOUBLE_H,
     c3651_profil, is_connecteur_3651, C3651_AXE_Z, C3651_COLLIER_R, C3651_CORPS_H,
     C3651_CROIX_LA, C3651_CROIX_WA, C3651_PIN_BAGUE_R, C3651_PIN_R, C3651_PIN_Y,
@@ -1808,6 +1808,29 @@ pub fn build_mesh(model: &[Placement]) -> (Vec<f32>, Vec<f32>) {
                 let b = [bx + PJ_TROU_R * t1.cos(), by + PJ_TROU_R * t1.sin(), zt];
                 mb.tri(c3, a, b, [0.0, 0.0, 1.0], dark);
                 mb.tri(c3, b, a, [0.0, 0.0, 1.0], dark); // enroulement inverse
+            }
+            continue;
+        }
+        if is_plaque_clip(&p.piece_type) {
+            // plaque clip 4085b : boîte 1x1 + tenon central + clip en U
+            // découpé en tranches verticales (col, épaules, bras ; la
+            // fente à fond arrondi reste vide entre les bras)
+            add_box(&mut mb, x, y, z0, wf, hf, z1, col);
+            let (sx, sy) = slope_map(p.x, p.y, p.rot, 1, 1, 0.5, 0.5);
+            add_stud(&mut mb, sx, sy, z1, col);
+            for (lx0, ly0, lx1, ly1) in pc_tranches(24) {
+                let (ax, ay) = slope_map(p.x, p.y, p.rot, 1, 1, lx0, ly0);
+                let (bx, by) = slope_map(p.x, p.y, p.rot, 1, 1, lx1, ly1);
+                add_box(
+                    &mut mb,
+                    ax.min(bx),
+                    ay.min(by),
+                    z0,
+                    (bx - ax).abs(),
+                    (by - ay).abs(),
+                    z1,
+                    col,
+                );
             }
             continue;
         }

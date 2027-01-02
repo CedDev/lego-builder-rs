@@ -104,7 +104,13 @@ fn hex_to_color32(hex: &str) -> Color32 {
     let r = u8::from_str_radix(&h[0..2], 16).unwrap_or(153);
     let g = u8::from_str_radix(&h[2..4], 16).unwrap_or(153);
     let b = u8::from_str_radix(&h[4..6], 16).unwrap_or(153);
-    Color32::from_rgb(r, g, b)
+    // hex étendu #RRGGBBAA (couleur « Transparente ») : alpha optionnel
+    let a = if h.len() >= 8 {
+        u8::from_str_radix(&h[6..8], 16).unwrap_or(255)
+    } else {
+        255
+    };
+    Color32::from_rgba_unmultiplied(r, g, b, a)
 }
 
 fn bl(hex: &str) -> Color32 {
@@ -113,7 +119,8 @@ fn bl(hex: &str) -> Color32 {
 
 fn shade(color: Color32, amt: i32) -> Color32 {
     let f = |v: u8| -> u8 { (v as i32 + amt).clamp(0, 255) as u8 };
-    Color32::from_rgb(f(color.r()), f(color.g()), f(color.b()))
+    // from_rgba_unmultiplied : préserve l'alpha (couleur « Transparente »)
+    Color32::from_rgba_unmultiplied(f(color.r()), f(color.g()), f(color.b()), color.a())
 }
 
 fn rotate_pt(p: Pos2, center: Pos2, ang: f32) -> Pos2 {
@@ -1526,6 +1533,7 @@ struct LegoApp {
     gl_cb: Arc<dyn std::any::Any + Send + Sync>,
     gl_cache_key: u64,
     gl_cache_verts: Arc<Vec<f32>>,
+    gl_cache_verts_trans: Arc<Vec<f32>>,
 }
 
 impl LegoApp {
@@ -1585,6 +1593,7 @@ impl LegoApp {
             gl_cb,
             gl_cache_key: 0,
             gl_cache_verts: Arc::new(Vec::new()),
+            gl_cache_verts_trans: Arc::new(Vec::new()),
         }
     }
 
@@ -3197,7 +3206,9 @@ impl LegoApp {
             // dans un callback de peinture egui (z-buffer, éclairage GPU).
             let key = model_hash(&self.model);
             if key != self.gl_cache_key {
-                self.gl_cache_verts = Arc::new(gl3d::build_mesh(&self.model));
+                let (vo, vt) = gl3d::build_mesh(&self.model);
+                self.gl_cache_verts = Arc::new(vo);
+                self.gl_cache_verts_trans = Arc::new(vt);
                 self.gl_cache_key = key;
             }
             let cam = gl3d::compute_camera(
@@ -3209,8 +3220,17 @@ impl LegoApp {
             );
             {
                 let mut sh = self.gl_shared.lock().unwrap();
+                // alpha de la passe transparente : le plus petit alpha des
+                // couleurs du modèle (1.0 si aucune pièce transparente)
+                let alpha_trans = self
+                    .model
+                    .iter()
+                    .map(|p| color_alpha(&p.color))
+                    .fold(1.0_f32, f32::min);
                 sh.scene = Some(gl3d::Scene {
                     vertices: self.gl_cache_verts.clone(),
+                    vertices_trans: self.gl_cache_verts_trans.clone(),
+                    alpha_trans,
                     mvp: cam.mvp,
                     nmat: cam.nmat,
                 });
@@ -4079,7 +4099,7 @@ fn est_cachee(liste: &[PieceProj], i: usize) -> bool {
 /// pastel des vues techniques.
 fn eclaircir(c: Color32, part: f32) -> Color32 {
     let f = |v: u8| (v as f32 + (255.0 - v as f32) * part).round() as u8;
-    Color32::from_rgb(f(c.r()), f(c.g()), f(c.b()))
+    Color32::from_rgba_unmultiplied(f(c.r()), f(c.g()), f(c.b()), c.a())
 }
 
 /// Ligne pointillée (arêtes cachées) entre deux points écran.

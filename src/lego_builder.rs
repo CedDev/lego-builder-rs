@@ -177,6 +177,10 @@ pub const LEGO_COLORS: &[(&str, &str)] = &[
     ("Bleu clair", "#C8D9E1"),   // BrickLink : Light Blue
     ("Vert clair", "#D7EED1"),   // BrickLink : Light Green
     ("Beige", "#E4CD9E"),        // BrickLink : Beige
+    // Transparente : hex étendu #RRGGBBAA — teinte « clear » LEGO avec alpha
+    // 0x80 (≈ 50 %) ; l'alpha est lu par hex_to_color32 (vues CPU) et
+    // color_alpha (passe GPU dédiée).
+    ("Transparente", "#C9E4EA80"),
 ];
 
 /// Les 14 pièces : (nom, déf) ; hauteur brique = 1, plaque = 1/3.
@@ -289,6 +293,21 @@ pub fn color_hex(name: &str) -> &'static str {
         .find(|(n, _)| *n == name)
         .map(|(_, h)| *h)
         .unwrap_or("#999999")
+}
+
+/// Alpha d'une couleur (1.0 = opaque) : lu dans le hex étendu #RRGGBBAA.
+/// Seule « Transparente » porte un alpha < 1 pour l'instant ; sert à
+/// séparer les pièces transparentes dans le maillage GPU (seconde passe
+/// avec blending) et à connaître l'alpha uniforme de cette passe.
+pub fn color_alpha(name: &str) -> f32 {
+    let h = color_hex(name).trim_start_matches('#');
+    if h.len() >= 8 {
+        u8::from_str_radix(&h[6..8], 16)
+            .map(|a| a as f32 / 255.0)
+            .unwrap_or(1.0)
+    } else {
+        1.0
+    }
 }
 
 pub fn piece_def(piece_type: &str) -> Option<PieceDef> {
@@ -2802,6 +2821,19 @@ mod tests {
             aire += x1 * y2 - x2 * y1;
         }
         assert!((aire / 2.0 - 7.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_couleur_transparente() {
+        // la couleur « Transparente » existe avec un hex étendu #RRGGBBAA
+        assert_eq!(color_hex("Transparente"), "#C9E4EA80");
+        assert!(color_alpha("Transparente") > 0.4 && color_alpha("Transparente") < 0.6);
+        // les couleurs classiques restent opaques
+        assert_eq!(color_alpha("Rouge"), 1.0);
+        assert_eq!(color_alpha("Bleu"), 1.0);
+        assert_eq!(color_alpha("Inconnue"), 1.0); // repli #999999 sans alpha
+        // la palette contient bien l'option
+        assert!(LEGO_COLORS.iter().any(|(n, _)| *n == "Transparente"));
     }
 
     #[test]

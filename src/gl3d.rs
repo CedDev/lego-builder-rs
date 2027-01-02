@@ -17,7 +17,7 @@ use eframe::egui;
 use glow::HasContext;
 
 use crate::lego_builder::{
-    axle_cross, axle_spec, color_hex, gear_geom, gear_lightening_holes, gear_outline, hole_positions,
+    axle_cross, axle_spec, color_alpha, color_hex, gear_geom, gear_lightening_holes, gear_outline, hole_positions,
     is_axle_pin, is_connecteur, is_tire, piece_def, piece_dims, piece_height_of, piece_smooth, pin_profile_of,
     pin_profile_axle, rack_teeth, slope_angle_of,
     wheel_holes, norm_rot, rot_normal, wheel_outline, Kind, Placement, GRID_H, GRID_W, LAYER_IN_STUDS,
@@ -1752,8 +1752,12 @@ fn add_rack(mb: &mut MeshBuilder, p: &Placement, wl: i32, hl: i32, z0: f32, z1: 
 
 /// Maillage complet de la scène (plateau + modèle), en coordonnées plateau :
 /// x/y en studs, z en hauteurs de brique (comme la vue painter).
-pub fn build_mesh(model: &[Placement]) -> Vec<f32> {
+/// Maillage de la scène en DEUX tampons : (opaque, transparent). Les pièces
+/// dont la couleur a un alpha < 1 (« Transparente ») vont dans le second,
+/// dessiné en seconde passe avec blending (voir paint).
+pub fn build_mesh(model: &[Placement]) -> (Vec<f32>, Vec<f32>) {
     let mut mb = MeshBuilder::new();
+    let mut mbt = MeshBuilder::new();
     // plateau au sol
     let g = rgb(BL_LBG);
     mb.quad(
@@ -1771,6 +1775,12 @@ pub fn build_mesh(model: &[Placement]) -> Vec<f32> {
         let z0 = p.z0();
         let z1 = z0 + bh;
         let col = rgb(color_hex(&p.color));
+        // pièces transparentes -> second tampon (passe blending dédiée)
+        let mut mb: &mut MeshBuilder = if color_alpha(&p.color) < 0.99 {
+            &mut mbt
+        } else {
+            &mut mb
+        };
         let (x, y) = (p.x as f32, p.y as f32);
         let (wf, hf) = (w as f32, h as f32);
         if is_plaque_bisautee(&p.piece_type) {
@@ -2444,7 +2454,7 @@ pub fn build_mesh(model: &[Placement]) -> Vec<f32> {
             }
         }
     }
-    mb.v
+    (mb.v, mbt.v)
 }
 
 // ---------------------------------------------------------------------------
@@ -2453,6 +2463,10 @@ pub fn build_mesh(model: &[Placement]) -> Vec<f32> {
 
 pub struct Scene {
     pub vertices: Arc<Vec<f32>>,
+    /// Pièces transparentes (couleur à alpha < 1), dessinées en seconde passe.
+    pub vertices_trans: Arc<Vec<f32>>,
+    /// Alpha uniforme de la passe transparente (1.0 si aucune pièce).
+    pub alpha_trans: f32,
     pub mvp: [f32; 16],
     pub nmat: [f32; 9],
 }
@@ -2471,6 +2485,7 @@ struct Renderer {
     u_mvp: glow::NativeUniformLocation,
     u_nmat: glow::NativeUniformLocation,
     u_light: glow::NativeUniformLocation,
+    u_alpha: glow::NativeUniformLocation,
 }
 
 fn parse_gl_version(s: &str) -> (u32, u32) {
@@ -2502,12 +2517,13 @@ void main() {
 in vec3 v_nrm;
 in vec3 v_col;
 uniform vec3 u_light;
+uniform float u_alpha;
 out vec4 f_col;
 void main() {
     vec3 n = normalize(v_nrm);
     float diff = max(dot(n, normalize(u_light)), 0.0);
     vec3 c = v_col * (0.45 + 0.55 * diff);
-    f_col = vec4(c, 1.0);
+    f_col = vec4(c, u_alpha);
 }
 "#,
         )
@@ -2531,11 +2547,12 @@ void main() {
 varying vec3 v_nrm;
 varying vec3 v_col;
 uniform vec3 u_light;
+uniform float u_alpha;
 void main() {
     vec3 n = normalize(v_nrm);
     float diff = max(dot(n, normalize(u_light)), 0.0);
     vec3 c = v_col * (0.45 + 0.55 * diff);
-    gl_FragColor = vec4(c, 1.0);
+    gl_FragColor = vec4(c, u_alpha);
 }
 "#,
         )
@@ -2580,6 +2597,7 @@ impl Renderer {
             let u_mvp = gl.get_uniform_location(prog, "u_mvp").ok_or("uniform u_mvp introuvable")?;
             let u_nmat = gl.get_uniform_location(prog, "u_nmat").ok_or("uniform u_nmat introuvable")?;
             let u_light = gl.get_uniform_location(prog, "u_light").ok_or("uniform u_light introuvable")?;
+            let u_alpha = gl.get_uniform_location(prog, "u_alpha").ok_or("uniform u_alpha introuvable")?;
             let a_pos = gl.get_attrib_location(prog, "a_pos").ok_or("attrib a_pos introuvable")?;
             let a_nrm = gl.get_attrib_location(prog, "a_nrm").ok_or("attrib a_nrm introuvable")?;
             let a_col = gl.get_attrib_location(prog, "a_col").ok_or("attrib a_col introuvable")?;
@@ -2604,6 +2622,7 @@ impl Renderer {
                 u_mvp,
                 u_nmat,
                 u_light,
+                u_alpha,
             })
         }
     }
@@ -2669,11 +2688,34 @@ fn paint(_info: &egui::PaintCallbackInfo, painter: &egui_glow::Painter, shared: 
         gl.uniform_matrix_4_f32_slice(Some(&r.u_mvp), false, &scene.mvp);
         gl.uniform_matrix_3_f32_slice(Some(&r.u_nmat), false, &scene.nmat);
         gl.uniform_3_f32(Some(&r.u_light), LIGHT_VIEW[0], LIGHT_VIEW[1], LIGHT_VIEW[2]);
+        gl.uniform_1_f32(Some(&r.u_alpha), 1.0);
         gl.draw_arrays(
             glow::TRIANGLES,
             0,
             (verts.len() / FLOATS_PER_VERTEX) as i32,
         );
+
+        // ----- seconde passe : pièces transparentes (blending alpha) -----
+        let tv = &scene.vertices_trans;
+        if !tv.is_empty() {
+            gl.enable(glow::BLEND);
+            gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+            // pas d'écriture dans le z-buffer : les transparents ne masquent
+            // pas ce qui est derrière eux
+            gl.depth_mask(false);
+            gl.uniform_1_f32(Some(&r.u_alpha), scene.alpha_trans);
+            let tbytes =
+                std::slice::from_raw_parts(tv.as_ptr() as *const u8, tv.len() * size_of::<f32>());
+            gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, tbytes, glow::STREAM_DRAW);
+            gl.draw_arrays(
+                glow::TRIANGLES,
+                0,
+                (tv.len() / FLOATS_PER_VERTEX) as i32,
+            );
+            gl.depth_mask(true);
+            gl.disable(glow::BLEND);
+            gl.uniform_1_f32(Some(&r.u_alpha), 1.0);
+        }
 
         // restauration sommaire (prepare_painting d'egui_glow suit de toute façon)
         gl.bind_vertex_array(None);
@@ -2704,7 +2746,7 @@ mod tests {
             sub: 0,
             rot: 0,
         };
-        let mesh = build_mesh(std::slice::from_ref(&p));
+        let (mesh, _) = build_mesh(std::slice::from_ref(&p));
         let n_vert = mesh.len() / 9;
         for v in 0..n_vert {
             let o = v * 9;

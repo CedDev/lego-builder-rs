@@ -1001,6 +1001,28 @@ fn draw_piece_preview(
         draw_rack_2d(ui.painter(), pr.min.x, pr.min.y, dw, dh, scale, color, rect.center(), 0.0, rot);
         return;
     }
+    if is_plaque_jumper(name) {
+        // plaque jumper 15573 : aperçu de dessus (tenon central creux +
+        // rainure en pointillés)
+        let pt = |lx: f32, ly: f32| {
+            let (bx, by) = rot_map(rot, w as f32, h as f32, lx, ly);
+            egui::pos2(pr.min.x + bx * scale, pr.min.y + by * scale)
+        };
+        draw_pj_dessus(
+            ui.painter(),
+            &pt,
+            w as f32,
+            h as f32,
+            color,
+            stroke,
+            Stroke::new(1.0_f32, Color32::from_black_alpha(120)),
+            STUD_RADIUS_STUDS * scale,
+            shade(color, 10),
+            Stroke::new(1.0_f32, Color32::from_black_alpha(80)),
+            Color32::from_rgb(30, 30, 30),
+        );
+        return;
+    }
     if is_plaque_bisautee(name) {
         // plaque biseautée 2450 : aperçu de dessus (pentagone + 6 tenons)
         let pt = |lx: f32, ly: f32| {
@@ -2128,7 +2150,27 @@ impl LegoApp {
             };
             let x0 = origin.x + p.x as f32 * cell;
             let y0 = origin.y + p.y as f32 * cell;
-            if is_plaque_bisautee(&p.piece_type) {
+            if is_plaque_jumper(&p.piece_type) {
+                // plaque jumper 15573 vue de dessus : emprise 1x2, rainure
+                // en pointillés, un seul tenon central creux
+                let pt = |lx: f32, ly: f32| {
+                    let (bx, by) = slope_map(p.x, p.y, p.rot, 1, 2, lx, ly);
+                    rotate_pt(origin + egui::vec2(bx * cell, by * cell), center, ang)
+                };
+                draw_pj_dessus(
+                    &painter,
+                    &pt,
+                    1.0,
+                    2.0,
+                    color,
+                    piece_stroke,
+                    Stroke::new(1.0_f32, Color32::from_black_alpha(120)),
+                    stud_r,
+                    shade(color, 10),
+                    Stroke::new(1.0_f32, Color32::from_black_alpha(80)),
+                    Color32::from_rgb(30, 30, 30),
+                );
+            } else if is_plaque_bisautee(&p.piece_type) {
                 // plaque biseautée 2450 vue de dessus : pentagone + 6 tenons
                 let pt = |lx: f32, ly: f32| {
                     let (bx, by) = slope_map(p.x, p.y, p.rot, 3, 3, lx, ly);
@@ -3910,6 +3952,18 @@ fn pb_tenons_u(p: &Placement, vue: VueOrtho) -> Vec<f32> {
     us
 }
 
+/// Centre u du tenon unique de la plaque jumper 15573, projeté dans la vue.
+fn pj_tenons_u(p: &Placement, vue: VueOrtho) -> Vec<f32> {
+    let (bx, by) = rot_map(p.rot, 1.0, 2.0, PJ_TENON.0, PJ_TENON.1);
+    let (wx, wy) = (p.x as f32 + bx, p.y as f32 + by);
+    let u = match vue {
+        VueOrtho::Face => wx,
+        VueOrtho::Gauche => -wy,
+        VueOrtho::Droite => wy,
+    };
+    vec![u]
+}
+
 fn projeter_pieces(model: &[Placement], vue: VueOrtho) -> Vec<PieceProj> {
     let mut liste = Vec::new();
     for (idx, p) in model.iter().enumerate() {
@@ -3985,6 +4039,8 @@ fn projeter_pieces(model: &[Placement], vue: VueOrtho) -> Vec<PieceProj> {
             winch_tenons_u(p, vue)
         } else if is_plaque_bisautee(&p.piece_type) && avec_tenons {
             pb_tenons_u(p, vue)
+        } else if is_plaque_jumper(&p.piece_type) && avec_tenons {
+            pj_tenons_u(p, vue)
         } else {
             tenons
         };
@@ -4502,6 +4558,14 @@ fn draw_vue_dessus_piece(
                 a_tenons_dessus(piece_name),
                 stylo,
                 stylo_fin,
+            );
+        }
+        Kind::Plate if is_plaque_jumper(piece_name) => {
+            // plaque jumper 15573 vue de dessus (dessin technique) :
+            // emprise, rainure cachée en pointillés, tenon central creux
+            draw_pj_dessus(
+                &painter, &local, wl, hl, remplir, stylo, stylo_fin, stud_r, remplir, stylo_fin,
+                fond,
             );
         }
         Kind::Plate if is_plaque_bisautee(piece_name) => {
@@ -5846,6 +5910,36 @@ fn draw_piece_vue_complete(
                 contour_plot(r, plein);
             }
         }
+        Kind::Plate if is_plaque_jumper(&p.piece_type) => {
+            // plaque jumper 15573 : rainure du dessous cachée -> arêtes en
+            // pointillés (parois verticales aux 4 coins projetés + plafond)
+            let (rx0, ry0, rx1, ry1) = PJ_RAINURE;
+            let v_plafond = z2v(z0 + PJ_RAINURE_PROF);
+            let v_bas = z2v(z0);
+            let mut us: Vec<f32> = Vec::new();
+            for (lx, ly) in [(rx0, ry0), (rx1, ry0), (rx1, ry1), (rx0, ry1)] {
+                let u = w2u(lx, ly);
+                if !us.iter().any(|&v| (v - u).abs() < 0.01) {
+                    us.push(u);
+                }
+            }
+            for &u in &us {
+                ligne_pointillee(
+                    painter,
+                    egui::pos2(sx(u), sy(v_bas)),
+                    egui::pos2(sx(u), sy(v_plafond)),
+                    stylo,
+                );
+            }
+            let u_min = us.iter().cloned().fold(f32::INFINITY, f32::min);
+            let u_max = us.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+            ligne_pointillee(
+                painter,
+                egui::pos2(sx(u_min), sy(v_plafond)),
+                egui::pos2(sx(u_max), sy(v_plafond)),
+                stylo,
+            );
+        }
         Kind::Plate if is_plaque_bisautee(&p.piece_type) => {
             // plaque biseautée 2450 : faces latérales visibles selon
             // l'observateur (analyse dans le repère local, rot multiple de
@@ -7008,6 +7102,83 @@ fn draw_pb_3d(
         let (bx, by) = slope_map(p.x, p.y, p.rot, 3, 3, lx, ly);
         draw_stud_3d(painter, iso, bx, by, z1, color, c, s, false);
     }
+}
+
+
+// ===== Plaque jumper 15573 =====
+
+/// Vue de dessus de la plaque jumper 15573 : emprise 1x2 pleine, rainure
+/// du dessous en pointillés (cachée), et UN SEUL tenon central creux au
+/// milieu de l'arête commune aux deux cases. `pt` projette (lx, ly) local
+/// -> écran.
+#[allow(clippy::too_many_arguments)]
+fn draw_pj_dessus(
+    painter: &egui::Painter,
+    pt: &impl Fn(f32, f32) -> Pos2,
+    wl: f32,
+    hl: f32,
+    couleur: Color32,
+    stylo: Stroke,
+    pointille: Stroke,
+    stud_r: f32,
+    stud_fill: Color32,
+    stud_stroke: Stroke,
+    trou: Color32,
+) {
+    // emprise pleine
+    let quad: Vec<Pos2> = vec![pt(0.0, 0.0), pt(wl, 0.0), pt(wl, hl), pt(0.0, hl)];
+    painter.add(egui::Shape::convex_polygon(quad, couleur, stylo));
+    // rainure du dessous : cachée vue de dessus -> pointillés
+    let (rx0, ry0, rx1, ry1) = PJ_RAINURE;
+    let coins = [pt(rx0, ry0), pt(rx1, ry0), pt(rx1, ry1), pt(rx0, ry1)];
+    for i in 0..4 {
+        ligne_pointillee(painter, coins[i], coins[(i + 1) % 4], pointille);
+    }
+    // tenon central creux : couronne + trou sombre
+    let cc = pt(PJ_TENON.0, PJ_TENON.1);
+    painter.circle(cc, stud_r, stud_fill, stud_stroke);
+    painter.circle_filled(cc, stud_r * (PJ_TROU_R / STUD_RADIUS_STUDS), trou);
+}
+
+/// Rendu 3D (painter iso) de la plaque jumper 15573 : boîte pleine +
+/// tenon central creux (effet tube de draw_stud_3d).
+fn draw_pj_3d(
+    painter: &egui::Painter,
+    p: &Placement,
+    z0: f32,
+    color: Color32,
+    iso: &impl Fn(f32, f32, f32) -> Pos2,
+    c: f32,
+    s: f32,
+) {
+    let z1 = z0 + piece_height_of(&p.piece_type);
+    let map3 = |lx: f32, ly: f32, z: f32| -> [f32; 3] {
+        let (bx, by) = slope_map(p.x, p.y, p.rot, 1, 2, lx, ly);
+        [bx, by, z]
+    };
+    let view = |nx: f32, ny: f32, nz: f32| -> f32 {
+        let (nx, ny) = rot_normal(p.rot, nx, ny);
+        let rnx = nx * c - ny * s;
+        let rny = nx * s + ny * c;
+        rnx + rny + VIEW_Z * nz
+    };
+    let (vx, vy) = (c + s, c - s);
+    let depth = |q: [f32; 3]| q[0] * vx + q[1] * vy + q[2] * VIEW_Z;
+    let face_col = |dot: f32| shade(color, (-18.0 + 22.0 * dot / 1.4142).round() as i32);
+    let mut faces: Vec<(f32, Face3d)> = Vec::new();
+    push_box3d(
+        &mut faces, &map3, &view, &depth, iso, &face_col, 0.0, 1.0, 0.0, 2.0, z0, z1, true,
+    );
+    faces.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+    for (_, f) in &faces {
+        match f {
+            Face3d::Quad(q, col) => fill_quad(painter, *q, *col),
+            Face3d::Disc(ctr, rim, col) => fill_star(painter, *ctr, rim, *col),
+        }
+    }
+    // tenon central creux (effet tube : fond sombre + paroi interne)
+    let (bx, by) = slope_map(p.x, p.y, p.rot, 1, 2, PJ_TENON.0, PJ_TENON.1);
+    draw_stud_3d(painter, iso, bx, by, z1, color, c, s, true);
 }
 
 fn draw_pin_2d(
@@ -8177,6 +8348,44 @@ fn draw_piece_front(painter: &egui::Painter, rect: egui::Rect, piece_type: &str,
             ];
             painter.add(egui::Shape::convex_polygon(quad, shade(col, 12), edge_stroke));
         }
+        return;
+    }
+
+    if is_plaque_jumper(piece_type) {
+        // plaque jumper 15573 vue de face (grande face, 2 tenons de long) :
+        // corps de plaque, un tenon central creux, rainure cachée en
+        // pointillés (plafond à 1/6 de brique = 0,2 stud)
+        let v_top = PLATE_HEIGHT * LAYER_IN_STUDS; // 0,4 stud
+        let v_trou = PJ_RAINURE_PROF * LAYER_IN_STUDS; // 0,2 stud
+        let sc = ((rect.width() - 16.0) / 2.4)
+            .min((rect.height() - 16.0) / 0.9)
+            .min(MAX_S)
+            .max(4.0);
+        let ccx = rect.center().x;
+        let y_base = rect.center().y + 0.31 * sc;
+        let p_at = |u: f32, v: f32| egui::pos2(ccx + u * sc, y_base - v * sc);
+        // corps
+        let r = egui::Rect::from_min_max(p_at(-1.0, v_top), p_at(1.0, 0.0));
+        painter.rect_filled(r, zero, col);
+        painter.rect_stroke(r, zero, edge_stroke, egui::StrokeKind::Middle);
+        // tenon central creux : couronne + trou sombre
+        let rt = egui::Rect::from_min_max(
+            p_at(-STUD_RADIUS_STUDS, v_top + 0.225),
+            p_at(STUD_RADIUS_STUDS, v_top),
+        );
+        painter.rect_filled(rt, zero, shade(col, 14));
+        painter.rect_stroke(rt, zero, edge_stroke, egui::StrokeKind::Middle);
+        let rt_int = egui::Rect::from_min_max(
+            p_at(-PJ_TROU_R, v_top + 0.225),
+            p_at(PJ_TROU_R, v_top + 0.05),
+        );
+        painter.rect_filled(rt_int, zero, Color32::from_rgb(30, 30, 30));
+        // rainure cachée : pointillés (parois à u=±0,8, plafond à v=0,2)
+        let pointille = Stroke::new(1.0_f32, Color32::from_black_alpha(120));
+        for u in [-0.8, 0.8] {
+            ligne_pointillee(painter, p_at(u, 0.0), p_at(u, v_trou), pointille);
+        }
+        ligne_pointillee(painter, p_at(-0.8, v_trou), p_at(0.8, v_trou), pointille);
         return;
     }
 
@@ -11105,6 +11314,11 @@ fn draw_piece_3d(
 
     if is_plaque_bisautee(&p.piece_type) {
         draw_pb_3d(painter, p, z0, color, iso, c, s);
+        return;
+    }
+
+    if is_plaque_jumper(&p.piece_type) {
+        draw_pj_3d(painter, p, z0, color, iso, c, s);
         return;
     }
 

@@ -280,6 +280,7 @@ pub const PIECES: &[(&str, PieceDef)] = &[
     // figée 2x2)
     ("Pente double 2x2", PieceDef { w: 2, h: 2, kind: Kind::Slope, smooth: false, stud_holes: false }),
     ("Plaque biseautée 3x3", PieceDef { w: 3, h: 3, kind: Kind::Plate, smooth: false, stud_holes: false }),
+    ("Plaque jumper 1x2", PieceDef { w: 1, h: 2, kind: Kind::Plate, smooth: false, stud_holes: false }),
 ];
 
 pub fn color_hex(name: &str) -> &'static str {
@@ -491,7 +492,7 @@ fn parse_piece_name(name: &str) -> Option<PieceDef> {
     };
     let kind = match prefix {
         "Brique" => Kind::Brick,
-        "Plaque" | "Plaque biseautée" => Kind::Plate,
+        "Plaque" | "Plaque biseautée" | "Plaque jumper" => Kind::Plate,
         "Rond" => Kind::Round,
         "Plaque ronde" => Kind::RoundPlate,
         "Pente" | "Sloped Brick" | "Pente double" => Kind::Slope,
@@ -531,6 +532,10 @@ fn parse_piece_name(name: &str) -> Option<PieceDef> {
     }
     // plaque biseautée 2450 : géométrie dédiée, taille figée 3x3
     if prefix == "Plaque biseautée" && (w, h) != (3, 3) {
+        return None;
+    }
+    // plaque jumper 15573 : géométrie dédiée, taille figée 1x2
+    if prefix == "Plaque jumper" && (w, h) != (1, 2) {
         return None;
     }
     // arche : 2 briques de haut à partir de 6 studs de long (3307/3308)
@@ -944,6 +949,32 @@ pub const PB_TENONS: [(f32, f32); 6] = [
     (1.5, 2.5),
     (2.5, 2.5),
 ];
+
+/// Plaque jumper 15573 « Plate 1x2 with Groove with 1 Centre Stud » :
+/// plaque 1x2 au dessus plat avec UN SEUL tenon central CREUX (tube
+/// ⌀0,6 / trou ⌀0,4 stud — ldraw parts/15573.dat + p/stud2.dat « Stud
+/// Open ») et une rainure sous le dessous (1,6 x 0,6 stud, profondeur
+/// 1/6 de brique). Repère local : x∈[0,1], y∈[0,2] (comme « Plaque 1x2 »).
+pub fn is_plaque_jumper(name: &str) -> bool {
+    name.starts_with("Plaque jumper")
+}
+
+/// Centre du tenon unique de la plaque jumper : milieu de l'arête commune
+/// aux deux cases — décalé d'un demi-tenon par rapport aux centres de
+/// cases classiques (c'est la particularité de la pièce).
+pub const PJ_TENON: (f32, f32) = (0.5, 1.0);
+
+/// Rayon intérieur du trou du tenon creux (0,2 stud ; rayon extérieur =
+/// STUD_RADIUS_STUDS = 0,3 stud, comme un tenon normal).
+pub const PJ_TROU_R: f32 = 0.2;
+
+/// Rainure du dessous (vue de dessous, décodée LDraw) : rectangle local
+/// (x0, y0, x1, y1) en studs — 0,6 stud de large, 1,6 stud de long, centré.
+pub const PJ_RAINURE: (f32, f32, f32, f32) = (0.2, 0.2, 0.8, 1.8);
+
+/// Profondeur de la rainure : 4 LDU sur 8 = 1/6 de brique (moitié de
+/// l'épaisseur de la plaque).
+pub const PJ_RAINURE_PROF: f32 = 1.0 / 6.0;
 
 /// Hauteur totale de la pente double 3300 (14 LDU = 7/12 de brique).
 pub const PENTE_DOUBLE_H: f32 = 7.0 / 12.0;
@@ -2771,6 +2802,34 @@ mod tests {
             aire += x1 * y2 - x2 * y1;
         }
         assert!((aire / 2.0 - 7.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_plaque_jumper_15573() {
+        // variante détectée par le préfixe du nom
+        assert!(is_plaque_jumper("Plaque jumper 1x2"));
+        assert!(!is_plaque_jumper("Plaque 1x2"));
+        assert!(!is_plaque_jumper("Plaque biseautée 3x3"));
+        // preset et parsing (taille figée 1x2)
+        assert_eq!(piece_dims("Plaque jumper 1x2", 0), (1, 2, Kind::Plate));
+        assert_eq!(piece_dims("Plaque jumper 1x2", 90), (2, 1, Kind::Plate));
+        assert!(piece_def("Plaque jumper 1x2").is_some());
+        assert!(parse_piece_name("Plaque jumper 1x2").is_some());
+        assert!(parse_piece_name("Plaque jumper 2x2").is_none());
+        assert!(parse_piece_name("Plaque jumper 1x3").is_none());
+        // hauteur de plaque et tenon présent (un seul, central creux)
+        assert!((piece_height_of("Plaque jumper 1x2") - 1.0 / 3.0).abs() < 1e-6);
+        // géométrie : tenon au centre de l'arête commune, trou plus petit
+        // que le tenon, rainure centrée dans l'emprise 1x2
+        assert_eq!(PJ_TENON, (0.5, 1.0));
+        assert!(PJ_TROU_R < 0.3);
+        let (x0, y0, x1, y1) = PJ_RAINURE;
+        assert!((x0 + x1) / 2.0 - 0.5 < 1e-6 && (y0 + y1) / 2.0 - 1.0 < 1e-6);
+        assert!(x0 > 0.0 && y0 > 0.0 && x1 < 1.0 && y1 < 2.0);
+        assert!((PJ_RAINURE_PROF - 1.0 / 6.0).abs() < 1e-6);
+        // le tenon central tombe dans la rainure vue de dessus (cohérent :
+        // la rainure passe sous le tenon)
+        assert!(PJ_TENON.0 > x0 && PJ_TENON.0 < x1 && PJ_TENON.1 > y0 && PJ_TENON.1 < y1);
     }
 
     #[test]

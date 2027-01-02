@@ -27,7 +27,8 @@ use crate::lego_builder::{
     WINCH_SLAB_H, WINCH_WALL_T, WINCH_WALL_TOP,
     PIN_AXLE_BORE_R, PIN_AXLE_LA, PIN_AXLE_SHAFT_R, PIN_AXLE_WA,
     PIN_BORE_R, PIN_HEAD_R, PIN_TIP_R, RACK_TOOTH_H, RACK_TOOTH_LEAN, RACK_TOOTH_T,
-    is_pente_double, is_plaque_bisautee, PB_CONTOUR, PB_TENONS, PENTE_DOUBLE_DALLE, PENTE_DOUBLE_H,
+    is_pente_double, is_plaque_bisautee, is_plaque_jumper, PB_CONTOUR, PB_TENONS, PJ_TENON,
+    PJ_TROU_R, PENTE_DOUBLE_DALLE, PENTE_DOUBLE_H,
     c3651_profil, is_connecteur_3651, C3651_AXE_Z, C3651_COLLIER_R, C3651_CORPS_H,
     C3651_CROIX_LA, C3651_CROIX_WA, C3651_PIN_BAGUE_R, C3651_PIN_R, C3651_PIN_Y,
     C3651_QUEUE_Y0, C3651_QUEUE_Y1, C3651_TENON_R,
@@ -1776,6 +1777,27 @@ pub fn build_mesh(model: &[Placement]) -> Vec<f32> {
             // plaque biseautée 2450 : prisme pentagonal + 6 tenons
             if let Some(d) = piece_def(&p.piece_type) {
                 add_pb(&mut mb, p, d.w, d.h, z0, z1, col);
+            }
+            continue;
+        }
+        if is_plaque_jumper(&p.piece_type) {
+            // plaque jumper 15573 : boîte + un tenon central creux
+            // (trou simulé par un disque sombre sur le dessus du tenon)
+            add_box(&mut mb, x, y, z0, wf, hf, z1, col);
+            let (bx, by) = slope_map(p.x, p.y, p.rot, 1, 2, PJ_TENON.0, PJ_TENON.1);
+            add_stud(&mut mb, bx, by, z1, col);
+            let dark = [col[0] * 0.12, col[1] * 0.12, col[2] * 0.12];
+            let zt = z1 + STUD_HEIGHT_LAYERS + 0.002;
+            let n = STUD_SEGMENTS;
+            let tau = std::f32::consts::TAU;
+            let c3 = [bx, by, zt];
+            for i in 0..n {
+                let t0 = i as f32 / n as f32 * tau;
+                let t1 = (i + 1) as f32 / n as f32 * tau;
+                let a = [bx + PJ_TROU_R * t0.cos(), by + PJ_TROU_R * t0.sin(), zt];
+                let b = [bx + PJ_TROU_R * t1.cos(), by + PJ_TROU_R * t1.sin(), zt];
+                mb.tri(c3, a, b, [0.0, 0.0, 1.0], dark);
+                mb.tri(c3, b, a, [0.0, 0.0, 1.0], dark); // enroulement inverse
             }
             continue;
         }
